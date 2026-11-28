@@ -18,6 +18,10 @@
 (require 'w-emacs-remote-server)
 (require 'w-emacs-remote-client)
 (require 'w-emacs-remote-snapshot)
+(require 'w-emacs-remote-platform)
+(require 'w-emacs-remote-history)
+(require 'hl-line)
+(require 'paren)
 (require 'w-emacs-remote-mirror)
 
 ;;; Helpers
@@ -361,7 +365,8 @@ median %.3f p95 %.3f max %.3f"
                      (w-emacs-remote-protocol-key '(97 "f5" 24))))
             (should (w-emacs-remote-test--wait-until
                      (lambda () (= (length unread-command-events) 3)) 2))
-            (should (equal unread-command-events '(97 f5 24))))
+            (should (equal unread-command-events
+                           '((t . 97) (t . f5) (t . 24)))))
         (when (process-live-p client) (delete-process client))))))
 
 (ert-deftest w-emacs-remote-server-sends-screen-to-mirror-after-hello ()
@@ -389,6 +394,40 @@ median %.3f p95 %.3f max %.3f"
           (when (process-live-p client) (delete-process client))
           (dolist (entry (w-emacs-remote-mirror-session-buffers session))
             (kill-buffer (cdr entry))))))))
+
+(defun w-emacs-remote-test--inbox-row-p (proc prefix)
+  "Return non-nil if a lines message queued on PROC has a row starting PREFIX."
+  (cl-some (lambda (message)
+             (and (equal (plist-get message :type) "lines")
+                  (cl-some (lambda (line)
+                             (string-prefix-p prefix (plist-get line :text)))
+                           (append (plist-get message :lines) nil))))
+           (process-get proc 'w-emacs-remote-inbox)))
+
+(ert-deftest w-emacs-remote-server-sends-changes-made-without-a-command ()
+  "A change made by a timer, such as which-key's popup, reaches the client
+without a key press."
+  (save-window-excursion
+    (w-emacs-remote-test--show "before")
+    (w-emacs-remote-test-with-server port
+      (let ((client (w-emacs-remote-client-open port)))
+        (unwind-protect
+            (progn
+              (w-emacs-remote-client-hello client)
+              (should (w-emacs-remote-test--wait-until
+                       (lambda ()
+                         (accept-process-output client 0.02)
+                         (w-emacs-remote-test--inbox-row-p client "before"))
+                       2))
+              (with-current-buffer (window-buffer (selected-window))
+                (goto-char (point-min))
+                (insert "after "))
+              (should (w-emacs-remote-test--wait-until
+                       (lambda ()
+                         (accept-process-output client 0.02)
+                         (w-emacs-remote-test--inbox-row-p client "after"))
+                       2)))
+          (when (process-live-p client) (delete-process client)))))))
 
 (ert-deftest w-emacs-remote-snapshot-tree-has-every-window ()
   (save-window-excursion
@@ -477,7 +516,7 @@ median %.3f p95 %.3f max %.3f"
               (should (equal (car (nth 2 rows)) "  beta"))
               ;; The count is drawn before the prompt, so the cursor is 4 cells
               ;; further right than the buffer column 11.
-              (should (equal (cdr described) '(15 . 0)))))
+              (should (equal (nth 1 described) '(15 . 0)))))
         (with-current-buffer buffer (remove-overlays))))))
 
 (ert-deftest w-emacs-remote-snapshot-cursor-skips-invisible-text ()
@@ -489,10 +528,632 @@ median %.3f p95 %.3f max %.3f"
             (with-current-buffer buffer
               (put-text-property 3 5 'invisible t)
               (goto-char (point-max)))
-            (should (equal (cdr (w-emacs-remote-snapshot--window-rows
+            (should (equal (nth 1 (w-emacs-remote-snapshot--window-rows
                                  (selected-window)))
                            '(4 . 0))))
         (with-current-buffer buffer (remove-overlays))))))
+
+;;; M3: face rule, region, cursor type, and the error panel
+
+(defface w-emacs-remote-test-fg '((t :foreground "blue"))
+  "Foreground used by the face rule tests."
+  :group 'basic-faces)
+
+(defun w-emacs-remote-test--first-run-attributes (window)
+  "Return the attributes of the first run in WINDOW's first row."
+  (let ((rows (car (w-emacs-remote-snapshot--window-rows window))))
+    (nth 2 (car (cdr (car rows))))))
+
+(ert-deftest w-emacs-remote-face-rule-keeps-overlay-bg-and-text-fg ()
+  (save-window-excursion
+    (let ((buffer (w-emacs-remote-test--show "abc")))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (put-text-property 1 4 'face 'w-emacs-remote-test-fg)
+              (overlay-put (make-overlay 1 4) 'face '(:background "red")))
+            (let ((attributes (w-emacs-remote-test--first-run-attributes
+                               (selected-window))))
+              (should (equal (cdr (assq :background attributes)) "red"))
+              (should (equal (cdr (assq :foreground attributes)) "blue"))))
+        (with-current-buffer buffer (remove-overlays))))))
+
+(ert-deftest w-emacs-remote-face-rule-higher-overlay-priority-wins ()
+  (save-window-excursion
+    (let ((buffer (w-emacs-remote-test--show "abc")))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (let ((low (make-overlay 1 4))
+                    (high (make-overlay 1 4)))
+                (overlay-put low 'face '(:background "green"))
+                (overlay-put low 'priority 5)
+                (overlay-put high 'face '(:background "red"))
+                (overlay-put high 'priority 10)))
+            (should (equal (cdr (assq :background
+                                      (w-emacs-remote-test--first-run-attributes
+                                       (selected-window))))
+                           "red")))
+        (with-current-buffer buffer (remove-overlays))))))
+
+(ert-deftest w-emacs-remote-face-stack-puts-region-between-overlays-and-text ()
+  (with-temp-buffer
+    (insert "abcdef")
+    (let ((w-emacs-remote-snapshot--region (cons 2 4)))
+      (should (memq 'region (w-emacs-remote-snapshot--face-stack 2)))
+      (should-not (memq 'region (w-emacs-remote-snapshot--face-stack 4)))
+      (should (= (w-emacs-remote-snapshot--next-change 1 6) 2)))))
+
+(ert-deftest w-emacs-remote-cursor-type-names ()
+  (should (equal (w-emacs-remote-snapshot--cursor-type-name 'bar) "bar"))
+  (should (equal (w-emacs-remote-snapshot--cursor-type-name '(bar . 2)) "bar"))
+  (should (equal (w-emacs-remote-snapshot--cursor-type-name 'hollow) "hollow"))
+  (should (equal (w-emacs-remote-snapshot--cursor-type-name t) "box"))
+  (should (equal (w-emacs-remote-snapshot--cursor-type-name nil) "none")))
+
+(ert-deftest w-emacs-remote-snapshot-sends-cursor-type-of-selected-window ()
+  (save-window-excursion
+    (let ((buffer (w-emacs-remote-test--show "abc")))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer (setq-local cursor-type 'bar))
+            (let ((leaf (car (plist-get (w-emacs-remote-snapshot-take)
+                                        :windows))))
+              (should (equal (plist-get leaf :cursor-type) "bar"))))
+        (with-current-buffer buffer (kill-local-variable 'cursor-type))))))
+
+(ert-deftest w-emacs-remote-snapshot-error-panel-for-visible-image ()
+  (save-window-excursion
+    (let ((buffer (w-emacs-remote-test--show "picture\nmore")))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (put-text-property 1 8 'display '(image :type xbm :data "x")))
+            (let* ((leaf (car (plist-get (w-emacs-remote-snapshot-take)
+                                         :windows)))
+                   (texts (mapcar #'car (plist-get leaf :rows))))
+              (should (equal (plist-get leaf :kind) "unsupported"))
+              (should (member "w_emacs_remote: this window cannot be shown."
+                              texts))
+              (should (member "Images are not supported in this version."
+                              texts))
+              (should-not (plist-get leaf :cursor))))
+        (with-current-buffer buffer
+          (set-text-properties (point-min) (point-max) nil))))))
+
+(ert-deftest w-emacs-remote-snapshot-ignores-off-screen-image ()
+  (save-window-excursion
+    (let* ((text (mapconcat (lambda (i) (format "line %d" i))
+                            (number-sequence 1 80) "\n"))
+           (buffer (w-emacs-remote-test--show text)))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (put-text-property (- (point-max) 3) (point-max) 'display
+                                 '(image :type xbm :data "x")))
+            (should (equal (plist-get (car (plist-get
+                                            (w-emacs-remote-snapshot-take)
+                                            :windows))
+                                      :kind)
+                           "text")))
+        (with-current-buffer buffer
+          (set-text-properties (point-min) (point-max) nil))))))
+
+(ert-deftest w-emacs-remote-snapshot-error-panel-for-unsupported-mode ()
+  (save-window-excursion
+    (let ((buffer (w-emacs-remote-test--show "not really a document")))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer (setq major-mode 'doc-view-mode))
+            (let* ((leaf (car (plist-get (w-emacs-remote-snapshot-take)
+                                         :windows)))
+                   (texts (mapcar #'car (plist-get leaf :rows))))
+              (should (equal (plist-get leaf :kind) "unsupported"))
+              (should (cl-some (lambda (text)
+                                 (string-match-p "Major mode doc-view-mode"
+                                                 text))
+                               texts))))
+        (with-current-buffer buffer (setq major-mode 'fundamental-mode))))))
+
+(ert-deftest w-emacs-remote-mirror-applies-cursor-type ()
+  (let ((session (make-w-emacs-remote-mirror-session :port 17853)))
+    (unwind-protect
+        (let ((buffer (w-emacs-remote-mirror--buffer session 1)))
+          (w-emacs-remote-mirror--reset buffer 2)
+          (w-emacs-remote-mirror--apply-cursor session 1 0 0 "bar")
+          (should (eq (buffer-local-value 'cursor-type buffer) 'bar))
+          (w-emacs-remote-mirror--apply-cursor session 1 0 0 "none")
+          (should (null (buffer-local-value 'cursor-type buffer))))
+      (dolist (entry (w-emacs-remote-mirror-session-buffers session))
+        (kill-buffer (cdr entry))))))
+
+;;; M4: resize, platform, ssh, preflight, history, reconnect
+
+(defun w-emacs-remote-test--fake-ssh (body)
+  "Write a shell script that runs BODY in place of ssh, and return its path."
+  (let* ((dir (make-temp-file "w-emacs-remote-ssh" t))
+         (path (expand-file-name "ssh" dir)))
+    (with-temp-file path
+      (insert "#!/bin/sh\n" body "\n"))
+    (set-file-modes path #o755)
+    path))
+
+(defmacro w-emacs-remote-test--with-history-file (&rest body)
+  "Run BODY with the saved connections in a new temporary folder."
+  (declare (indent 0))
+  `(let* ((dir (make-temp-file "w-emacs-remote-history" t))
+          (w-emacs-remote-history-file
+           (expand-file-name "connections.json" dir))
+          (w-emacs-remote-history--entries :unloaded))
+     (unwind-protect
+         (progn ,@body)
+       (delete-directory dir t))))
+
+(defun w-emacs-remote-test--entry (host)
+  "Return a saved-connection entry for HOST as the user dang on port 22."
+  (list :host host :user "dang" :ssh-port 22 :server-port 17853))
+
+(ert-deftest w-emacs-remote-protocol-resize-round-trip ()
+  (let ((message (w-emacs-remote-test--wire
+                  (w-emacs-remote-protocol-resize 120 40))))
+    (should (equal (plist-get message :type) "resize"))
+    (should (= (plist-get message :columns) 120))
+    (should (= (plist-get message :rows) 40))))
+
+(ert-deftest w-emacs-remote-server-accepts-only-sane-frame-sizes ()
+  (should (w-emacs-remote-server--size-valid-p 80 24))
+  (should-not (w-emacs-remote-server--size-valid-p 0 24))
+  (should-not (w-emacs-remote-server--size-valid-p 80 "24"))
+  (should-not (w-emacs-remote-server--size-valid-p 5000 24))
+  (should-not (w-emacs-remote-server--size-valid-p nil nil)))
+
+(ert-deftest w-emacs-remote-platform-detection-table ()
+  (should (eq (w-emacs-remote-platform-detect 'darwin nil nil) 'macos))
+  (should (eq (w-emacs-remote-platform-detect 'windows-nt nil nil) 'windows))
+  (should (eq (w-emacs-remote-platform-detect
+               'gnu/linux "5.15.90.1-microsoft-standard-WSL2" "Ubuntu")
+              'wsl2))
+  (should (eq (w-emacs-remote-platform-detect
+               'gnu/linux "4.4.0-19041-Microsoft" "Ubuntu")
+              'wsl1))
+  (should (eq (w-emacs-remote-platform-detect 'gnu/linux nil "Ubuntu") 'wsl2))
+  (should (eq (w-emacs-remote-platform-detect 'gnu/linux "6.8.0" nil) 'unknown))
+  (should (eq (w-emacs-remote-platform-detect 'cygwin nil nil) 'unknown)))
+
+(ert-deftest w-emacs-remote-platform-override-wins-over-detection ()
+  (let ((w-emacs-remote-client-platform 'windows))
+    (should (eq (w-emacs-remote-platform-current) 'windows))))
+
+(ert-deftest w-emacs-remote-platform-check-stops-wsl1-and-unknown ()
+  (should (eq (w-emacs-remote-platform-check 'wsl2) 'wsl2))
+  (should-error (w-emacs-remote-platform-check 'wsl1)
+                :type 'w-emacs-remote-fatal)
+  (should-error (w-emacs-remote-platform-check 'unknown)
+                :type 'w-emacs-remote-fatal))
+
+(ert-deftest w-emacs-remote-names-reject-dash-and-spaces ()
+  (should (w-emacs-remote-platform-valid-name-p "mac.local"))
+  (should-not (w-emacs-remote-platform-valid-name-p "-oProxyCommand=x"))
+  (should-not (w-emacs-remote-platform-valid-name-p "a b"))
+  (should-not (w-emacs-remote-platform-valid-name-p ""))
+  (should (w-emacs-remote-platform-ip-p "192.168.1.5"))
+  (should-not (w-emacs-remote-platform-ip-p "mac.local")))
+
+(ert-deftest w-emacs-remote-ssh-args-are-a-list-with-host-last ()
+  (let ((args (w-emacs-remote-client-ssh-args
+               "/usr/bin/ssh" "mac.local" "dang" 2222 "/keys/id" 50123 17853)))
+    (should (equal (car args) "/usr/bin/ssh"))
+    (should (cl-every #'stringp args))
+    (should (member "BatchMode=yes" args))
+    (should (member "StrictHostKeyChecking=accept-new" args))
+    (should (member "127.0.0.1:50123:127.0.0.1:17853" args))
+    (should (equal (cadr (member "-p" args)) "2222"))
+    (should (equal (cadr (member "-i" args)) "/keys/id"))
+    (should (equal (cadr (member "-l" args)) "dang"))
+    (should (equal (car (last args)) "mac.local"))))
+
+(ert-deftest w-emacs-remote-ssh-args-refuse-option-looking-host ()
+  (should-error (w-emacs-remote-client-ssh-args
+                 "ssh" "-oProxyCommand=x" "dang" 22 nil 50123 17853)
+                :type 'w-emacs-remote-fatal))
+
+(ert-deftest w-emacs-remote-ssh-login-and-host-key-errors-are-fatal ()
+  (should (w-emacs-remote-client-fatal-stderr-p
+           "dang@mac: Permission denied (publickey)."))
+  (should (w-emacs-remote-client-fatal-stderr-p
+           "Host key verification failed."))
+  (should-not (w-emacs-remote-client-fatal-stderr-p
+               "ssh: connect to host mac port 22: Operation timed out")))
+
+(ert-deftest w-emacs-remote-tunnel-login-failure-is-fatal-with-stderr ()
+  (let* ((program (w-emacs-remote-test--fake-ssh
+                   (concat "echo 'dang@mac: Permission denied (publickey).'"
+                           " >&2\nexit 255")))
+         (args (w-emacs-remote-client-ssh-args
+                program "mac.local" "dang" 22 nil 50123 17853))
+         (tunnel (w-emacs-remote-client-start-tunnel args)))
+    (unwind-protect
+        (let ((err (should-error
+                    (w-emacs-remote-client-wait-for-tunnel tunnel 50123 5)
+                    :type 'w-emacs-remote-fatal)))
+          (should (string-match-p "Permission denied" (cadr err))))
+      (w-emacs-remote-client-stop-tunnel tunnel))))
+
+(ert-deftest w-emacs-remote-tunnel-network-failure-is-retryable ()
+  (let* ((program (w-emacs-remote-test--fake-ssh
+                   (concat "echo 'ssh: connect to host mac port 22: "
+                           "Operation timed out' >&2\nexit 255")))
+         (args (w-emacs-remote-client-ssh-args
+                program "mac.local" "dang" 22 nil 50123 17853))
+         (tunnel (w-emacs-remote-client-start-tunnel args)))
+    (unwind-protect
+        (let ((err (should-error
+                    (w-emacs-remote-client-wait-for-tunnel tunnel 50123 5)
+                    :type 'user-error)))
+          (should-not (eq (car err) 'w-emacs-remote-fatal))
+          (should (string-match-p "Operation timed out" (cadr err))))
+      (w-emacs-remote-client-stop-tunnel tunnel))))
+
+(ert-deftest w-emacs-remote-preflight-missing-ssh-is-fatal ()
+  (let ((w-emacs-remote-ssh-program "/nonexistent/w-emacs-remote-ssh"))
+    (should-error (w-emacs-remote-platform-preflight "mac.local" 22 'macos)
+                  :type 'w-emacs-remote-fatal)))
+
+(ert-deftest w-emacs-remote-preflight-skips-probe-for-a-name ()
+  (let* ((w-emacs-remote-ssh-program
+          (w-emacs-remote-test--fake-ssh "exit 0"))
+         (program (w-emacs-remote-platform-preflight "mac.local" 22 'macos)))
+    (should (equal program w-emacs-remote-ssh-program))))
+
+(ert-deftest w-emacs-remote-preflight-closed-port-is-retryable ()
+  (let* ((w-emacs-remote-ssh-program (w-emacs-remote-test--fake-ssh "exit 0"))
+         (w-emacs-remote-preflight-timeout 2)
+         (port (w-emacs-remote-client-free-port))
+         (err (should-error
+               (w-emacs-remote-platform-preflight "127.0.0.1" port 'macos)
+               :type 'user-error)))
+    (should-not (eq (car err) 'w-emacs-remote-fatal))
+    (should (string-match-p "did not answer" (cadr err)))))
+
+(ert-deftest w-emacs-remote-history-round-trip-and-order ()
+  (w-emacs-remote-test--with-history-file
+    (w-emacs-remote-history-record
+     (w-emacs-remote-test--entry "mac.local") "ok")
+    (w-emacs-remote-history-record (w-emacs-remote-test--entry "10.0.0.5")
+                                   "failed" "Permission denied")
+    (setq w-emacs-remote-history--entries :unloaded)
+    (let ((entries (w-emacs-remote-history-entries)))
+      (should (equal (mapcar (lambda (e) (plist-get e :host)) entries)
+                     '("10.0.0.5" "mac.local")))
+      (should (equal (plist-get (car entries) :last-error) "Permission denied"))
+      (should (integerp (plist-get (cadr entries) :last-connected)))
+      (should (equal (directory-files
+                      (file-name-directory w-emacs-remote-history-file)
+                      nil "\\`[^.]")
+                     '("connections.json"))))))
+
+(ert-deftest w-emacs-remote-history-keeps-one-entry-per-connection ()
+  (let* ((a (w-emacs-remote-test--entry "mac.local"))
+         (entries (w-emacs-remote-history-note nil a "connecting" nil 100))
+         (entries (w-emacs-remote-history-note entries a "ok" nil 200))
+         (other (plist-put (copy-sequence a) :ssh-port 2222)))
+    (should (= (length entries) 1))
+    (should (= (plist-get (car entries) :connect-count) 1))
+    (should (= (plist-get (car entries) :first-seen) 100))
+    (should (= (plist-get (car entries) :last-connected) 200))
+    (should (= (length (w-emacs-remote-history-note
+                        entries other "connecting" nil 300))
+               2))))
+
+(ert-deftest w-emacs-remote-history-prunes-least-recently-used ()
+  (let ((w-emacs-remote-history-max 2)
+        (entries nil))
+    (dolist (host '("a" "b" "c"))
+      (setq entries (w-emacs-remote-history-note
+                     entries (w-emacs-remote-test--entry host) "ok" nil 1)))
+    (should (equal (mapcar (lambda (e) (plist-get e :host)) entries)
+                   '("c" "b")))))
+
+(ert-deftest w-emacs-remote-history-forget-removes-one-entry ()
+  (let* ((a (w-emacs-remote-test--entry "mac.local"))
+         (b (w-emacs-remote-test--entry "10.0.0.5"))
+         (entries (w-emacs-remote-history-note
+                   (w-emacs-remote-history-note nil a "ok" nil 1)
+                   b "ok" nil 2)))
+    (should (equal (mapcar (lambda (e) (plist-get e :host))
+                           (w-emacs-remote-history-forget entries a))
+                   '("10.0.0.5")))))
+
+(ert-deftest w-emacs-remote-history-moves-corrupt-file-aside ()
+  (w-emacs-remote-test--with-history-file
+    (with-temp-file w-emacs-remote-history-file
+      (insert "not json {"))
+    (should (null (w-emacs-remote-history-entries)))
+    (should (file-exists-p (concat w-emacs-remote-history-file ".bad")))))
+
+(ert-deftest w-emacs-remote-reconnect-backoff-doubles-then-caps ()
+  (let ((w-emacs-remote-reconnect-max-delay 30))
+    (should (equal (mapcar #'w-emacs-remote-mirror--backoff
+                           '(0 1 2 3 4 5 6 9))
+                   '(1 2 4 8 16 30 30 30)))))
+
+(ert-deftest w-emacs-remote-mirror-lost-schedules-reconnect-and-stop-cancels ()
+  (let ((session (make-w-emacs-remote-mirror-session
+                  :port 17853 :state 'connected)))
+    (unwind-protect
+        (progn
+          (w-emacs-remote-mirror--lost session "connection closed: finished")
+          (should (eq (w-emacs-remote-mirror-session-state session)
+                      'reconnecting))
+          (should (timerp (w-emacs-remote-mirror-session-timer session)))
+          (w-emacs-remote-mirror--stop session)
+          (should (eq (w-emacs-remote-mirror-session-state session) 'stopped))
+          (should-not (w-emacs-remote-mirror-session-timer session)))
+      (w-emacs-remote-mirror--cancel-timer session))))
+
+(ert-deftest w-emacs-remote-mirror-lost-ignores-a-session-not-connected ()
+  (let ((session (make-w-emacs-remote-mirror-session
+                  :port 17853 :state 'stopped)))
+    (w-emacs-remote-mirror--lost session "connection closed")
+    (should (eq (w-emacs-remote-mirror-session-state session) 'stopped))
+    (should-not (w-emacs-remote-mirror-session-timer session))))
+
+(defconst w-emacs-remote-test--forwarder-code
+  ";;; -*- lexical-binding: t; -*-
+(let ((local (string-to-number (getenv \"W_FWD_LOCAL\")))
+        (remote (string-to-number (getenv \"W_FWD_REMOTE\"))))
+     (make-network-process
+      :name \"fwd\" :server t :host \"127.0.0.1\" :service local :noquery t
+      :log (lambda (_server client _message)
+             (let ((up (condition-case nil
+                           (make-network-process :name \"fwd-up\"
+                                                 :host \"127.0.0.1\"
+                                                 :service remote :noquery t)
+                         (error nil))))
+               (if (not up)
+                   (delete-process client)
+                 (set-process-filter
+                  client (lambda (_p s)
+                           (when (process-live-p up)
+                             (process-send-string up s))))
+                 (set-process-filter
+                  up (lambda (_p s)
+                       (when (process-live-p client)
+                         (process-send-string client s))))
+                 (set-process-sentinel
+                  client (lambda (_p _e)
+                           (unless (process-live-p client)
+                             (when (process-live-p up) (delete-process up)))))
+                 (set-process-sentinel
+                  up (lambda (_p _e)
+                       (unless (process-live-p up)
+                         (when (process-live-p client)
+                         (delete-process client)))))))))
+     (while t (accept-process-output nil 0.5)))"
+  "Elisp for a stand-in ssh: forwards 127.0.0.1 W_FWD_LOCAL to W_FWD_REMOTE.")
+
+(defun w-emacs-remote-test--forwarding-ssh (local remote)
+  "Return a fake ssh program that forwards LOCAL to REMOTE, using Emacs."
+  (let ((code (make-temp-file "w-emacs-remote-fwd" nil ".el"))
+        (emacs (expand-file-name invocation-name invocation-directory)))
+    (with-temp-file code
+      (insert w-emacs-remote-test--forwarder-code))
+    (w-emacs-remote-test--fake-ssh
+     (format "W_FWD_LOCAL=%d W_FWD_REMOTE=%d exec %s -Q --batch -l %s"
+             local remote (shell-quote-argument emacs)
+             (shell-quote-argument code)))))
+
+(ert-deftest w-emacs-remote-tunnel-carries-hello-and-ping ()
+  (let* ((server (w-emacs-remote-server-start 0))
+         (remote (process-contact server :service))
+         (local (w-emacs-remote-client-free-port))
+         (program (w-emacs-remote-test--forwarding-ssh local remote))
+         (tunnel (w-emacs-remote-client-start-tunnel
+                  (w-emacs-remote-client-ssh-args
+                   program "mac.local" "dang" 22 nil local remote)))
+         (proc nil))
+    (unwind-protect
+        (progn
+          (setq proc (w-emacs-remote-client-wait-for-tunnel tunnel local 15))
+          (should (equal (plist-get (w-emacs-remote-client-hello proc 80 24)
+                                    :type)
+                         "welcome"))
+          (should (numberp (w-emacs-remote-client-ping proc))))
+      (when (and proc (process-live-p proc)) (delete-process proc))
+      (w-emacs-remote-client-stop-tunnel tunnel)
+      (w-emacs-remote-server-stop))))
+
+(ert-deftest w-emacs-remote-tunnel-without-server-reports-closed ()
+  (let* ((remote (w-emacs-remote-client-free-port))
+         (local (w-emacs-remote-client-free-port))
+         (program (w-emacs-remote-test--forwarding-ssh local remote))
+         (tunnel (w-emacs-remote-client-start-tunnel
+                  (w-emacs-remote-client-ssh-args
+                   program "mac.local" "dang" 22 nil local remote)))
+         (proc nil))
+    (unwind-protect
+        (progn
+          (setq proc (w-emacs-remote-client-wait-for-tunnel tunnel local 15))
+          (let ((err (should-error (w-emacs-remote-client-hello proc 80 24)
+                                   :type 'error)))
+            (should (string-match-p "connection closed"
+                                    (cadr err)))))
+      (when (and proc (process-live-p proc)) (delete-process proc))
+      (w-emacs-remote-client-stop-tunnel tunnel))))
+
+(ert-deftest w-emacs-remote-newest-client-replaces-the-first ()
+  (let* ((server (w-emacs-remote-server-start 0))
+         (port (process-contact server :service))
+         (first (w-emacs-remote-client-open port))
+         (second nil))
+    (unwind-protect
+        (progn
+          (w-emacs-remote-client-hello first 80 24)
+          (setq second (w-emacs-remote-client-open port))
+          (w-emacs-remote-client-hello second 80 24)
+          (let ((bye (w-emacs-remote-client--await first "bye" 5)))
+            (should (equal (plist-get bye :reason)
+                           "replaced by a newer client")))
+          (should (= (length w-emacs-remote-server--clients) 1)))
+      (when (and second (process-live-p second))
+        (delete-process second))
+      (when (process-live-p first)
+        (delete-process first))
+      (w-emacs-remote-server-stop))))
+
+(ert-deftest w-emacs-remote-mirror-replaced-stops-but-a-drop-reconnects ()
+  (let ((replaced (make-w-emacs-remote-mirror-session
+                   :port 17853 :state 'connected))
+        (dropped (make-w-emacs-remote-mirror-session
+                  :port 17853 :state 'connected)))
+    (unwind-protect
+        (progn
+          (w-emacs-remote-mirror--handle
+           replaced (w-emacs-remote-protocol-bye "replaced by a newer client"))
+          (should (eq (w-emacs-remote-mirror-session-state replaced) 'stopped))
+          (should-not (w-emacs-remote-mirror-session-timer replaced))
+          (w-emacs-remote-mirror--handle
+           dropped (w-emacs-remote-protocol-bye "connection closed: finished"))
+          (should (eq (w-emacs-remote-mirror-session-state dropped)
+                      'reconnecting))
+          (should (timerp (w-emacs-remote-mirror-session-timer dropped))))
+      (w-emacs-remote-mirror--cancel-timer dropped)
+      (w-emacs-remote-mirror--cancel-timer replaced))))
+
+(ert-deftest w-emacs-remote-mirror-keeps-client-highlights-off ()
+  "A line or paren highlight made on this Emacs would be drawn over the
+server's faces, and would hide the server's region."
+  (let* ((session (make-w-emacs-remote-mirror-session :port 17853))
+         (buffer (w-emacs-remote-mirror--buffer session 1))
+         (global-hl-line-mode t)
+         (show-paren-mode t))
+    (unwind-protect
+        (progn
+          (w-emacs-remote-mirror--reset buffer 3)
+          (should-not (buffer-local-value 'global-hl-line-mode buffer))
+          (should-not (buffer-local-value 'show-paren-mode buffer))
+          (with-current-buffer buffer
+            (goto-char (point-min))
+            (global-hl-line-highlight)
+            (should-not (overlays-in (point-min) (point-max)))))
+      (kill-buffer buffer))))
+
+(ert-deftest w-emacs-remote-status-describes-each-state ()
+  (let ((session (make-w-emacs-remote-mirror-session
+                  :port 17853 :label "mac.local:17853" :profile "macos")))
+    (setf (w-emacs-remote-mirror-session-state session) 'connected)
+    (should (equal (w-emacs-remote-mirror--describe session)
+                   "connected to mac.local:17853 (macos)"))
+    (setf (w-emacs-remote-mirror-session-state session) 'stopped)
+    (should (equal (w-emacs-remote-mirror--describe session) "disconnected"))
+    (setf (w-emacs-remote-mirror-session-state session) 'failed
+          (w-emacs-remote-mirror-session-error session) "Permission denied")
+    (should (equal (w-emacs-remote-mirror--describe session)
+                   "stopped: Permission denied"))))
+
+(ert-deftest w-emacs-remote-fatal-error-text-has-no-quotes ()
+  (let ((err (condition-case e (w-emacs-remote-platform-check 'wsl1)
+               (error e))))
+    (should (equal (w-emacs-remote-mirror--error-text err)
+                   "WSL1 is not supported. Use WSL2."))))
+
+(ert-deftest w-emacs-remote-connect-prompt-annotates-saved-entries ()
+  (let* ((entry (plist-put (w-emacs-remote-test--entry "mac.local")
+                           :last-result "ok"))
+         (entry (plist-put entry :last-connected 0)))
+    (should (string-suffix-p "ok" (w-emacs-remote-mirror--annotation entry)))
+    (should (eq (w-emacs-remote-mirror--entry-for-label
+                 (list entry) "dang@mac.local:22")
+                entry))
+    (should-not (w-emacs-remote-mirror--entry-for-label
+                 (list entry) "New connection"))))
+
+(ert-deftest w-emacs-remote-test-inject-queues-recorded-keys ()
+  "Client keys are queued as (t . EVENT), which the command loop records,
+and the wake pipe is written so a waiting Emacs reads them."
+  (let ((unread-command-events nil)
+        (w-emacs-remote-server--wake-pipe nil))
+    (unwind-protect
+        (progn
+          (w-emacs-remote-server--inject [32 "f5" 102])
+          (should (equal unread-command-events '((t . 32) (t . f5) (t . 102))))
+          (should (process-live-p w-emacs-remote-server--wake-pipe)))
+      (when (process-live-p w-emacs-remote-server--wake-pipe)
+        (delete-process w-emacs-remote-server--wake-pipe)))))
+
+(ert-deftest w-emacs-remote-mirror-cursor-survives-row-update ()
+  "A row update on the cursor's row does not move point to the row's end."
+  (let* ((session (make-w-emacs-remote-mirror-session :port 0))
+         (buffer (w-emacs-remote-mirror--buffer session 1)))
+    (unwind-protect
+        (progn
+          (w-emacs-remote-mirror--reset buffer 3)
+          (w-emacs-remote-mirror--apply-lines
+           session 1 0 '((:text "abc" :runs [])
+                         (:text "        def" :runs [])
+                         (:text "ghi" :runs [])))
+          (w-emacs-remote-mirror--apply-cursor session 1 1 1 "box")
+          (w-emacs-remote-mirror--apply-lines
+           session 1 1 '((:text "        DEF" :runs [])
+                         (:text "ghi" :runs [])))
+          (with-current-buffer buffer
+            (should (= (line-number-at-pos) 2))
+            (should (= (current-column) 1))))
+      (kill-buffer buffer))))
+
+(ert-deftest w-emacs-remote-mirror-layout-larger-than-frame-still-splits ()
+  "A layout bigger than the client window is scaled, so every window is built."
+  (save-window-excursion
+    (delete-other-windows)
+    (let* ((tree '(:split "stacked" :lines 40 :cells 200
+                   :children [(:split "side" :lines 39 :cells 200
+                               :children [(:window 1 :lines 39 :cells 120)
+                                          (:window 2 :lines 39 :cells 80)])
+                              (:window 3 :lines 1 :cells 200)]))
+           (built (w-emacs-remote-mirror--build
+                   (selected-window) tree
+                   (lambda (_id) (generate-new-buffer " layout-test")))))
+      (unwind-protect
+          (progn
+            (should (= (length built) 3))
+            (should (= (length (window-list nil 'nomini)) 3)))
+        (dolist (pair built)
+          (kill-buffer (window-buffer (cdr pair))))))))
+
+(ert-deftest w-emacs-remote-mirror-fit-layout-rebuilds-at-final-size ()
+  "Windows built before the frame reaches its layout size are built again."
+  (save-window-excursion
+    (delete-other-windows)
+    (let* ((cells (window-total-width (selected-window)))
+           (lines (window-total-height (selected-window)))
+           (half (/ cells 2))
+           (session (make-w-emacs-remote-mirror-session
+                     :port 0 :frame (selected-frame)))
+           (tree `(:split "stacked" :lines ,lines :cells ,cells
+                   :children [(:split "side" :lines ,(1- lines) :cells ,cells
+                               :children [(:window 1 :lines ,(1- lines)
+                                           :cells ,half)
+                                          (:window 2 :lines ,(1- lines)
+                                           :cells ,(- cells half))])
+                              (:window 3 :lines 1 :cells ,cells)])))
+      (unwind-protect
+          (progn
+            (setf (w-emacs-remote-mirror-session-layout session)
+                  (list (list :cells (frame-width) :lines (frame-height)) tree))
+            (w-emacs-remote-mirror--fit-layout session)
+            (should (= (length (window-list nil 'nomini)) 3))
+            (should (= (window-total-height
+                        (cl-find-if (lambda (win)
+                                      (eq (window-buffer win)
+                                          (w-emacs-remote-mirror--buffer
+                                           session 3)))
+                                    (window-list nil 'nomini)))
+                       1))
+            (let ((before (window-list nil 'nomini)))
+              (w-emacs-remote-mirror--fit-layout session)
+              (should (equal before (window-list nil 'nomini)))))
+        (dolist (entry (w-emacs-remote-mirror-session-buffers session))
+          (kill-buffer (cdr entry)))))))
 
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here

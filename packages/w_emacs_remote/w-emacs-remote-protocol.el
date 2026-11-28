@@ -18,6 +18,10 @@
 
 (define-error 'w-emacs-remote-protocol-error "w_emacs_remote protocol error")
 
+;; A stop that a retry will not fix: an unsupported platform, a missing ssh
+;; program, a host key or login failure. Reconnect gives up on these (6.2).
+(define-error 'w-emacs-remote-fatal "w_emacs_remote" 'user-error)
+
 (defconst w-emacs-remote-protocol-version 1
   "Protocol version sent in hello and welcome (architecture 7.2).")
 
@@ -103,6 +107,10 @@ chunk. Signal `w-emacs-remote-protocol-error' if a line is too long."
   "Return a bye message. REASON is a readable string."
   (list :type "bye" :reason reason))
 
+(defun w-emacs-remote-protocol-resize (columns rows)
+  "Return a resize message: the client's frame is COLUMNS by ROWS cells (D2)."
+  (list :type "resize" :columns columns :rows rows))
+
 (defun w-emacs-remote-protocol--attribute-name (name)
   "Return NAME, a keyword such as :foreground or a string, as a string."
   (if (keywordp name) (substring (symbol-name name) 1) name))
@@ -166,10 +174,11 @@ in characters of TEXT."
                                   (cdr row)))))
                  rows))))
 
-(defun w-emacs-remote-protocol-cursor (window column row)
-  "Return a cursor message: COLUMN cells and ROW lines into WINDOW."
+(defun w-emacs-remote-protocol-cursor (window column row shape)
+  "Return a cursor message: COLUMN cells and ROW lines into WINDOW.
+SHAPE is a name: box, hollow, bar, hbar, or none."
   (list :type "cursor" :window window :column column :row row
-        :cursor-type "box"))
+        :cursor-type shape))
 
 (defun w-emacs-remote-protocol-version-problem (version)
   "Return a readable problem if VERSION is not ours, otherwise nil."

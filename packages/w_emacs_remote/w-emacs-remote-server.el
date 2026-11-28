@@ -7,6 +7,10 @@
 ;; Milestone M1: after hello, the server sends what a client needs to draw the
 ;; selected window and the minibuffer (w-emacs-remote-snapshot.el), and queues
 ;; key messages into the command loop (5.5). Ping and bye work as in M0.
+;; Milestone M4: hello and resize carry the client's frame size, and the
+;; selected frame is resized to it (5.6, D2). The first size comes back when
+;; the last mirroring client leaves. A new client replaces the one connected,
+;; and the one replaced stops instead of reconnecting (N6).
 
 ;;; Code:
 
@@ -30,8 +34,20 @@ Requests inside this interval are coalesced into one snapshot."
   :type 'number
   :group 'w-emacs-remote)
 
+(defcustom w-emacs-remote-resize-server t
+  "Resize this Emacs's frame to the client's size while a client is connected.
+The first size is put back when the client leaves (architecture 5.6, D2)."
+  :type 'boolean
+  :group 'w-emacs-remote)
+
 (defvar w-emacs-remote-server--listener nil
   "The listening process while the server runs, otherwise nil.")
+
+(defvar w-emacs-remote-server--wake-pipe nil
+  "The pipe process `w-emacs-remote-server--wake' writes to, or nil.")
+
+(defvar w-emacs-remote-server--saved-size nil
+  "(FRAME WIDTH HEIGHT) from before a client resized FRAME, or nil.")
 
 (defvar w-emacs-remote-server--clients nil
   "Accepted client processes that are still open.")
@@ -42,21 +58,58 @@ Requests inside this interval are coalesced into one snapshot."
 (defvar w-emacs-remote-server--timer nil
   "The pending snapshot timer, or nil.")
 
+(defvar w-emacs-remote-server--in-tick nil
+  "Non-nil while a snapshot is being taken, so that its redisplay does not
+schedule another one.")
+
 (defvar w-emacs-remote-server--hooks
   '((post-command-hook . w-emacs-remote-server--schedule)
     (window-scroll-functions . w-emacs-remote-server--schedule)
-    (window-size-change-functions . w-emacs-remote-server--schedule))
+    (window-size-change-functions . w-emacs-remote-server--schedule)
+    ;; A text change made without a command, such as which-key's popup
+    ;; appearing after an idle delay, must reach the client too.
+    (after-change-functions . w-emacs-remote-server--schedule))
   "Hooks that schedule a snapshot while the server listens.")
 
 (defun w-emacs-remote-server--send (proc message)
   "Encode MESSAGE and send it to PROC."
   (process-send-string proc (w-emacs-remote-protocol-encode message)))
 
+(defun w-emacs-remote-server--size-valid-p (columns rows)
+  "Return non-nil if COLUMNS and ROWS, from a client, are a sane frame size."
+  (and (integerp columns) (integerp rows)
+       (<= 1 columns 1000) (<= 1 rows 1000)))
+
+(defun w-emacs-remote-server--fit (columns rows)
+  "Resize the selected frame to COLUMNS by ROWS, remembering its first size.
+Does nothing when `w-emacs-remote-resize-server' is nil."
+  (when w-emacs-remote-resize-server
+    (let ((frame (selected-frame)))
+      (unless w-emacs-remote-server--saved-size
+        (setq w-emacs-remote-server--saved-size
+              (list frame (frame-width frame) (frame-height frame))))
+      (set-frame-size frame columns rows))))
+
+(defun w-emacs-remote-server--restore-size ()
+  "Put back the frame size that `w-emacs-remote-server--fit' saved, if any."
+  (when w-emacs-remote-server--saved-size
+    (pcase-let ((`(,frame ,width ,height) w-emacs-remote-server--saved-size))
+      (setq w-emacs-remote-server--saved-size nil)
+      (when (frame-live-p frame)
+        (set-frame-size frame width height)))))
+
+(defun w-emacs-remote-server--release (proc)
+  "Forget PROC. When no mirroring client is left, restore the frame size."
+  (let ((greeted (process-get proc 'w-emacs-remote-greeted)))
+    (setq w-emacs-remote-server--clients
+          (delq proc w-emacs-remote-server--clients))
+    (when (and greeted (not (w-emacs-remote-server--mirrored-clients)))
+      (w-emacs-remote-server--restore-size))))
+
 (defun w-emacs-remote-server--drop (proc)
-  "Forget PROC and close its connection."
-  (setq w-emacs-remote-server--clients
-        (delq proc w-emacs-remote-server--clients))
-  (delete-process proc))
+  "Close PROC's connection and forget it."
+  (delete-process proc)
+  (w-emacs-remote-server--release proc))
 
 (defun w-emacs-remote-server--refuse (proc reason)
   "Tell PROC why it is being closed, then close it."
@@ -64,20 +117,52 @@ Requests inside this interval are coalesced into one snapshot."
     (w-emacs-remote-server--send proc (w-emacs-remote-protocol-bye reason))
     (w-emacs-remote-server--drop proc)))
 
+(defun w-emacs-remote-server--displace (proc reason)
+  "Close PROC, telling it REASON, without restoring the frame size.
+The client that replaces PROC sets the size next, so the size saved from
+before the first client must be kept."
+  (when (process-live-p proc)
+    (w-emacs-remote-server--send proc (w-emacs-remote-protocol-bye reason)))
+  (setq w-emacs-remote-server--clients
+        (delq proc w-emacs-remote-server--clients))
+  (delete-process proc))
+
+(defun w-emacs-remote-server--replace-others (proc)
+  "Close every other mirroring client, so the newest one wins (N6).
+A client that is closed is told why, and it stops instead of reconnecting."
+  (dolist (other (w-emacs-remote-server--mirrored-clients))
+    (unless (eq other proc)
+      (w-emacs-remote-server--displace other "replaced by a newer client"))))
+
 (defun w-emacs-remote-server--events-valid-p (wire)
   "Return non-nil if every event in WIRE, a vector, is an integer or a string."
   (cl-every (lambda (event) (or (integerp event) (stringp event)))
             (append wire nil)))
 
+(defun w-emacs-remote-server--wake ()
+  "Write one byte to a pipe that Emacs is waiting on, so it looks at the queue.
+Emacs checks `unread-command-events' only after its wait for input returns.
+A process filter runs after that check, so without this the queued keys
+wait until the next key or timer. The pipe's data is ignored."
+  (unless (and w-emacs-remote-server--wake-pipe
+               (process-live-p w-emacs-remote-server--wake-pipe))
+    (setq w-emacs-remote-server--wake-pipe
+          (make-pipe-process :name "w-emacs-remote-wake" :noquery t
+                             :filter #'ignore :coding 'no-conversion)))
+  (process-send-string w-emacs-remote-server--wake-pipe "w"))
+
 (defun w-emacs-remote-server--inject (wire)
   "Queue the key events in WIRE, a vector, after the ones already queued.
-Strings name symbol events such as \"f5\". The command loop reads
-`unread-command-events' in order (architecture 5.5, A3)."
+Strings name symbol events such as \"f5\". Each event is queued as a pair
+of t and the event, so the command loop records it as part of the current
+key sequence, which which-key and the echo area need. Then the loop is
+woken (architecture 5.5, A3)."
   (setq unread-command-events
         (append unread-command-events
                 (mapcar (lambda (event)
-                          (if (stringp event) (intern event) event))
-                        (append wire nil)))))
+                          (cons t (if (stringp event) (intern event) event)))
+                        (append wire nil))))
+  (w-emacs-remote-server--wake))
 
 (defun w-emacs-remote-server--handle (proc message)
   "Act on MESSAGE, a decoded message from PROC."
@@ -85,14 +170,21 @@ Strings name symbol events such as \"f5\". The command loop reads
         (greeted (process-get proc 'w-emacs-remote-greeted)))
     (cond
      ((and (not greeted) (equal type "hello"))
-      (let ((problem (w-emacs-remote-protocol-version-problem
-                      (plist-get message :version))))
+      (let ((problem (or (w-emacs-remote-protocol-version-problem
+                          (plist-get message :version))
+                         (and (not (w-emacs-remote-server--size-valid-p
+                                    (plist-get message :columns)
+                                    (plist-get message :rows)))
+                              "bad frame size in hello"))))
         (if problem
             (w-emacs-remote-server--refuse proc problem)
+          (w-emacs-remote-server--replace-others proc)
           (process-put proc 'w-emacs-remote-greeted t)
           (process-put proc 'w-emacs-remote-sent nil)
           (w-emacs-remote-server--send
            proc (w-emacs-remote-protocol-welcome w-emacs-remote-name))
+          (w-emacs-remote-server--fit (plist-get message :columns)
+                                      (plist-get message :rows))
           (w-emacs-remote-server--schedule))))
      ((not greeted)
       (w-emacs-remote-server--refuse proc "expected hello first"))
@@ -103,6 +195,12 @@ Strings name symbol events such as \"f5\". The command loop reads
       (if (w-emacs-remote-server--events-valid-p (plist-get message :events))
           (w-emacs-remote-server--inject (plist-get message :events))
         (w-emacs-remote-server--refuse proc "bad key event")))
+     ((equal type "resize")
+      (if (w-emacs-remote-server--size-valid-p (plist-get message :columns)
+                                               (plist-get message :rows))
+          (w-emacs-remote-server--fit (plist-get message :columns)
+                                      (plist-get message :rows))
+        (w-emacs-remote-server--refuse proc "bad frame size in resize")))
      ((equal type "bye")
       (w-emacs-remote-server--drop proc))
      (t
@@ -126,8 +224,7 @@ Strings name symbol events such as \"f5\". The command loop reads
 (defun w-emacs-remote-server--sentinel (proc _event)
   "Forget PROC once its connection has ended."
   (unless (process-live-p proc)
-    (setq w-emacs-remote-server--clients
-          (delq proc w-emacs-remote-server--clients))))
+    (w-emacs-remote-server--release proc)))
 
 (defun w-emacs-remote-server--accept (_listener client _message)
   "Set up CLIENT, a connection the listener has just accepted."
@@ -152,6 +249,7 @@ Strings name symbol events such as \"f5\". The command loop reads
   "Send a snapshot soon, if a client is mirroring.
 Calls are coalesced, so a burst of commands makes one snapshot."
   (when (and (not w-emacs-remote-server--timer)
+             (not w-emacs-remote-server--in-tick)
              (w-emacs-remote-server--mirrored-clients))
     (setq w-emacs-remote-server--timer
           (run-at-time w-emacs-remote-update-interval nil
@@ -170,15 +268,16 @@ Calls are coalesced, so a burst of commands makes one snapshot."
   (setq w-emacs-remote-server--timer nil)
   (let ((clients (w-emacs-remote-server--mirrored-clients)))
     (when clients
-      (condition-case err
-          (progn
-            (redisplay)
-            (let ((snapshot (w-emacs-remote-snapshot-take)))
-              (dolist (proc clients)
-                (w-emacs-remote-server--send-changes proc snapshot))))
-        (error
-         (message "w_emacs_remote: snapshot failed: %s"
-                  (error-message-string err)))))))
+      (let ((w-emacs-remote-server--in-tick t))
+        (condition-case err
+            (progn
+              (redisplay)
+              (let ((snapshot (w-emacs-remote-snapshot-take)))
+                (dolist (proc clients)
+                  (w-emacs-remote-server--send-changes proc snapshot))))
+          (error
+           (message "w_emacs_remote: snapshot failed: %s"
+                    (error-message-string err))))))))
 
 ;;; Start and stop
 
@@ -192,9 +291,13 @@ Calls are coalesced, so a burst of commands makes one snapshot."
     (setq w-emacs-remote-server--timer nil))
   (mapc #'delete-process w-emacs-remote-server--clients)
   (setq w-emacs-remote-server--clients nil)
+  (w-emacs-remote-server--restore-size)
   (when w-emacs-remote-server--listener
     (delete-process w-emacs-remote-server--listener)
-    (setq w-emacs-remote-server--listener nil)))
+    (setq w-emacs-remote-server--listener nil))
+  (when w-emacs-remote-server--wake-pipe
+    (delete-process w-emacs-remote-server--wake-pipe)
+    (setq w-emacs-remote-server--wake-pipe nil)))
 
 (defun w-emacs-remote-server-start (&optional port)
   "Listen on 127.0.0.1 at PORT and return the listening process.

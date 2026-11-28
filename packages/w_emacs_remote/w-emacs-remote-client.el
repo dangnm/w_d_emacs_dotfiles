@@ -2,8 +2,9 @@
 
 ;;; Commentary:
 
-;; Connects to a server on 127.0.0.1. In milestone M4 the port will be the
-;; local end of an SSH tunnel. Each connection keeps a queue of decoded
+;; Connects to a server on 127.0.0.1. With M4 the port is the local end of an
+;; SSH tunnel (6.2): ssh runs with -L, and this file starts it and waits for
+;; the forwarded port to accept. Each connection keeps a queue of decoded
 ;; messages. The wait helpers take the first message of a given type, which M0
 ;; needs for hello and ping. Once a handler is set (M1, the mirror), each
 ;; message goes to the handler as it arrives.
@@ -11,7 +12,9 @@
 ;;; Code:
 
 (require 'seq)
+(require 'subr-x)
 (require 'w-emacs-remote-protocol)
+(require 'w-emacs-remote-platform)
 
 (defconst w-emacs-remote-client-name "w_emacs_remote client"
   "Client name sent in hello.")
@@ -63,6 +66,115 @@
     (set-process-filter proc #'w-emacs-remote-client--filter)
     (set-process-sentinel proc #'w-emacs-remote-client--sentinel)
     proc))
+
+(defun w-emacs-remote-client-try-open (port)
+  "Return a connection to 127.0.0.1 on PORT, or nil if nothing accepts yet."
+  (condition-case nil
+      (w-emacs-remote-client-open port)
+    (file-error nil)))
+
+(defun w-emacs-remote-client-free-port ()
+  "Return a loopback port that nothing is using now, for the tunnel's end."
+  (let* ((probe (make-network-process :name "w-emacs-remote-port"
+                                      :server t :host "127.0.0.1"
+                                      :service t :noquery t))
+         (port (process-contact probe :service)))
+    (delete-process probe)
+    port))
+
+(defun w-emacs-remote-client-ssh-args (program host user ssh-port identity
+                                               local-port remote-port)
+  "Return the argument list that starts an ssh tunnel (6.2).
+PROGRAM is the full path of ssh. The tunnel listens on 127.0.0.1 only,
+LOCAL-PORT, and forwards to REMOTE-PORT on the Mac's loopback. BatchMode stops
+ssh from asking for a password. StrictHostKeyChecking=accept-new trusts a new
+host key on first use, and still refuses a changed one (9). The list goes to
+make-process, never through a shell. A name that starts with \"-\" is refused."
+  (unless (and (w-emacs-remote-platform-valid-name-p host)
+               (w-emacs-remote-platform-valid-name-p user))
+    (signal 'w-emacs-remote-fatal
+            (list "host or user is not a valid name")))
+  (append (list program "-N" "-T"
+                "-o" "BatchMode=yes"
+                "-o" "ExitOnForwardFailure=yes"
+                "-o" "StrictHostKeyChecking=accept-new"
+                "-o" "ConnectTimeout=10"
+                "-o" "ServerAliveInterval=15"
+                "-o" "ServerAliveCountMax=3"
+                "-p" (number-to-string ssh-port))
+          (and identity (list "-i" identity))
+          (list "-l" user
+                "-L" (format "127.0.0.1:%d:127.0.0.1:%d" local-port remote-port)
+                host)))
+
+(defun w-emacs-remote-client-start-tunnel (args)
+  "Start the ssh tunnel with ARGS, whose first item is the full program path.
+Its stderr goes to a buffer that `w-emacs-remote-client-stderr' reads."
+  (let* ((stderr (generate-new-buffer " *w-emacs-remote ssh*"))
+         (proc (make-process :name "w-emacs-remote-ssh"
+                             :command args
+                             :connection-type 'pipe
+                             :buffer nil
+                             :stderr stderr
+                             :noquery t)))
+    (process-put proc 'w-emacs-remote-stderr stderr)
+    proc))
+
+(defun w-emacs-remote-client-stderr (proc)
+  "Return the last three lines of ssh stderr for PROC, joined, or \"\"."
+  (let ((buffer (process-get proc 'w-emacs-remote-stderr)))
+    (if (and buffer (buffer-live-p buffer))
+        (with-current-buffer buffer
+          (string-join
+           (last (split-string (buffer-string) "\n" t "[ \t\r]+") 3)
+           "; "))
+      "")))
+
+(defun w-emacs-remote-client-stop-tunnel (proc)
+  "Stop the tunnel PROC and forget its stderr buffer."
+  (let ((buffer (process-get proc 'w-emacs-remote-stderr)))
+    (when (process-live-p proc)
+      (delete-process proc))
+    (when (buffer-live-p buffer)
+      (kill-buffer buffer))))
+
+(defun w-emacs-remote-client-fatal-stderr-p (text)
+  "Return non-nil if ssh TEXT says a retry will not help (9): a login,
+host key, or name problem."
+  (string-match-p (concat "Permission denied\\|Host key verification failed"
+                          "\\|REMOTE HOST IDENTIFICATION HAS CHANGED"
+                          "\\|Could not resolve hostname"
+                          "\\|Too many authentication failures")
+                  text))
+
+(defun w-emacs-remote-client-wait-for-tunnel (tunnel local-port timeout)
+  "Return a connection to LOCAL-PORT once TUNNEL forwards it.
+Signal `w-emacs-remote-fatal' when ssh's stderr shows a login, host key, or
+name problem. Signal a user-error when ssh exits or TIMEOUT seconds pass first.
+Both messages carry the last lines of ssh's stderr."
+  (let ((deadline (+ (float-time) timeout))
+        conn)
+    (while (and (not conn)
+                (process-live-p tunnel)
+                (< (float-time) deadline))
+      (setq conn (w-emacs-remote-client-try-open local-port))
+      (unless conn
+        (accept-process-output nil 0.1)))
+    (cond
+     (conn conn)
+     ((process-live-p tunnel)
+      (user-error "w_emacs_remote: ssh did not open the tunnel within %s s"
+                  timeout))
+     (t
+      ;; Let Emacs read ssh's last stderr lines before the tail is taken.
+      (accept-process-output nil 0.1)
+      (let* ((tail (w-emacs-remote-client-stderr tunnel))
+             (detail (if (string-empty-p tail) "no message" tail)))
+        (signal (if (w-emacs-remote-client-fatal-stderr-p tail)
+                    'w-emacs-remote-fatal
+                  'user-error)
+                (list (format "ssh stopped (exit %s): %s"
+                              (process-exit-status tunnel) detail))))))))
 
 (defun w-emacs-remote-client-set-handler (proc handler)
   "Pass each later message from PROC to HANDLER, a function of one message.
@@ -127,11 +239,13 @@ COLUMNS and ROWS default to 80 and 24."
       (- (float-time) sent))))
 
 (defun w-emacs-remote-client-close (proc)
-  "Say bye on PROC, then close it."
+  "Say bye on PROC, then close it. The server may have closed its end already,
+so a failed send is ignored."
   (when (process-live-p proc)
-    (process-send-string
-     proc (w-emacs-remote-protocol-encode
-           (w-emacs-remote-protocol-bye "client closed")))
+    (ignore-errors
+      (process-send-string
+       proc (w-emacs-remote-protocol-encode
+             (w-emacs-remote-protocol-bye "client closed"))))
     (delete-process proc)))
 
 (provide 'w-emacs-remote-client)
