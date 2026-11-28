@@ -1,0 +1,501 @@
+;;; w-emacs-remote-snapshot.el --- Snapshot  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Builds what the client needs to draw the server's frame (architecture 5.2
+;; and 5.4): the window tree, and for each window its rows. Each window has a
+;; stable ID for as long as its window object lives. Its rows are the header
+;; line (if any), the body, and the mode line (if any), so a client window that
+;; is as tall as the server window shows the same lines.
+;;
+;; Body rows come from vertical motion (A1). Vertical motion does not count the
+;; lines of overlay strings, so those are spliced in afterwards: the lines of
+;; before-strings and after-strings (vertico's candidates are after-strings).
+;; Cell columns come from current-column, not posn-col-row (A16). Faces come
+;; from get-char-property. The minibuffer is a window at the bottom of the tree.
+;;
+;; `w-emacs-remote-snapshot-messages' compares a snapshot with what one client
+;; already has, and returns only the messages that client needs.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'seq)
+(require 'w-emacs-remote-protocol)
+
+(defconst w-emacs-remote-snapshot--attributes
+  '(:foreground :background :weight :slant :underline :strike-through
+    :inverse-video)
+  "Face attributes sent to the client, in this order.")
+
+(defvar w-emacs-remote-snapshot--face-cache nil
+  "Hash table from face to attribute alist, bound while one snapshot is built.")
+
+(defvar w-emacs-remote-snapshot--ids (make-hash-table :test 'eq :weakness 'key)
+  "Maps each window object to its ID.")
+
+(defvar w-emacs-remote-snapshot--next-id 1
+  "The next window ID to hand out.")
+
+(defun w-emacs-remote-snapshot--id (window)
+  "Return the ID of WINDOW, giving it a new one the first time."
+  (or (gethash window w-emacs-remote-snapshot--ids)
+      (prog1 (puthash window w-emacs-remote-snapshot--next-id
+                      w-emacs-remote-snapshot--ids)
+        (setq w-emacs-remote-snapshot--next-id
+              (1+ w-emacs-remote-snapshot--next-id)))))
+
+;;; Face attributes
+
+(defun w-emacs-remote-snapshot--clean (value)
+  "Return VALUE in a form the client can use, or nil if it is unspecified."
+  (cond ((null value) nil)
+        ((eq value t) t)
+        ((eq value 'unspecified) nil)
+        ((stringp value)
+         (unless (string-prefix-p "unspecified-" value) value))
+        ((symbolp value) (symbol-name value))
+        ((numberp value) value)
+        ((consp value) t)))             ; underline given as a plist
+
+(defun w-emacs-remote-snapshot--attribute-value (face attribute)
+  "Return ATTRIBUTE of FACE, a face name, face spec, or list of faces, or nil.
+A nil FACE is the default face."
+  (cond ((null face)
+         (w-emacs-remote-snapshot--attribute-value 'default attribute))
+        ((symbolp face)
+         (w-emacs-remote-snapshot--clean
+          (face-attribute face attribute nil t)))
+        ((keywordp (car face))
+         (w-emacs-remote-snapshot--clean (plist-get face attribute)))
+        (t
+         (cl-some (lambda (one)
+                    (w-emacs-remote-snapshot--attribute-value one attribute))
+                  face))))
+
+(defun w-emacs-remote-snapshot--compute-attributes (face)
+  "Return the attributes of FACE as an alist ((KEYWORD . VALUE) ...)."
+  (delq nil
+        (mapcar (lambda (attribute)
+                  (let ((value (w-emacs-remote-snapshot--attribute-value
+                                face attribute)))
+                    (and value (cons attribute value))))
+                w-emacs-remote-snapshot--attributes)))
+
+(defun w-emacs-remote-snapshot--face-attributes (face)
+  "Return the attributes of FACE, using the cache while a snapshot is built."
+  (let ((key (or face 'default))
+        (table w-emacs-remote-snapshot--face-cache))
+    (if (not (hash-table-p table))
+        (w-emacs-remote-snapshot--compute-attributes face)
+      (let ((hit (gethash key table 'missing)))
+        (if (eq hit 'missing)
+            (puthash key (w-emacs-remote-snapshot--compute-attributes face)
+                     table)
+          hit)))))
+
+;;; Rows
+
+(defun w-emacs-remote-snapshot--expand (string cells logical width)
+  "Expand STRING for drawing. Return (TEXT CELLS LOGICAL CUT).
+CELLS is the cell column on the screen row, LOGICAL the column in the line
+\(tab stops depend on it), and WIDTH the window width in cells. CUT is non-nil
+when a character would pass WIDTH, so the rest of the row is left out."
+  (let ((pieces nil) (cut nil))
+    (cl-loop for char across string
+             until cut
+             do (let* ((piece
+                        (cond ((eq char ?\t)
+                               (make-string
+                                (- tab-width (mod logical tab-width)) ?\s))
+                              ((or (< char 32) (= char 127))
+                               (string ?^
+                                       (if (= char 127) ?? (logxor char 64))))
+                              (t (string char))))
+                       (taken (string-width piece)))
+                  (if (> (+ cells taken) width)
+                      (setq cut t)
+                    (push piece pieces)
+                    (setq cells (+ cells taken)
+                          logical (+ logical taken)))))
+    (list (apply #'concat (nreverse pieces)) cells logical cut)))
+
+(defun w-emacs-remote-snapshot--assemble (start limit width logical
+                                                next-change text-at face-at
+                                                skip-at)
+  "Build (TEXT . RUNS) from START to LIMIT, drawn in WIDTH cells.
+LOGICAL is the column at START. The functions say how to walk the text:
+NEXT-CHANGE (POS LIMIT) gives where the next face or visibility change is,
+TEXT-AT (FROM TO) gives the text, FACE-AT (POS) the face, and SKIP-AT (POS)
+says whether to leave the text out. RUNS holds (START LENGTH ATTRIBUTES)."
+  (let ((pos start) (cells 0) (pieces nil) (runs nil) (filled 0) (cut nil))
+    (while (and (< pos limit) (not cut))
+      (let ((next (funcall next-change pos limit)))
+        (unless (funcall skip-at pos)
+          (let* ((expanded (w-emacs-remote-snapshot--expand
+                            (funcall text-at pos next) cells logical width))
+                 (text (nth 0 expanded))
+                 (attributes (w-emacs-remote-snapshot--face-attributes
+                              (funcall face-at pos))))
+            (setq cells (nth 1 expanded)
+                  logical (nth 2 expanded)
+                  cut (nth 3 expanded))
+            (when (> (length text) 0)
+              (push text pieces)
+              (if (and runs
+                       (equal (nth 2 (car runs)) attributes)
+                       (= (+ (nth 0 (car runs)) (nth 1 (car runs))) filled))
+                  (setcar (cdr (car runs))
+                          (+ (nth 1 (car runs)) (length text)))
+                (push (list filled (length text) attributes) runs))
+              (setq filled (+ filled (length text))))))
+        (setq pos next)))
+    (cons (apply #'concat (nreverse pieces)) (nreverse runs))))
+
+(defun w-emacs-remote-snapshot--row (from to width)
+  "Return (TEXT . RUNS) for buffer text from FROM to TO, drawn in WIDTH cells.
+Invisible text is left out."
+  (w-emacs-remote-snapshot--assemble
+   from to width (save-excursion (goto-char from) (current-column))
+   (lambda (pos limit)
+     (min limit
+          (next-single-char-property-change pos 'face nil limit)
+          (next-single-char-property-change pos 'invisible nil limit)))
+   (lambda (from to) (buffer-substring-no-properties from to))
+   (lambda (pos) (get-char-property pos 'face))
+   (lambda (pos) (invisible-p pos))))
+
+(defun w-emacs-remote-snapshot--string-row (text width)
+  "Return (TEXT . RUNS) for the string TEXT, drawn in WIDTH cells."
+  (w-emacs-remote-snapshot--assemble
+   0 (length text) width 0
+   (lambda (pos limit)
+     (min limit (or (next-single-property-change pos 'face text) limit)))
+   (lambda (from to) (substring-no-properties text from to))
+   (lambda (pos) (get-text-property pos 'face text))
+   (lambda (_pos) nil)))
+
+(defun w-emacs-remote-snapshot--string-lines (string width)
+  "Return the lines of STRING as (TEXT . RUNS), split at newlines."
+  (let ((start 0)
+        (lines nil))
+    (while (string-match "\n" string start)
+      (push (w-emacs-remote-snapshot--string-row
+             (substring string start (match-beginning 0)) width)
+            lines)
+      (setq start (match-end 0)))
+    (push (w-emacs-remote-snapshot--string-row (substring string start) width)
+          lines)
+    (nreverse lines)))
+
+(defun w-emacs-remote-snapshot--decorations (window)
+  "Return (HEADER . MODE) for WINDOW, each a row or nil if the window has none."
+  (with-current-buffer (window-buffer window)
+    (let* ((width (window-body-width window))
+           (mode-face (if (eq window (selected-window))
+                          'mode-line 'mode-line-inactive))
+           (mode-text (and (> (window-mode-line-height window) 0)
+                           (format-mode-line mode-line-format mode-face
+                                             window)))
+           (header-text (and (> (window-header-line-height window) 0)
+                             (format-mode-line header-line-format
+                                               'header-line window))))
+      (cons (and header-text
+                 (w-emacs-remote-snapshot--string-row header-text width))
+            (and mode-text
+                 (w-emacs-remote-snapshot--string-row mode-text width))))))
+
+(defun w-emacs-remote-snapshot--fit (rows total)
+  "Return ROWS made exactly TOTAL long, with empty rows added or dropped."
+  (let ((count (length rows)))
+    (cond ((> count total) (seq-take rows total))
+          ((< count total) (append rows (make-list (- total count) (list ""))))
+          (t rows))))
+
+;;; Overlay strings
+
+(defun w-emacs-remote-snapshot--concat (first second)
+  "Return the row FIRST with the row SECOND after its text."
+  (let ((offset (length (car first))))
+    (cons (concat (car first) (car second))
+          (append (cdr first)
+                  (mapcar (lambda (run)
+                            (list (+ offset (nth 0 run)) (nth 1 run)
+                                  (nth 2 run)))
+                          (cdr second))))))
+
+(defun w-emacs-remote-snapshot--overlay-items (spans width)
+  "Return the overlay string lines that fall on the rows in SPANS.
+SPANS is a list of (FROM . TO), one per body row. Each item is (ROW KIND LINE):
+ROW is the row index, KIND is `before' or `after', and LINE is (TEXT . RUNS)."
+  (let* ((first (car (car spans)))
+         (last (cdr (car (last spans))))
+         (overlays (sort (overlays-in first (min (point-max) (1+ last)))
+                         (lambda (a b)
+                           (< (overlay-start a) (overlay-start b)))))
+         (items nil))
+    (dolist (overlay overlays)
+      (let ((before (overlay-get overlay 'before-string))
+            (after (overlay-get overlay 'after-string)))
+        (when before
+          (let* ((at (overlay-start overlay))
+                 (index (or (cl-position-if (lambda (span) (> (cdr span) at))
+                                            spans)
+                            (cl-position-if (lambda (span) (= (car span) at))
+                                            spans))))
+            (when index
+              (dolist (line (w-emacs-remote-snapshot--string-lines
+                             before width))
+                (push (list index 'before line) items)))))
+        (when after
+          (let ((index (cl-position-if
+                        (lambda (span) (>= (cdr span) (overlay-end overlay)))
+                        spans)))
+            (when index
+              (dolist (line (w-emacs-remote-snapshot--string-lines after width))
+                (push (list index 'after line) items)))))))
+    (nreverse items)))
+
+(defun w-emacs-remote-snapshot--splice (rows items height)
+  "Add ITEMS to ROWS, the body rows of a window, and keep HEIGHT rows.
+A before-line goes above its row, and the last before-line joins the row's
+text. An after-line goes below its row, and the first after-line joins the
+row's text. Return (ROWS . MAP), where MAP gives (OUTPUT-INDEX . SHIFT) for
+each body row. SHIFT is the width of the before-text joined to that row."
+  (let ((out nil) (count 0) (map nil))
+    (cl-loop
+     for row in rows
+     for index from 0
+     do (let* ((befores (cl-loop for item in items
+                                 when (and (= (nth 0 item) index)
+                                           (eq (nth 1 item) 'before))
+                                 collect (nth 2 item)))
+               (afters (cl-loop for item in items
+                                when (and (= (nth 0 item) index)
+                                          (eq (nth 1 item) 'after))
+                                collect (nth 2 item)))
+               (joined row))
+          (when befores
+            (setq joined (w-emacs-remote-snapshot--concat
+                          (car (last befores)) joined))
+            (dolist (line (butlast befores))
+              (push line out)
+              (cl-incf count)))
+          (when afters
+            (setq joined (w-emacs-remote-snapshot--concat joined (car afters))))
+          (push (cons count (if befores
+                                (string-width (car (car (last befores))))
+                              0))
+                map)
+          (push joined out)
+          (cl-incf count)
+          (dolist (line (cdr afters))
+            (push line out)
+            (cl-incf count))))
+    (cons (seq-take (nreverse out) height) (nreverse map))))
+
+(defun w-emacs-remote-snapshot--cursor-row (point spans)
+  "Return the index of the body row in SPANS that holds POINT, or nil.
+Each span is (FROM . TO). Point at the end of the buffer is on the row that
+ends there, unless the buffer ends in a newline: then it is on the empty row
+after that newline."
+  (or (cl-position-if (lambda (span)
+                        (and (<= (car span) point) (< point (cdr span))))
+                      spans)
+      (if (and (> point (point-min)) (eq (char-before point) ?\n))
+          (cl-position-if (lambda (span) (= (car span) point)) spans)
+        (cl-position-if (lambda (span) (= (cdr span) point)) spans))))
+
+;;; Window rows
+
+(defun w-emacs-remote-snapshot--window-rows (window)
+  "Return (ROWS . CURSOR) for WINDOW.
+ROWS has one (TEXT . RUNS) for each line of the window, from the header line
+down to the mode line. CURSOR is (COLUMN . ROW), counted from the top line of
+the window, or nil when point is not on screen."
+  (with-current-buffer (window-buffer window)
+    (save-excursion
+      (let* ((height (window-body-height window))
+             (width (window-body-width window))
+             (total (window-total-height window))
+             (point (window-point window))
+             (decorations (w-emacs-remote-snapshot--decorations window))
+             (header (car decorations))
+             (mode (cdr decorations))
+             (rows nil)
+             (spans nil))
+        (goto-char (window-start window))
+        (dotimes (_ height)
+          (let* ((from (point))
+                 (_moved (vertical-motion 1 window))
+                 (to (point))
+                 (end (if (and (> to from) (eq (char-before to) ?\n))
+                          (1- to)
+                        to)))
+            (push (cons from to) spans)
+            (push (w-emacs-remote-snapshot--row from end width) rows)))
+        (setq rows (nreverse rows)
+              spans (nreverse spans))
+        (let* ((spliced (w-emacs-remote-snapshot--splice
+                         rows
+                         (w-emacs-remote-snapshot--overlay-items spans width)
+                         height))
+               (body (car spliced))
+               (cursor-index (w-emacs-remote-snapshot--cursor-row point spans))
+               (cursor-out (and cursor-index
+                                (car (nth cursor-index (cdr spliced)))))
+               (cursor-shift (and cursor-index
+                                  (cdr (nth cursor-index (cdr spliced)))))
+               (offset (if header 1 0)))
+          (cons (w-emacs-remote-snapshot--fit
+                 (append (and header (list header)) body (and mode (list mode)))
+                 total)
+                ;; The column is counted in the row text that is sent, so
+                ;; before-text and invisible text are handled as drawn.
+                (and cursor-out
+                     (< cursor-out height)
+                     (cons (+ cursor-shift
+                              (string-width
+                               (car (w-emacs-remote-snapshot--row
+                                     (car (nth cursor-index spans)) point
+                                     most-positive-fixnum))))
+                           (+ cursor-out offset)))))))))
+
+;;; Tree and snapshot
+
+(defun w-emacs-remote-snapshot--leaf (window kind cursor-p)
+  "Return the leaf for WINDOW, of KIND. Its cursor is kept if CURSOR-P."
+  (let ((described (w-emacs-remote-snapshot--window-rows window)))
+    (list :id (w-emacs-remote-snapshot--id window)
+          :kind kind
+          :lines (window-total-height window)
+          :cells (window-total-width window)
+          :rows (car described)
+          :cursor (and cursor-p (cdr described)))))
+
+(defun w-emacs-remote-snapshot--walk (tree cursor-window)
+  "Return (NODE . LEAVES) for TREE, a part of `window-tree'.
+TREE is a window, or (DIRECTION EDGES . CHILDREN) where DIRECTION is t for
+stacked children and nil for side-by-side children. NODE is a layout node:
+\(:id :kind :lines :cells) for a leaf, or (:split KIND :lines :cells :children)
+for a split. LEAVES are the leaves in tree order."
+  (if (windowp tree)
+      (let ((leaf (w-emacs-remote-snapshot--leaf
+                   tree "text" (eq tree cursor-window))))
+        (cons (list :id (plist-get leaf :id) :kind "text"
+                    :lines (plist-get leaf :lines)
+                    :cells (plist-get leaf :cells))
+              (list leaf)))
+    (let ((edges (nth 1 tree))
+          (nodes nil)
+          (leaves nil))
+      (dolist (child (nthcdr 2 tree))
+        (let ((walked (w-emacs-remote-snapshot--walk child cursor-window)))
+          (push (car walked) nodes)
+          (setq leaves (append leaves (cdr walked)))))
+      (cons (list :split (if (car tree) "stacked" "side")
+                  :lines (- (nth 3 edges) (nth 1 edges))
+                  :cells (- (nth 2 edges) (nth 0 edges))
+                  :children (nreverse nodes))
+            leaves))))
+
+(defun w-emacs-remote-snapshot-take ()
+  "Return the selected frame as a plist:
+:frame (:cells :lines), :tree (a layout node for the whole frame, with the
+minibuffer as the bottom child), and :windows (every leaf, each with :id,
+:kind, :lines, :cells, :rows, and :cursor, which is (COLUMN . ROW) or nil)."
+  (let* ((cursor-window (if (window-minibuffer-p)
+                            (minibuffer-window)
+                          (selected-window)))
+         (w-emacs-remote-snapshot--face-cache (make-hash-table :test 'equal))
+         (walked (w-emacs-remote-snapshot--walk (car (window-tree))
+                                                cursor-window))
+         (mini (minibuffer-window))
+         (mini-leaf (w-emacs-remote-snapshot--leaf
+                     mini "minibuffer" (eq mini cursor-window)))
+         (mini-node (list :id (plist-get mini-leaf :id) :kind "minibuffer"
+                          :lines (plist-get mini-leaf :lines)
+                          :cells (plist-get mini-leaf :cells))))
+    (list :frame (list :cells (frame-width) :lines (frame-height))
+          :tree (list :split "stacked"
+                      :lines (frame-height) :cells (frame-width)
+                      :children (list (car walked) mini-node))
+          :windows (append (cdr walked) (list mini-leaf)))))
+
+;;; Delta
+
+(defun w-emacs-remote-snapshot-messages (snapshot sent)
+  "Return (MESSAGES . NEW-SENT) for one client.
+SNAPSHOT is from `w-emacs-remote-snapshot-take'. SENT is what this client
+already has: nil for a new client, otherwise the NEW-SENT from the last call.
+MESSAGES are in order: faces, layout, lines, cursor. Only changed rows are sent.
+A changed layout resends every row."
+  (let* ((frame (plist-get snapshot :frame))
+         (tree (plist-get snapshot :tree))
+         (windows (plist-get snapshot :windows))
+         (layout (list frame tree))
+         (layout-changed (not (equal layout (plist-get sent :layout))))
+         (old-rows (if layout-changed nil (plist-get sent :rows)))
+         (faces (plist-get sent :faces))
+         (next-face (or (plist-get sent :next-face) 0))
+         (new-faces nil)
+         (new-rows nil)
+         (lines-messages nil)
+         (cursor-message nil)
+         (new-cursor (plist-get sent :cursor)))
+    (cl-flet ((face-id (attributes)
+                (or (cdr (assoc attributes faces))
+                    (prog1 next-face
+                      (push (cons attributes next-face) faces)
+                      (push (cons next-face attributes) new-faces)
+                      (setq next-face (1+ next-face))))))
+      (dolist (window windows)
+        (let* ((id (plist-get window :id))
+               (rows (plist-get window :rows))
+               (old (cdr (assq id old-rows)))
+               (wire
+                (mapcar (lambda (row)
+                          (cons (car row)
+                                (mapcar (lambda (run)
+                                          (list (nth 0 run) (nth 1 run)
+                                                (face-id (nth 2 run))))
+                                        (cdr row))))
+                        rows))
+               (changed (cl-loop for row in rows
+                                 for index from 0
+                                 unless (equal row (nth index old))
+                                 collect index)))
+          (push (cons id rows) new-rows)
+          (when changed
+            (let ((start (car changed))
+                  (end (car (last changed))))
+              (push (w-emacs-remote-protocol-lines
+                     id start (cl-subseq wire start (1+ end)))
+                    lines-messages)))))
+      (let ((cursor-window (cl-find-if (lambda (window)
+                                         (plist-get window :cursor))
+                                       windows)))
+        (when cursor-window
+          (let ((cell (plist-get cursor-window :cursor)))
+            (setq new-cursor (list (plist-get cursor-window :id)
+                                   (car cell) (cdr cell)))
+            (when (or layout-changed
+                      (not (equal new-cursor (plist-get sent :cursor))))
+              (setq cursor-message
+                    (w-emacs-remote-protocol-cursor
+                     (nth 0 new-cursor) (nth 1 new-cursor)
+                     (nth 2 new-cursor))))))))
+    (cons (append (when new-faces
+                    (list (w-emacs-remote-protocol-faces (reverse new-faces))))
+                  (when layout-changed
+                    (list (w-emacs-remote-protocol-layout frame tree)))
+                  (reverse lines-messages)
+                  (when cursor-message (list cursor-message)))
+          (list :layout layout
+                :faces faces
+                :next-face next-face
+                :rows (reverse new-rows)
+                :cursor new-cursor))))
+
+(provide 'w-emacs-remote-snapshot)
+;;; w-emacs-remote-snapshot.el ends here

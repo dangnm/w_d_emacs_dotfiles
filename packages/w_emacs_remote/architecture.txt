@@ -1,10 +1,24 @@
 w_emacs_remote - Architecture Design
 ====================================
 
-Status:   DRAFT - design only. No code written yet.
+Status:   DRAFT. M0 and M1 are built. See Build scope.
 Date:     2026-11-24
-Revised:  2026-11-25 (platform detection, 6.1 and 6.8; reuse review, 18)
+Revised:  2026-11-28 (spike on macOS: A1, A2, A3 pass; A16 settled; M1 built)
 Location: packages/w_emacs_remote/architecture.txt
+
+Build scope
+-----------
+  First build: M0, the GUI spike, M1 to M3, and M4 with typed addresses and
+  connect history.
+
+  Later version: LAN discovery (6.8, M4b). Its decisions are D10, D11, D13,
+  and D14. Its assumptions are A7 to A10, A12 to A15, and A18. The WSL2
+  mirrored and NAT split (6.1) and the route and ipconfig lookups serve only
+  discovery, so they move with it.
+
+  Platform detection in the first build: system type, the WSL marker, the
+  WSL1 and unknown stops, the ssh program, and preflight. A11 stays: a typed
+  name must resolve in ssh.exe, so typed addresses are the safe Windows path.
 
 
 1. Purpose
@@ -108,8 +122,15 @@ Data flow:
     - region:        region runs added to the face runs
     - mode line and header line as formatted text with faces
 
-  Layout comes from window-tree, and the cursor cell from posn-col-row
-  (section 18).
+  Layout comes from window-tree. The cursor row comes from vertical motion
+  (A1). The cursor column comes from current-column, not posn-col-row, which
+  was one cell low after a wide character in the macOS GUI check (A16).
+  See section 18.
+  M2: each window has a stable ID, for as long as its window object lives.
+  The layout is the window tree, with the minibuffer as the bottom child.
+  Each window's rows are its header line (if any), its body, and its mode line
+  (if any), so the client window has the same height as the server window.
+  The header and mode line text come from format-mode-line.
 
   Effective face per character = text-property face, merged with overlay
   faces by the face rule below. This covers isearch, show-paren, hl-line, and
@@ -144,7 +165,8 @@ Data flow:
   content becomes supported again.
 
 5.4 Delta engine
-  - Each screen line gets a hash of its text and runs.
+  - Each screen line gets a hash of its text and runs. M1 compares the rows
+    directly (equal); hashes can come later with the same result.
   - A patch carries only the lines whose hash changed, per window.
   - Layout changes (window added, removed, resized, or moved) send a full
     layout message instead of a patch.
@@ -153,6 +175,8 @@ Data flow:
     read with face-all-attributes (section 18).
     Later messages refer to the face by ID. New faces are added as they
     appear.
+  - Cells: a wide character (CJK) takes two cells. current-column counts it
+    that way, and it matched the drawn cells in the macOS check (A16).
   - Sanitizing: control characters are replaced with visible placeholders.
     Lines longer than the window are cut at the window width.
 
@@ -164,6 +188,8 @@ Data flow:
     when Lisp yields, so a C-g cannot interrupt a command that is already
     running on the server (A17, D15, R10).
   - The client does not echo or predict locally. It waits for the patch.
+  - Keys run through the server's own keymaps, modal ones included. With
+    evil in normal state on the server, "a" is evil-append there (A3).
   - Mouse events are not handled in v1.
 
 5.6 Frame size
@@ -269,6 +295,9 @@ Data flow:
 
 6.5 Renderer
   - One mirror buffer per server window, named "*remote:<host>:<id>*".
+    M2 builds one buffer per window, as above. The client frame has no
+    minibuffer of its own. It is sized to the server frame in characters, so
+    the layouts match without a server resize (D2 is still open).
   - Buffer contents are only the visible screen lines (not the whole buffer),
     so the client never scrolls on its own. Scrolling is done on the server.
   - Lines are inserted and replaced in place. Only changed lines are touched.
@@ -290,7 +319,8 @@ Data flow:
 
 6.6 Key capture
   - Mirror buffers use a minor mode whose keymap captures every key and sends
-    it to the server.
+    it to the server. Its keymap is also placed in emulation-mode-map-alists,
+    so it wins over evil and other minor-mode maps (M1).
   - Evil and the Doom leader are disabled in mirror buffers (evil-emacs state
     or local evil off), so the server receives SPC and the other keys.
   - A small client-side escape prefix (default C-c r, open decision D1) is the
@@ -300,6 +330,8 @@ Data flow:
     buffer:
         SPC o t r c    connect to the server
         SPC o t r d    disconnect
+    For testing (M2), config.org uses SPC o t s to serve and SPC o t c to
+    connect. The planned keys above come with M4.
     Inside a mirror buffer, SPC goes to the server, so these keys are not
     available there. Disconnect is also available from the escape prefix.
   - Whether the capture covers every key, including keys bound globally on
@@ -347,7 +379,7 @@ Data flow:
     - A command removes one entry. No key is assigned yet (see D9).
 
 
-6.8 LAN discovery
+6.8 LAN discovery (later version, see Build scope)
   Purpose: list servers on the LAN in the connect prompt, without changing
   any client's network setup. The client does not listen for multicast. It
   asks each address on the subnet directly.
@@ -439,9 +471,11 @@ Data flow:
   name (for example "f5" or "return").
 
 7.4 Server to client
-  welcome    version, server name, frame columns, rows
+  welcome    version, server name, frame columns, rows (M0 sends version
+             and name only; frame size comes with M1)
   faces      new face IDs and their resolved attributes
-  layout     full window tree and window kinds (text, minibuffer, unsupported)
+  layout     frame size, and the full window tree with each window's kind
+             (text, minibuffer, unsupported) and size (M2)
   lines      full or partial screen lines for one window:
              window ID, start row, list of lines
              each line: text, list of runs (start, length, face ID)
@@ -590,12 +624,15 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
                                   keymaps, global mode wiring
     w-emacs-remote-protocol.el    framing, encode and decode, versions,
                                   message builders
-    w-emacs-remote-server.el      listener, snapshot builder, delta engine,
-                                  key injection, frame resize,
-                                  unsupported detection, dns-sd advertisement
-    w-emacs-remote-client.el      ssh and network connection, mirror frame,
-                                  layout rebuilder, renderer, face mapping,
-                                  key capture, error panels
+    w-emacs-remote-snapshot.el    what the client draws: rows, faces, cursor,
+                                  and the changes since the last snapshot (M1)
+    w-emacs-remote-server.el      listener, snapshot schedule, key injection,
+                                  frame resize, unsupported detection,
+                                  dns-sd advertisement
+    w-emacs-remote-client.el      ssh and network connection, message handler
+    w-emacs-remote-mirror.el      mirror frame and buffer, renderer, face
+                                  mapping, key capture, escape prefix (M1).
+                                  Layout rebuilder and error panels come later
     w-emacs-remote-platform.el    platform detection, ssh program, subnet and
                                   gateway lookup, preflight checks (no UI)
     w-emacs-remote-history.el     saved connections: load, save, dedupe,
@@ -610,7 +647,7 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
 13. Open decisions
 ------------------
 
-  D1  Escape prefix used inside a mirror buffer. Default proposed: C-c r.
+  D1  Escape prefix used inside a mirror buffer. Decided: C-c r (2026-11-28).
       The connect and disconnect keys (SPC o t r c, SPC o t r d) are decided
       (section 6.6). D1 covers only the keys used inside mirror buffers.
   D2  Resize the Mac's Emacs frame to match the client while connected.
@@ -698,7 +735,7 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
       Dropping the network and reconnecting restores the same server state.
       Each failure in section 9 shows its own message.
 
-  M4b Discovery
+  M4b Discovery (later version, see Build scope)
       Mac advertises with dns-sd while server mode is on. Each client sweeps
       on connect, with the subnet source for its profile (6.1, 6.8). WSL2
       mirrored mode is detected and reported in the status line. Packets are
@@ -770,9 +807,19 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
 
   A1  Visible screen lines can be computed with vertical motion from
       window-start, matching the server's wrapping.
+      Result (macOS GUI, 2026-11-28): PASS for wrapped ASCII text: 64 rows
+      and 33 logical lines, no mismatches. Wide characters not tested here.
   A2  The cursor position can be computed as column and row inside a window.
+      Result: PASS for wrapped ASCII text (400 cursor cells). Wide characters
+      and tabs are not covered; see A16.
   A3  Keys can be injected into the server's command loop in order, without
       breaking prefix keys or the minibuffer.
+      Result (macOS, 2026-11-28): PASS. The prefix key and the minibuffer
+      match, the command loop ran a, b, c, C-x 3, d in order, and the text is
+      "abcd" with two windows. The first run's "bcd" was not a lost key: "a"
+      ran as evil-append, because evil was on in the test buffer. Evil turns
+      itself on again when a buffer is shown (reproduced in batch with Doom's
+      evil). The spike now turns evil off before the loop.
   A4  The client's key capture covers every key in mirror buffers, including
       keys bound globally on the client.
   A5  Window trees can be rebuilt on the client with the same character
@@ -800,6 +847,12 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
       mirrored as well as on macOS. Verified on macOS only.
   A16 posn-col-row returns character cells in a GUI frame. Batch mode has no
       redisplay, so the prototype must check it.
+      Result: FAIL on macOS. After a CJK wide character, the next two
+      characters and the tab were one cell low in posn-col-row; e onward
+      matched. current-column matched the drawn cell (pixel x) for all 9
+      positions. The line with 中 is 1.11 character heights tall, so pixel
+      rows are not uniform. Design: columns from current-column, rows from
+      screen lines, no pixel arithmetic.
   A17 C-g from the client interrupts a busy server command. Expected: no. A
       process filter runs only when Lisp yields (checked with a pipe: 0 calls
       during a 2 s busy loop, 1 call after it). SIGINT as a quit path is
@@ -878,8 +931,8 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
     unread-command-events    ordinary keys, in order (5.5, A3). C-g is excluded
                              (see below).
     window-tree              layout message (5.2, 6.4). Needs a GUI check.
-    posn-col-row,            cursor cell (5.2, A2). Needs a GUI check (A16).
-    posn-at-point
+    posn-col-row,            cursor row (A1). Column not used: off after wide
+    posn-at-point            characters (A16). Columns use current-column.
     completing-read          connect prompt (6.7). Documented.
 
   Rebuilt or changed:
@@ -942,8 +995,35 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
 19. Next step
 -------------
 
-  Review this document. Answer D1-D15, especially D2 (resize), D8
-  (SPC o t conflict), D9 (forget key), D10, D11, D13 (WSL2 mirrored
-  mode), D14 (Windows sweep), and D15 (C-g). Run the Windows checks in
-  section 18 before M4b. After that, the first build step is M0 on one
-  machine, with no SSH and no UI, to test the protocol.
+  M0 is built: protocol, and hello, welcome, ping, pong, and bye over
+  loopback, with ERT tests in w-emacs-remote-tests.el.
+
+  GUI spike on one window, run on macOS (2026-11-28): A1, A2 (wrapped ASCII),
+  and A3 pass. A16 fails on columns: posn-col-row is one cell low after a
+  wide character, so columns come from current-column, which matched the
+  drawn cells. Not yet tested: a wide character at a wrap point, and tabs in
+  the cursor check. Test them in M1.
+
+  M1 was checked in a GUI on macOS over loopback, two Emacs instances (server
+  in the Doom Emacs, mirror in a -Q Emacs): works smoothly, per the user. Not
+  yet confirmed item by item: C-g, CJK wrapping, faces, and evil in the mirror.
+
+  M2 is built: window tree, one buffer per window, header and mode lines, the
+  minibuffer as a window, and the client frame sized to the server frame.
+  First GUI test (SPC p f, find file): the candidates were missing on the
+  client. Vertico draws them as overlay strings, which vertical motion does
+  not count. Fixed: before-strings and after-strings are spliced into the
+  rows, and the cursor row comes from the row spans. The cursor column is
+  counted in the row text that is sent, so before-text and invisible text are
+  handled as drawn (it used buffer columns before, which ignored both). Batch:
+  24 ERT tests pass.
+  Still open: the client's mode line row was blank, and format-mode-line
+  returns "" in batch, so the GUI must confirm it. An overlay string in the
+  middle of a line is approximated: before-strings go at the start of the row,
+  after-strings at its end.
+
+  Decisions: D1 decided (C-c r). D2, D8, and D9 before M4. Defaults
+  proposed for D3, D4, D6, D7, D12, and D15; confirm. D5 looks answered
+  (Emacs 31.1). D10, D11, D13, and D14 belong to the discovery version.
+
+  Before M4 on Windows: run the ping check for A11 in PowerShell (section 18).

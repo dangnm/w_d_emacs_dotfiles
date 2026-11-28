@@ -929,6 +929,54 @@ Two-pane code reader: source on the left, AI explanations (Vietnamese) on the ri
 (map! :leader :desc "Explain block" "c b" #'code-reader-explain-block)
 (map! :leader :desc "Explain function" "c F" #'code-reader-explain-function)
 #+END_SRC
+** w_emacs_remote (mirror another Emacs)
+Mirror this Doom Emacs in a second Emacs on the same machine. Design: ~packages/w_emacs_remote/architecture.txt~.
+- ~SPC o t s~ serve: make this Emacs the server on 127.0.0.1 (port 17853)
+- ~SPC o t c~ connect: open the server's windows in a new frame (run it in the other Emacs)
+- In the mirror, ~C-c r d~ disconnects and ~C-c r s~ shows status
+
+#+BEGIN_SRC emacs-lisp
+(setq w-emacs-remote-path (format "%s/packages/w_emacs_remote" w-dotfiles-folder-path))
+(add-to-list 'load-path w-emacs-remote-path)
+(autoload 'w-emacs-remote-server-listen "w-emacs-remote-server" nil t)
+(autoload 'w-emacs-remote-mirror-open "w-emacs-remote-mirror" nil t)
+
+(defvar w/w-emacs-remote-session nil
+  "The mirror session opened by ~SPC o t c~.")
+
+(defun w/w-emacs-remote-serve ()
+  "Make this Emacs the w_emacs_remote server (SPC o t s)."
+  (interactive)
+  (condition-case _err
+      (w-emacs-remote-server-listen)
+    (file-error
+     (user-error "w_emacs_remote: port %d is in use by another Emacs"
+                 w-emacs-remote-server-port))))
+
+(defun w/w-emacs-remote-connect ()
+  "Open the mirror of the server on this machine (SPC o t c)."
+  (interactive)
+  (require 'w-emacs-remote-mirror)
+  (cond
+   ((bound-and-true-p w-emacs-remote-server--listener)
+    (user-error "This Emacs is the server. Press SPC o t c in the other Emacs"))
+   ((and w/w-emacs-remote-session
+         (process-live-p
+          (w-emacs-remote-mirror-session-proc w/w-emacs-remote-session)))
+    (message "w_emacs_remote: already connected"))
+   (t
+    (condition-case err
+        (setq w/w-emacs-remote-session
+              (w-emacs-remote-mirror-open w-emacs-remote-server-port))
+      (error
+       (user-error "w_emacs_remote: no server on 127.0.0.1:%d (%s). Press SPC o t s in the server Emacs first"
+                   w-emacs-remote-server-port (error-message-string err)))))))
+
+(map! :leader
+      :desc "w_emacs_remote: serve this Emacs" "o t s" #'w/w-emacs-remote-serve
+      :desc "w_emacs_remote: connect to server" "o t c" #'w/w-emacs-remote-connect)
+#+END_SRC
+
 * Tips
 ** Emacs
 - User ~Ctrl Z~ or ~evil-emacs-state~ to toggle Emacs mode & Vi mode
