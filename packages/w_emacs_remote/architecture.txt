@@ -111,6 +111,10 @@ Data flow:
     - after-change-functions: text that changes with no command, such as the
       which-key popup after its idle delay. Without this the client keeps the
       old popup until the next key.
+    - the echo area, polled every 0.1 s while the server listens. Its text is
+      not in a buffer, so no hook sees it: messages and the prefix hint such as
+      "SPC-". The minibuffer row sends the echo text when no minibuffer input
+      is active (2026-11-28: the hint and messages were missing on the client).
   Updates are coalesced: a timer (run-at-time) waits for an idle interval
   (proposed 15-20 ms) so a burst of commands produces one patch (section 18).
 
@@ -149,7 +153,12 @@ Data flow:
   overlay background and a text foreground must both survive (section 18).
 
   Invisible text is skipped (invisible-p). Display strings are replaced by
-  their text. Overlay before-string and after-string are included.
+  their text. Overlay before-string and after-string are included, except two
+  kinds that are left out: strings in invisible text, and strings whose display
+  property puts them in a fringe or margin. Magit uses both. Its section markers
+  are "fringe" with (left-fringe BITMAP FACE), and its commit dates are "o" with
+  ((margin right-margin) TEXT). Their text is only a placeholder, and the client
+  does not draw fringes or margins yet, so they are not sent.
   (`(space ...)` display specs become spaces, approximated by width.)
 
   Minibuffer: the minibuffer window is a window like the others, with kind
@@ -339,9 +348,18 @@ Data flow:
     (for example, a face change when the cursor moved). Checked against the
     real server in a terminal Emacs 31.1, and by a test that fails without it.
   - Mirror buffers are read-only, have no file, and have autosave and backup
-    off. This Emacs's own line highlight (global-hl-line-mode) and paren match
-    (show-paren) are off in them too. They would be drawn over the server's
-    faces, and the line highlight would hide the server's region.
+    off. This Emacs's own line highlight and paren match are off in them too.
+    They would be drawn over the server's faces, and the line highlight would
+    hide the server's region. Doom's sticky-window line highlight does not read
+    the buffer-local global-hl-line-mode. It matches global-hl-line-buffers for
+    each window's buffer, so the mirror sets that to nil as well. Checked by a
+    test that calls global-hl-line-window-redisplay, the function that draws it.
+  - A character the client's font lacks is drawn by Emacs as a hex code, in a
+    box that takes two lines (for example U+F0C13 becomes "0F0" over "C13").
+    The server draws its mode line whole. A client row is one line of a text
+    window, so the bottom of the box is cut off by the window below (seen in
+    the Doom mode line, in the client's screenshots). Mirror buffers draw these
+    as one-line empty boxes (glyphless-char-display, extra slot 0).
   - Variable-pitch text is shown in monospace. Content whose column alignment
     depends on variable-pitch fonts may drift.
   - Unsupported windows show an error panel:

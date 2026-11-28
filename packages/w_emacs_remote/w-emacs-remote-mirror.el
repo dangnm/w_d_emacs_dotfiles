@@ -772,11 +772,20 @@ disconnected are dropped, not queued (9)."
   (setq-local cursor-in-non-selected-windows nil)
   (setq-local backup-inhibited t)
   ;; Highlights made on this Emacs would be drawn over the server's faces, and
-  ;; the current-line one would hide the server's region. global-hl-line-mode
-  ;; draws in the buffer of the selected window, so it is switched off here
-  ;; with a buffer-local value (see its commentary). show-paren is off too.
+  ;; the current-line one would hide the server's region. Doom's sticky-window
+  ;; current-line highlight checks `global-hl-line-buffers' for each window's
+  ;; buffer, and Doom's rule includes special-mode, so an empty value excludes
+  ;; the mirror. The mode switch is also off locally. show-paren is off too.
+  (setq-local global-hl-line-buffers nil)
   (setq-local global-hl-line-mode nil)
   (setq-local show-paren-mode nil)
+  ;; A character the font lacks is drawn as a two-line hex box by default. The
+  ;; client gives each row one line, so the bottom of the box is cut off by the
+  ;; window below (the mode line, with Doom's icons). A one-line empty box fits.
+  (setq-local glyphless-char-display
+              (let ((table (copy-sequence glyphless-char-display)))
+                (set-char-table-extra-slot table 0 'empty-box)
+                table))
   (auto-save-mode -1)
   (when (fboundp 'evil-local-mode)
     (evil-local-mode -1))

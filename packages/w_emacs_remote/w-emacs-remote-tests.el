@@ -519,6 +519,44 @@ without a key press."
               (should (equal (nth 1 described) '(15 . 0)))))
         (with-current-buffer buffer (remove-overlays))))))
 
+(ert-deftest w-emacs-remote-snapshot-leaves-out-fringe-and-margin-strings ()
+  ;; Magit puts a fringe marker and a right-margin date on section lines. Their
+  ;; text is only a placeholder ("fringe", "o"), so no row may show it.
+  (save-window-excursion
+    (let ((buffer (w-emacs-remote-test--show "Untracked files\nStaged\n")))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (overlay-put (make-overlay 1 1) 'before-string
+                           (propertize "fringe" 'display
+                                       '(left-fringe magit-fringe-bitmap> fringe)))
+              (overlay-put (make-overlay 1 1) 'before-string
+                           (propertize "o" 'display '((margin right-margin) " ")))
+              (overlay-put (make-overlay (point-max) (point-max)) 'after-string
+                           (propertize "o" 'display '((margin right-margin) " "))))
+            (let ((rows (car (w-emacs-remote-snapshot--window-rows
+                              (selected-window)))))
+              (should (equal (car (nth 0 rows)) "Untracked files"))
+              (should (equal (car (nth 1 rows)) "Staged"))))
+        (with-current-buffer buffer (remove-overlays))))))
+
+(ert-deftest w-emacs-remote-snapshot-leaves-out-strings-in-invisible-text ()
+  ;; The lines of a collapsed section are invisible. An overlay string on one of
+  ;; them must not be drawn above the next visible row.
+  (save-window-excursion
+    (let ((buffer (w-emacs-remote-test--show "one\ntwo\nthree\n")))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (put-text-property 5 8 'invisible t)
+              (overlay-put (make-overlay 5 5) 'before-string "o"))
+            (let ((rows (car (w-emacs-remote-snapshot--window-rows
+                              (selected-window)))))
+              (should (equal (car (nth 0 rows)) "one"))
+              (should (equal (car (nth 1 rows)) ""))
+              (should (equal (car (nth 2 rows)) "three"))))
+        (with-current-buffer buffer (remove-overlays))))))
+
 (ert-deftest w-emacs-remote-snapshot-cursor-skips-invisible-text ()
   ;; Invisible text is not drawn, so the cursor column does not count it.
   (save-window-excursion
@@ -1022,20 +1060,43 @@ without a key press."
 
 (ert-deftest w-emacs-remote-mirror-keeps-client-highlights-off ()
   "A line or paren highlight made on this Emacs would be drawn over the
-server's faces, and would hide the server's region."
+server's faces, and would hide the server's region. With Doom's settings
+(sticky window), the redisplay hook that draws the current line matches
+buffers by `global-hl-line-buffers', not by the buffer-local mode, so the
+mirror must be excluded there too."
   (let* ((session (make-w-emacs-remote-mirror-session :port 17853))
          (buffer (w-emacs-remote-mirror--buffer session 1))
          (global-hl-line-mode t)
+         (global-hl-line-sticky-flag 'window)
+         (global-hl-line-buffers (lambda (_buffer) t))
          (show-paren-mode t))
     (unwind-protect
-        (progn
+        (save-window-excursion
           (w-emacs-remote-mirror--reset buffer 3)
           (should-not (buffer-local-value 'global-hl-line-mode buffer))
           (should-not (buffer-local-value 'show-paren-mode buffer))
+          (set-window-buffer (selected-window) buffer)
           (with-current-buffer buffer
-            (goto-char (point-min))
+            (goto-char (point-min)))
+          (global-hl-line-window-redisplay (selected-window))
+          (should-not (window-parameter (selected-window) 'hl-line-overlay))
+          (with-current-buffer buffer
             (global-hl-line-highlight)
-            (should-not (overlays-in (point-min) (point-max)))))
+            (should-not (overlays-in (point-min) (point-max))))
+          (set-window-parameter (selected-window) 'hl-line-overlay nil))
+      (kill-buffer buffer))))
+
+(ert-deftest w-emacs-remote-mirror-missing-glyphs-take-one-line ()
+  "A character the font lacks is drawn as a two-line hex box by default, which
+makes its row taller than the line the client gives it, so the row is cut off
+by the window below (the mode line, in the Doom setup). Mirror buffers draw
+those as one-line empty boxes."
+  (let* ((session (make-w-emacs-remote-mirror-session :port 17853))
+         (buffer (w-emacs-remote-mirror--buffer session 1)))
+    (unwind-protect
+        (should (eq (char-table-extra-slot
+                     (buffer-local-value 'glyphless-char-display buffer) 0)
+                    'empty-box))
       (kill-buffer buffer))))
 
 (ert-deftest w-emacs-remote-status-describes-each-state ()
@@ -1154,6 +1215,30 @@ and the wake pipe is written so a waiting Emacs reads them."
               (should (equal before (window-list nil 'nomini)))))
         (dolist (entry (w-emacs-remote-mirror-session-buffers session))
           (kill-buffer (cdr entry)))))))
+
+;; Batch Emacs has no echo area, so `current-message' is stubbed here.
+
+(ert-deftest w-emacs-remote-snapshot-sends-echo-area-text ()
+  "The echo area text reaches the minibuffer row of the snapshot."
+  (cl-letf (((symbol-function 'current-message)
+             (lambda () "echo test 42")))
+    (let* ((snap (w-emacs-remote-snapshot-take))
+           (mini (cl-find-if (lambda (win)
+                               (equal (plist-get win :kind) "minibuffer"))
+                             (plist-get snap :windows))))
+      (should (string-prefix-p
+               "echo test 42" (car (car (plist-get mini :rows))))))))
+
+(ert-deftest w-emacs-remote-server-watches-echo-area ()
+  "The echo watcher records a new message, and records a change of text."
+  (let ((w-emacs-remote-server--echo-seen nil)
+        (echo "watch one"))
+    (cl-letf (((symbol-function 'current-message) (lambda () echo)))
+      (w-emacs-remote-server--watch-echo)
+      (should (equal (car w-emacs-remote-server--echo-seen) "watch one"))
+      (setq echo "watch two")
+      (w-emacs-remote-server--watch-echo)
+      (should (equal (car w-emacs-remote-server--echo-seen) "watch two")))))
 
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here

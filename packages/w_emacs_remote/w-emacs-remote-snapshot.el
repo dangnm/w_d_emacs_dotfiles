@@ -264,10 +264,29 @@ Invisible text is left out."
                                   (nth 2 run)))
                           (cdr second))))))
 
+(defun w-emacs-remote-snapshot--text-string (string pos)
+  "Return STRING if it is drawn in the text, or nil. POS is the overlay's start.
+A string is left out when POS is in invisible text, or when its display property
+puts it in a fringe or margin, such as (left-fringe BITMAP FACE) or
+\((margin right-margin) TEXT). Magit's section markers and commit dates are
+such strings, and their own text (\"fringe\", \"o\") is only a placeholder.
+The client has no fringe or margin, so they are not sent."
+  (and string
+       (not (invisible-p pos))
+       (let ((display (and (> (length string) 0)
+                           (get-text-property 0 'display string))))
+         (not (and (consp display)
+                   (or (memq (car display) '(left-fringe right-fringe))
+                       (and (consp (car display))
+                            (eq (car (car display)) 'margin))))))
+       string))
+
 (defun w-emacs-remote-snapshot--overlay-items (spans width)
   "Return the overlay string lines that fall on the rows in SPANS.
 SPANS is a list of (FROM . TO), one per body row. Each item is (ROW KIND LINE):
-ROW is the row index, KIND is `before' or `after', and LINE is (TEXT . RUNS)."
+ROW is the row index, KIND is `before' or `after', and LINE is (TEXT . RUNS).
+Strings that are not drawn in the text are left out (see
+`w-emacs-remote-snapshot--text-string')."
   (let* ((first (car (car spans)))
          (last (cdr (car (last spans))))
          (overlays (sort (overlays-in first (min (point-max) (1+ last)))
@@ -275,8 +294,12 @@ ROW is the row index, KIND is `before' or `after', and LINE is (TEXT . RUNS)."
                            (< (overlay-start a) (overlay-start b)))))
          (items nil))
     (dolist (overlay overlays)
-      (let ((before (overlay-get overlay 'before-string))
-            (after (overlay-get overlay 'after-string)))
+      (let ((before (w-emacs-remote-snapshot--text-string
+                     (overlay-get overlay 'before-string)
+                     (overlay-start overlay)))
+            (after (w-emacs-remote-snapshot--text-string
+                    (overlay-get overlay 'after-string)
+                    (overlay-start overlay))))
         (when before
           (let* ((at (overlay-start overlay))
                  (index (or (cl-position-if (lambda (span) (> (cdr span) at))
@@ -510,6 +533,24 @@ for a split. LEAVES are the leaves in tree order."
                   :children (nreverse nodes))
             leaves))))
 
+(defun w-emacs-remote-snapshot--mini-leaf (mini cursor-p)
+  "Return the leaf for the minibuffer window MINI. Messages and the prefix
+hint (such as \"SPC-\") are not in the minibuffer's buffer. They are the echo
+area text, `current-message', so that text is sent when no minibuffer input
+is active."
+  (let ((leaf (w-emacs-remote-snapshot--leaf mini "minibuffer" cursor-p))
+        (echo (and (not (active-minibuffer-window)) (current-message))))
+    (if (and echo (> (length echo) 0))
+        (progn
+          (setq leaf (plist-put leaf :rows
+                                (w-emacs-remote-snapshot--fit
+                                 (w-emacs-remote-snapshot--string-lines
+                                  echo (window-total-width mini))
+                                 (window-total-height mini))))
+          (setq leaf (plist-put leaf :cursor nil))
+          (plist-put leaf :cursor-type nil))
+      leaf)))
+
 (defun w-emacs-remote-snapshot-take ()
   "Return the selected frame as a plist:
 :frame (:cells :lines), :tree (a layout node for the whole frame, with the
@@ -522,8 +563,8 @@ minibuffer as the bottom child), and :windows (every leaf, each with :id,
          (walked (w-emacs-remote-snapshot--walk (car (window-tree))
                                                 cursor-window))
          (mini (minibuffer-window))
-         (mini-leaf (w-emacs-remote-snapshot--leaf
-                     mini "minibuffer" (eq mini cursor-window)))
+         (mini-leaf (w-emacs-remote-snapshot--mini-leaf
+                     mini (eq mini cursor-window)))
          (mini-node (list :id (plist-get mini-leaf :id) :kind "minibuffer"
                           :lines (plist-get mini-leaf :lines)
                           :cells (plist-get mini-leaf :cells))))

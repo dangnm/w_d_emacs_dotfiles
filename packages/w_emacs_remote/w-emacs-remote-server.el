@@ -58,6 +58,15 @@ The first size is put back when the client leaves (architecture 5.6, D2)."
 (defvar w-emacs-remote-server--timer nil
   "The pending snapshot timer, or nil.")
 
+(defconst w-emacs-remote-server--echo-interval 0.1
+  "Seconds between checks of the echo area while the server listens.")
+
+(defvar w-emacs-remote-server--echo-timer nil
+  "The repeating timer that watches the echo area, or nil.")
+
+(defvar w-emacs-remote-server--echo-seen nil
+  "The echo area text and minibuffer activity last seen by the watcher.")
+
 (defvar w-emacs-remote-server--in-tick nil
   "Non-nil while a snapshot is being taken, so that its redisplay does not
 schedule another one.")
@@ -281,6 +290,16 @@ Calls are coalesced, so a burst of commands makes one snapshot."
 
 ;;; Start and stop
 
+(defun w-emacs-remote-server--watch-echo ()
+  "Schedule a snapshot when the echo area changes.
+The echo area's text is not in a buffer, so no change hook sees it. The prefix
+hint (such as \"SPC-\") and messages appear this way. Only the text and whether
+the minibuffer is in use are compared, so face changes do not count."
+  (let ((seen (cons (current-message) (and (active-minibuffer-window) t))))
+    (unless (equal seen w-emacs-remote-server--echo-seen)
+      (setq w-emacs-remote-server--echo-seen seen)
+      (w-emacs-remote-server--schedule))))
+
 (defun w-emacs-remote-server-stop ()
   "Close the listener and every open client, and stop mirroring."
   (interactive)
@@ -289,6 +308,10 @@ Calls are coalesced, so a burst of commands makes one snapshot."
   (when w-emacs-remote-server--timer
     (cancel-timer w-emacs-remote-server--timer)
     (setq w-emacs-remote-server--timer nil))
+  (when w-emacs-remote-server--echo-timer
+    (cancel-timer w-emacs-remote-server--echo-timer)
+    (setq w-emacs-remote-server--echo-timer nil
+          w-emacs-remote-server--echo-seen nil))
   (mapc #'delete-process w-emacs-remote-server--clients)
   (setq w-emacs-remote-server--clients nil)
   (w-emacs-remote-server--restore-size)
@@ -315,6 +338,10 @@ read it back with (process-contact LISTENER :service)."
          :log #'w-emacs-remote-server--accept))
   (dolist (hook w-emacs-remote-server--hooks)
     (add-hook (car hook) (cdr hook)))
+  (setq w-emacs-remote-server--echo-timer
+        (run-at-time w-emacs-remote-server--echo-interval
+                     w-emacs-remote-server--echo-interval
+                     #'w-emacs-remote-server--watch-echo))
   w-emacs-remote-server--listener)
 
 (defun w-emacs-remote-server-serve-once (port &optional timeout)
