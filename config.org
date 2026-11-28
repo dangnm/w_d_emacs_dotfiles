@@ -964,7 +964,10 @@ Mirror this Doom Emacs in another Emacs. Design: ~packages/w_emacs_remote/archit
   (condition-case err
       (w-emacs-remote-mirror-open w-emacs-remote-server-port)
     (file-error
-     (user-error "w_emacs_remote: no server on 127.0.0.1:%d (%s). Press SPC o t s in the server Emacs first"
+     (user-error (concat "w_emacs_remote: no server on this computer, 127.0.0.1:%d (%s). "
+                         "SPC o t c only reaches a server on this computer. "
+                         "For another computer use SPC o t r c (SSH). "
+                         "On the server computer, start it with SPC o t s")
                  w-emacs-remote-server-port (error-message-string err)))))
 
 (map! :leader
