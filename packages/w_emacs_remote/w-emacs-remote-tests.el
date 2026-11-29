@@ -1691,5 +1691,20 @@ hung in the write, because it never reads a pipe while it waits to write it."
   (let ((w-emacs-remote-name "example-host.local"))
     (should (equal (w-emacs-remote-server--advertise-name) "example-host"))))
 
+(ert-deftest w-emacs-remote-discovery-reads-the-windows-lan-on-wsl ()
+  "The Windows adapter with a gateway wins. /20 and public addresses are skipped."
+  (should (equal (w-emacs-remote-discovery--parse-windows-adapters
+                  (concat "172.20.1.5|20|False\r\n"
+                          "192.168.1.20|24|True\r\n"
+                          "127.0.0.1|8|False\r\n"
+                          "192.168.7.9|24|False\r\n"
+                          "8.8.8.8|24|True\r\n"))
+                 '(192 168 1)))
+  (should (equal (w-emacs-remote-discovery--parse-windows-adapters
+                  "10.1.2.3|24|False\n")
+                 '(10 1 2)))
+  (should-not (w-emacs-remote-discovery--parse-windows-adapters
+               "172.20.1.5|20|True\n\n")))
+
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here

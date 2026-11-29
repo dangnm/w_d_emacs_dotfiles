@@ -65,13 +65,69 @@ interface can have several addresses."
                            (equal (nth 2 info) [255 255 255 0 0]))
                   (cl-return (cl-subseq (append address nil) 0 3))))))
 
+(defconst w-emacs-remote-discovery--windows-adapters-command
+  (concat "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' "
+          "-ErrorAction SilentlyContinue | "
+          "Select-Object -ExpandProperty InterfaceIndex; "
+          "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+          "ForEach-Object { '{0}|{1}|{2}' -f $_.IPAddress, $_.PrefixLength, "
+          "($r -contains $_.InterfaceIndex) }")
+  "PowerShell command that prints ADDRESS|PREFIX|HAS-GATEWAY for each IPv4 address.
+PowerShell is used because its output does not depend on the Windows language,
+unlike ipconfig's labels. On WSL2 the LAN is the Windows adapter (A12).")
+
+(defun w-emacs-remote-discovery--parse-windows-adapters (text)
+  "Return the /24 of the best private adapter listed in TEXT, or nil.
+TEXT has one line per address, as the PowerShell command prints them. An adapter
+with a default gateway is preferred. Only /24 networks are used."
+  (let ((with-gateway nil)
+        (without nil))
+    (dolist (raw (split-string text "[\r\n]+" t))
+      (let ((line (string-trim raw)))
+        (when (string-match
+               "\\`\\([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+\\)|\\([0-9]+\\)|\\(True\\|False\\)\\'"
+               line)
+          ;; Read the groups before any other search: split-string replaces the
+          ;; match data.
+          (let* ((address (match-string 1 line))
+                 (prefix (string-to-number (match-string 2 line)))
+                 (gateway (equal (match-string 3 line) "True"))
+                 (octets (mapcar #'string-to-number
+                                 (split-string address "\\."))))
+            (when (and (= (length octets) 4)
+                       (= prefix 24)
+                       (w-emacs-remote-discovery--private-p (vconcat octets [0])))
+              (if gateway
+                  (push (seq-take octets 3) with-gateway)
+                (push (seq-take octets 3) without)))))))
+    (or (car (last with-gateway))
+        (car (last without)))))
+
+(defun w-emacs-remote-discovery--windows-prefix ()
+  "On WSL2, return the /24 of the Windows LAN adapter (through PowerShell), or nil."
+  (let ((program (executable-find "powershell.exe")))
+    (when program
+      (with-temp-buffer
+        (condition-case nil
+            (when (eql 0 (call-process program nil t nil "-NoProfile"
+                                       "-NonInteractive" "-Command"
+                                       w-emacs-remote-discovery--windows-adapters-command))
+              (w-emacs-remote-discovery--parse-windows-adapters (buffer-string)))
+          (error nil))))))
+
 (defun w-emacs-remote-discovery--prefix ()
-  "Return the first three octets of the /24 to search, or nil."
-  (if w-emacs-remote-discovery-subnet
-      (or (w-emacs-remote-discovery--parse-subnet
-           w-emacs-remote-discovery-subnet)
-          (user-error "w_emacs_remote: discovery subnet must be a /24, such as 192.168.1.0/24"))
-    (w-emacs-remote-discovery--adapter-prefix)))
+  "Return the first three octets of the /24 to search, or nil.
+The setting w-emacs-remote-discovery-subnet wins. On WSL2 the Windows adapter is
+read with PowerShell, because WSL2's own adapter is an internal NAT address."
+  (cond
+   (w-emacs-remote-discovery-subnet
+    (or (w-emacs-remote-discovery--parse-subnet
+         w-emacs-remote-discovery-subnet)
+        (user-error "w_emacs_remote: discovery subnet must be a /24, such as 192.168.1.0/24")))
+   ((w-emacs-remote-platform-wsl-p)
+    (or (w-emacs-remote-discovery--windows-prefix)
+        (w-emacs-remote-discovery--adapter-prefix)))
+   (t (w-emacs-remote-discovery--adapter-prefix))))
 
 (defun w-emacs-remote-discovery--hosts (prefix)
   "Return the 254 host addresses of the /24 PREFIX, skipping .0 and .255."
