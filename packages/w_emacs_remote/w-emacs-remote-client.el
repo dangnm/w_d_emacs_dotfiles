@@ -147,14 +147,103 @@ Its stderr goes to a buffer that `w-emacs-remote-client-stderr' reads."
            "; "))
       "")))
 
-(defun w-emacs-remote-client-stop-tunnel (proc)
-  "Stop the tunnel PROC and forget its stderr buffer."
+(defun w-emacs-remote-client-stop-tunnel (tunnel)
+  "Stop TUNNEL: a process, or the local port of a detached tunnel."
   (w-emacs-remote-trace "stop tunnel")
-  (let ((buffer (process-get proc 'w-emacs-remote-stderr)))
-    (when (process-live-p proc)
-      (delete-process proc))
-    (when (buffer-live-p buffer)
-      (kill-buffer buffer))))
+  (if (integerp tunnel)
+      (w-emacs-remote-client-stop-detached-tunnel tunnel)
+    (let ((buffer (process-get tunnel 'w-emacs-remote-stderr)))
+      (when (process-live-p tunnel)
+        (delete-process tunnel))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(defvar w-emacs-remote-ssh-log-file (locate-user-emacs-file "w-emacs-remote-ssh.log")
+  "Log that a detached ssh tunnel writes (ssh -E). Its last lines say why ssh
+stopped.")
+
+(defun w-emacs-remote-client-detached-p ()
+  "Return non-nil if the tunnel should start through the Windows shell.
+Emacs started ssh with pipes on Windows, and Emacs froze after the connection
+started. A process started through the shell has no pipes to Emacs."
+  (and (eq system-type 'windows-nt) (fboundp 'w32-shell-execute)))
+
+(defun w-emacs-remote-client-shell-quote (arg)
+  "Return ARG for a Windows command line, in double quotes if it has a space."
+  (if (string-match-p "[ \t]" arg)
+      (concat "\"" arg "\"")
+    arg))
+
+(defun w-emacs-remote-client-start-detached-tunnel (args)
+  "Start the ssh tunnel with ARGS through the Windows shell, hidden.
+ARGS is the list from `w-emacs-remote-client-ssh-args'. ssh writes its log to
+`w-emacs-remote-ssh-log-file', which is cleared first. Signal a fatal error if
+the shell cannot start ssh."
+  (ignore-errors (delete-file w-emacs-remote-ssh-log-file))
+  (let ((params (mapconcat #'w-emacs-remote-client-shell-quote
+                           (append (cdr args)
+                                   (list "-E" w-emacs-remote-ssh-log-file))
+                           " ")))
+    (w-emacs-remote-trace "start detached ssh tunnel")
+    (unless (w32-shell-execute "open" (car args) params 0)
+      (signal 'w-emacs-remote-fatal
+              (list "could not start ssh through the Windows shell")))))
+
+(defun w-emacs-remote-client-log-tail (file)
+  "Return the last three non-empty lines of FILE joined by \"; \", or \"\"."
+  (if (file-readable-p file)
+      (with-temp-buffer
+        (insert-file-contents file)
+        (string-join (last (split-string (buffer-string) "\n" t "[ \t\r]+") 3)
+                     "; "))
+    ""))
+
+(defun w-emacs-remote-client-wait-for-detached-tunnel (local-port timeout)
+  "Return a connection to LOCAL-PORT once the detached tunnel accepts it.
+Signal `w-emacs-remote-fatal' when ssh's log shows a login, host key, or name
+problem, and a user-error when TIMEOUT seconds pass first."
+  (let ((deadline (+ (float-time) timeout))
+        conn)
+    (while (and (not conn) (< (float-time) deadline))
+      (setq conn (w-emacs-remote-client-try-open local-port))
+      (unless conn
+        (let ((tail (w-emacs-remote-client-log-tail
+                     w-emacs-remote-ssh-log-file)))
+          (when (w-emacs-remote-client-fatal-stderr-p tail)
+            (signal 'w-emacs-remote-fatal
+                    (list (format "ssh stopped: %s" tail)))))
+        (sit-for 0.1)))
+    (or conn
+        (user-error "w_emacs_remote: ssh did not open the tunnel within %s s: %s"
+                    timeout
+                    (w-emacs-remote-client-log-tail
+                     w-emacs-remote-ssh-log-file)))))
+
+(defun w-emacs-remote-client-ssh-pids-on-port (port netstat-output)
+  "Return the IDs of the processes listening on 127.0.0.1 PORT in NETSTAT-OUTPUT."
+  (let ((regexp (format "127\\.0\\.0\\.1:%d[ \t]+[^\n]*LISTENING[ \t]+\\([0-9]+\\)"
+                        port))
+        (start 0)
+        (pids nil))
+    (while (string-match regexp netstat-output start)
+      (push (match-string 1 netstat-output) pids)
+      (setq start (match-end 0)))
+    (delete-dups (nreverse pids))))
+
+(defun w-emacs-remote-client-stop-detached-tunnel (port)
+  "Stop the ssh that listens on PORT. Only processes named ssh.exe are stopped."
+  (let ((netstat (with-temp-buffer
+                   (call-process "netstat" nil t nil "-ano" "-p" "tcp")
+                   (buffer-string))))
+    (dolist (pid (w-emacs-remote-client-ssh-pids-on-port port netstat))
+      (let ((task (with-temp-buffer
+                    (call-process "tasklist" nil t nil
+                                  "/FI" (format "PID eq %s" pid)
+                                  "/FO" "CSV" "/NH")
+                    (buffer-string))))
+        (when (string-match-p "ssh\\.exe" task)
+          (w-emacs-remote-trace "stop detached ssh pid %s" pid)
+          (call-process "taskkill" nil nil nil "/PID" pid "/F"))))))
 
 (defun w-emacs-remote-client-fatal-stderr-p (text)
   "Return non-nil if ssh TEXT says a retry will not help (9): a login,

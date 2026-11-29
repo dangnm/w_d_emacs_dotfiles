@@ -404,7 +404,9 @@ updates can put point back (see `w-emacs-remote-mirror--apply-lines')."
 (defun w-emacs-remote-mirror--open-socket (session)
   "Open SESSION's connection and return its process.
 An entry with a host starts an ssh tunnel (6.1 preflight, then 6.2). Without
-an entry, the session is the loopback port."
+an entry, the session is the loopback port. On Windows the tunnel is started
+through the shell, with no pipes to Emacs, and the session keeps its local port
+in place of a process."
   (let ((entry (w-emacs-remote-mirror-session-entry session)))
     (if (null entry)
         (progn
@@ -421,23 +423,29 @@ an entry, the session is the loopback port."
              (local-port (w-emacs-remote-client-free-port))
              (args (w-emacs-remote-client-ssh-args
                     program host user ssh-port (plist-get entry :identity)
-                    local-port (w-emacs-remote-mirror-session-port session)))
-             (tunnel (w-emacs-remote-client-start-tunnel args)))
+                    local-port (w-emacs-remote-mirror-session-port session))))
         (setf (w-emacs-remote-mirror-session-profile session)
-              (symbol-name platform)
-              (w-emacs-remote-mirror-session-tunnel session) tunnel)
-        (set-process-sentinel
-         tunnel
-         (lambda (proc _event)
-           (unless (process-live-p proc)
-             (w-emacs-remote-mirror--lost
-              session
-              (format "ssh exited with status %s%s"
-                      (process-exit-status proc)
-                      (let ((tail (w-emacs-remote-client-stderr proc)))
-                        (if (string-empty-p tail) "" (concat ": " tail))))))))
-        (w-emacs-remote-client-wait-for-tunnel
-         tunnel local-port w-emacs-remote-connect-timeout)))))
+              (symbol-name platform))
+        (if (w-emacs-remote-client-detached-p)
+            (progn
+              (w-emacs-remote-client-start-detached-tunnel args)
+              (setf (w-emacs-remote-mirror-session-tunnel session) local-port)
+              (w-emacs-remote-client-wait-for-detached-tunnel
+               local-port w-emacs-remote-connect-timeout))
+          (let ((tunnel (w-emacs-remote-client-start-tunnel args)))
+            (setf (w-emacs-remote-mirror-session-tunnel session) tunnel)
+            (set-process-sentinel
+             tunnel
+             (lambda (proc _event)
+               (unless (process-live-p proc)
+                 (w-emacs-remote-mirror--lost
+                  session
+                  (format "ssh exited with status %s%s"
+                          (process-exit-status proc)
+                          (let ((tail (w-emacs-remote-client-stderr proc)))
+                            (if (string-empty-p tail) "" (concat ": " tail))))))))
+            (w-emacs-remote-client-wait-for-tunnel
+             tunnel local-port w-emacs-remote-connect-timeout)))))))
 
 (defun w-emacs-remote-mirror--hello (session)
   "Say hello to SESSION's server with the frame size. Signal on failure."

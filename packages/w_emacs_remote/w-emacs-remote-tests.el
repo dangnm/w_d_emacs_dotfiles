@@ -1140,6 +1140,52 @@ answer change the frame again, and Emacs froze on Windows."
           (w-emacs-remote-mirror--frame-resized (selected-frame)))
         (should sent)))))
 
+(ert-deftest w-emacs-remote-client-shell-quote-adds-quotes-for-spaces ()
+  (should (equal (w-emacs-remote-client-shell-quote "abc") "abc"))
+  (should (equal (w-emacs-remote-client-shell-quote "C:/Program Files/x")
+                 "\"C:/Program Files/x\"")))
+
+(ert-deftest w-emacs-remote-client-finds-ssh-listening-on-tunnel-port ()
+  ;; The detached tunnel is stopped by the process that listens on its port.
+  (let ((netstat (concat "  Proto  Local Address          Foreign Address        State           PID\n"
+                         "  TCP    127.0.0.1:17999        0.0.0.0:0              LISTENING       12345\n"
+                         "  TCP    127.0.0.1:17999        127.0.0.1:55555        ESTABLISHED     12345\n"
+                         "  TCP    127.0.0.1:17853        0.0.0.0:0              LISTENING       999\n")))
+    (should (equal (w-emacs-remote-client-ssh-pids-on-port 17999 netstat) '("12345")))
+    (should (equal (w-emacs-remote-client-ssh-pids-on-port 17853 netstat) '("999")))
+    (should-not (w-emacs-remote-client-ssh-pids-on-port 17000 netstat))))
+
+(ert-deftest w-emacs-remote-client-detached-tunnel-is-windows-only ()
+  (unless (eq system-type 'windows-nt)
+    (should-not (w-emacs-remote-client-detached-p))))
+
+(ert-deftest w-emacs-remote-client-detached-wait-times-out-with-log-tail ()
+  ;; Nothing listens on the port, so the wait gives up and says what ssh logged.
+  (let* ((port (w-emacs-remote-client-free-port))
+         (w-emacs-remote-ssh-log-file
+          (make-temp-file "w-emacs-remote-ssh-test" nil ".log")))
+    (unwind-protect
+        (progn
+          (with-temp-file w-emacs-remote-ssh-log-file
+            (insert "debug1: starting\nsomething quiet\n"))
+          (should-error
+           (w-emacs-remote-client-wait-for-detached-tunnel port 0.3)
+           :type 'user-error))
+      (delete-file w-emacs-remote-ssh-log-file))))
+
+(ert-deftest w-emacs-remote-client-detached-wait-stops-on-login-error ()
+  (let* ((port (w-emacs-remote-client-free-port))
+         (w-emacs-remote-ssh-log-file
+          (make-temp-file "w-emacs-remote-ssh-test" nil ".log")))
+    (unwind-protect
+        (progn
+          (with-temp-file w-emacs-remote-ssh-log-file
+            (insert "user@host: Permission denied (publickey).\n"))
+          (should-error
+           (w-emacs-remote-client-wait-for-detached-tunnel port 5)
+           :type 'w-emacs-remote-fatal))
+      (delete-file w-emacs-remote-ssh-log-file))))
+
 (ert-deftest w-emacs-remote-status-describes-each-state ()
   (let ((session (make-w-emacs-remote-mirror-session
                   :port 17853 :label "mac.local:17853" :profile "macos")))
