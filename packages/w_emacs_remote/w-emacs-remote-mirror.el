@@ -676,12 +676,12 @@ second call must do nothing."
                (w-emacs-remote-mirror--in-use-p session))
       (w-emacs-remote-mirror--stop session))))
 
-(defcustom w-emacs-remote-client-send-resize nil
+(defcustom w-emacs-remote-client-send-resize t
   "Send this frame's size to the server when the frame changes (D2).
-Off by default. The server then fits its own frame to this one, and its layout
-comes back, which can change this frame again. On Windows each round grew the
-frame until Emacs froze. With this off, the server keeps its own size and this
-frame shows that layout."
+The server fits its own frame to this one, so every row of its layout fits in
+this window, including the mode line and echo area. The client sizes its frame
+only at the first layout of a session, so the server's answer cannot change this
+frame again. Set this to nil to keep the server's size and show what fits."
   :type 'boolean
   :group 'w-emacs-remote)
 

@@ -1004,7 +1004,8 @@ without a key press."
 
 (ert-deftest w-emacs-remote-tunnel-without-server-reports-closed ()
   "A tunnel that accepts a connection and then closes it, because the server is
-not running, is reported as a tunnel that did not open."
+not running, is reported. Depending on timing, that is either a connection that
+hello finds closed, or a tunnel that did not open."
   (let* ((remote (w-emacs-remote-client-free-port))
          (local (w-emacs-remote-client-free-port))
          (program (w-emacs-remote-test--forwarding-ssh local remote))
@@ -1012,10 +1013,17 @@ not running, is reported as a tunnel that did not open."
                   (w-emacs-remote-client-ssh-args
                    program "mac.local" "dang" 22 nil local remote))))
     (unwind-protect
-        (let ((err (should-error
-                    (w-emacs-remote-client-wait-for-tunnel tunnel local 2)
-                    :type 'user-error)))
-          (should (string-match-p "did not open the tunnel" (cadr err))))
+        (let ((outcome (condition-case err
+                           (w-emacs-remote-client-wait-for-tunnel tunnel local 2)
+                         (user-error err))))
+          (if (processp outcome)
+              (unwind-protect
+                  (let ((err (should-error
+                              (w-emacs-remote-client-hello outcome 80 24)
+                              :type 'error)))
+                    (should (string-match-p "connection closed" (cadr err))))
+                (delete-process outcome))
+            (should (string-match-p "did not open the tunnel" (cadr outcome)))))
       (w-emacs-remote-client-stop-tunnel tunnel))))
 (ert-deftest w-emacs-remote-newest-client-replaces-the-first ()
   (let* ((server (w-emacs-remote-server-start 0))
@@ -1116,9 +1124,10 @@ those as one-line empty boxes."
     (delete-process listener)
     (should-not (w-emacs-remote-platform-port-open-p "127.0.0.1" port 3))))
 
-(ert-deftest w-emacs-remote-mirror-does-not-echo-frame-size-by-default ()
-  "The client sends its size only when asked to. Echoing it made the Mac's
-answer change the frame again, and Emacs froze on Windows."
+(ert-deftest w-emacs-remote-mirror-sends-frame-size-when-it-changes ()
+  "The client tells the server its size (D2), so the server's rows fit. The
+client sizes its own frame only once, so the answer does not resize it again."
+  (should (default-value 'w-emacs-remote-client-send-resize))
   (let* ((session (make-w-emacs-remote-mirror-session
                    :port 17853 :frame (selected-frame)))
          (sent nil))
