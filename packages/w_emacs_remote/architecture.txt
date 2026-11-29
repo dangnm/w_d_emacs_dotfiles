@@ -10,7 +10,8 @@ Status:   DRAFT. M0 to M4 are built. M4's SSH path is tested with a stand-in
           client's acks (7.1, protocol version 2); the trace log removed; a
           neutral advertised name by default (D10). SPC o t r c starts the
           Windows tunnel through PowerShell, and LAN search on Windows
-          through PowerShell (D14), both checked on Windows.
+          through PowerShell (D14), both checked on Windows. LAN search from
+          WSL2 is checked too.
           Not built: the gateway check in D11, the batches in D14, and
           subnets other than /24.
 Date:     2026-11-24
