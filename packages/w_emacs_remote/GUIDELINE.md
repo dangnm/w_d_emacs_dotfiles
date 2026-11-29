@@ -97,9 +97,8 @@ If you name your key `id_ed25519` instead, skip this section.
 
 ### Connect (Windows)
 
-`SPC o t r c` starts the tunnel through PowerShell, hidden. This is new and is
-not yet confirmed on Windows. If it does not connect, start the tunnel yourself,
-then connect Emacs to it:
+`SPC o t r c` starts the tunnel through PowerShell, hidden, and connects to it.
+If it does not connect, start the tunnel yourself, then connect Emacs to it:
 
 1. In PowerShell, start the tunnel and leave that window open. It shows no
    output when it works:
@@ -180,8 +179,8 @@ it fails. Use `SPC o t r c` for another computer.
 - The server must be a Mac. Connecting from WSL2 is not supported yet.
 - Mouse input is not sent to the server.
 - Magit's collapse arrows and right-margin dates are not shown in the client.
-- On Windows, `SPC o t r c` starts the tunnel through PowerShell. This is new
-  and not yet confirmed; the tunnel steps in "Connect (Windows)" still work.
+- On Windows, `SPC o t r c` starts the tunnel through PowerShell. The manual
+  tunnel steps in "Connect (Windows)" still work.
 - A client that stops reading its screen updates is dropped after 15 seconds,
   so it cannot freeze the Mac's Emacs. Queued updates wait for the client's
   acknowledgements.
