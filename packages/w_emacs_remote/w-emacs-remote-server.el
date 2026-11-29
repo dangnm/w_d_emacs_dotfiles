@@ -48,7 +48,8 @@ The first size is put back when the client leaves (architecture 5.6, D2)."
   "The pipe process `w-emacs-remote-server--wake' writes to, or nil.")
 
 (defvar w-emacs-remote-server--saved-size nil
-  "(FRAME WIDTH HEIGHT) from before a client resized FRAME, or nil.")
+  "(FRAME WIDTH HEIGHT FULLSCREEN) from before a client resized FRAME, or nil.
+FULLSCREEN is the frame's `fullscreen' parameter then, such as `maximized'.")
 
 (defvar w-emacs-remote-server--clients nil
   "Accepted client processes that are still open.")
@@ -94,23 +95,32 @@ schedule another one.")
        (<= 1 columns 1000) (<= 1 rows 1000)))
 
 (defun w-emacs-remote-server--fit (columns rows)
-  "Resize the selected frame to COLUMNS by ROWS, remembering its first size.
+  "Resize the selected frame to COLUMNS by ROWS, remembering its first state.
+A maximized frame is made normal first, because macOS ignores a size change
+while the frame is maximized. It is maximized again when the client leaves.
 Does nothing when `w-emacs-remote-resize-server' is nil."
   (w-emacs-remote-trace "fit frame to %s x %s" columns rows)
   (when w-emacs-remote-resize-server
-    (let ((frame (selected-frame)))
+    (let* ((frame (selected-frame))
+           (fullscreen (frame-parameter frame 'fullscreen)))
       (unless w-emacs-remote-server--saved-size
         (setq w-emacs-remote-server--saved-size
-              (list frame (frame-width frame) (frame-height frame))))
+              (list frame (frame-width frame) (frame-height frame) fullscreen)))
+      (when fullscreen
+        (set-frame-parameter frame 'fullscreen nil))
       (set-frame-size frame columns rows))))
 
 (defun w-emacs-remote-server--restore-size ()
-  "Put back the frame size that `w-emacs-remote-server--fit' saved, if any."
+  "Put back the frame state that `w-emacs-remote-server--fit' saved, if any.
+A frame that was maximized is maximized again, which sets its own size."
   (when w-emacs-remote-server--saved-size
-    (pcase-let ((`(,frame ,width ,height) w-emacs-remote-server--saved-size))
+    (pcase-let ((`(,frame ,width ,height ,fullscreen)
+                 w-emacs-remote-server--saved-size))
       (setq w-emacs-remote-server--saved-size nil)
       (when (frame-live-p frame)
-        (set-frame-size frame width height)))))
+        (if fullscreen
+            (set-frame-parameter frame 'fullscreen fullscreen)
+          (set-frame-size frame width height))))))
 
 (defun w-emacs-remote-server--release (proc)
   "Forget PROC. When no mirroring client is left, restore the frame size."

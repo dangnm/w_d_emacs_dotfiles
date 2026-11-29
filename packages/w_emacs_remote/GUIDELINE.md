@@ -156,8 +156,8 @@ it fails. Use `SPC o t r c` for another computer.
 - Magit's collapse arrows and right-margin dates are not shown in the client.
 - `SPC o t r c` does not work on Windows yet. Use the tunnel steps in
   "Connect (Windows)".
-- Resizing the Windows window does not resize the Mac's Emacs. The client shows
-  the Mac's size.
+- While connected, the Mac's Emacs resizes to the Windows window. A maximized
+  Mac window is made normal while connected, and maximized again on disconnect.
 
 ## 7. Security
 

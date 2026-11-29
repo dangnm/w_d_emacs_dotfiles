@@ -66,12 +66,20 @@ Only the path is saved, never key content."
   ;; height (tenths of a point) before it was first fitted, or nil.
   layout built font)
 
-(defcustom w-emacs-remote-client-fit-font t
+(defcustom w-emacs-remote-client-fit-font nil
   "Make the mirror frame's text small enough to show the server's whole grid.
-Only the mirror frame's text changes, so the server's rows and columns fit the
-window. The text is never made larger than it was. Turn this off to scale the
-server's layout into the window instead, which drops rows when the window is
-too small. With this on, `w-emacs-remote-client-send-resize' is not used."
+This is the alternative to D2 (`w-emacs-remote-client-send-resize') for a server
+that cannot be resized. Only the mirror frame's text changes, so the server's
+rows and columns fit the window. The text is never made larger than it was.
+With this on, the window size is not sent to the server."
+  :type 'boolean
+  :group 'w-emacs-remote)
+
+(defcustom w-emacs-remote-client-send-resize t
+  "Send this frame's size to the server when the frame changes (D2).
+While the client is connected, the server resizes its frame to this one, so
+every row of its layout fits in this window. The server's frame is made normal
+first if it is maximized, and maximized again when the client leaves."
   :type 'boolean
   :group 'w-emacs-remote)
 
@@ -249,17 +257,20 @@ FRAME-SIZE is (:cells C :lines L). Mirror buffers are reset to the new lines."
       ;; the frame to the server. Later layouts are fitted to the current size,
       ;; so a layout change cannot resize the window (WSL2 resized it on cursor
       ;; moves).
-      (if w-emacs-remote-client-fit-font
-          (w-emacs-remote-mirror--fit-font session)
-        (unless (w-emacs-remote-mirror-session-built session)
-          ;; The server's frame height includes its echo line, which the mirror
-          ;; shows in its own window. This frame's own minibuffer is one more
-          ;; line, so the frame is one line taller than the server's. Without
-          ;; that line the mirror windows lose a row: the mode line was cut off.
-          (let ((lines (1+ (plist-get frame-size :lines))))
-            (set-frame-size frame (plist-get frame-size :cells) lines)
-            (setf (w-emacs-remote-mirror-session-size session)
-                  (cons (plist-get frame-size :cells) lines)))))
+      (cond
+       (w-emacs-remote-client-fit-font
+        (w-emacs-remote-mirror--fit-font session))
+       ;; With D2 the server follows this frame, so this frame keeps its size.
+       (w-emacs-remote-client-send-resize nil)
+       ((not (w-emacs-remote-mirror-session-built session))
+        ;; The server's frame height includes its echo line, which the mirror
+        ;; shows in its own window. This frame's own minibuffer is one more
+        ;; line, so the frame is one line taller than the server's. Without
+        ;; that line the mirror windows lose a row: the mode line was cut off.
+        (let ((lines (1+ (plist-get frame-size :lines))))
+          (set-frame-size frame (plist-get frame-size :cells) lines)
+          (setf (w-emacs-remote-mirror-session-size session)
+                (cons (plist-get frame-size :cells) lines)))))
       (w-emacs-remote-mirror--show-layout session))))
 
 (defun w-emacs-remote-mirror--show-layout (session)
@@ -290,10 +301,25 @@ when the sizes differ, or when the windows were built at this size already."
                            (cons (frame-width frame) (frame-height frame)))))
       (w-emacs-remote-mirror--show-layout session))))
 
-(defun w-emacs-remote-mirror--font-candidates (base)
-  "Return the text heights below BASE, largest first, down to 60 (6 pt).
-Heights are in tenths of a point, as `face-attribute' gives them."
-  (cl-loop for height downfrom (- base 10) to 60 by 10 collect height))
+(defun w-emacs-remote-mirror--largest-fitting-height (base fits-p)
+  "Return the largest text height from 60 up to BASE for which FITS-P is non-nil.
+Heights are in tenths of a point, as `face-attribute' gives them. A smaller text
+gives more rows and columns, so a height that fits makes every smaller height
+fit too. The search halves the range each time, so each step is 1/10 pt and the
+rows fit the window almost exactly. When nothing fits, the smallest height is
+returned."
+  (if (funcall fits-p base)
+      base
+    (let ((low (min 60 base))
+          (high (1- base))
+          (best nil))
+      (while (<= low high)
+        (let ((mid (/ (+ low high) 2)))
+          (if (funcall fits-p mid)
+              (setq best mid
+                    low (1+ mid))
+            (setq high (1- mid)))))
+      (or best (min 60 base)))))
 
 (defun w-emacs-remote-mirror--grid-fits-p (frame height lines cols)
   "Return non-nil if FRAME's text at HEIGHT gives LINES rows and COLS columns.
@@ -321,13 +347,11 @@ height is used."
              (base (or (w-emacs-remote-mirror-session-font session)
                        (setf (w-emacs-remote-mirror-session-font session)
                              (face-attribute 'default :height frame t))))
-             (candidates (cons base (w-emacs-remote-mirror--font-candidates base)))
-             (fit (cl-find-if (lambda (height)
-                                (w-emacs-remote-mirror--grid-fits-p
-                                 frame height lines cols))
-                              candidates)))
-        (set-face-attribute 'default frame
-                            :height (or fit (car (last candidates))))))))
+             (height (w-emacs-remote-mirror--largest-fitting-height
+                      base (lambda (height)
+                             (w-emacs-remote-mirror--grid-fits-p
+                              frame height lines cols)))))
+        (set-face-attribute 'default frame :height height)))))
 
 ;;; Rows and cursor
 
@@ -737,38 +761,42 @@ second call must do nothing."
                (w-emacs-remote-mirror--in-use-p session))
       (w-emacs-remote-mirror--stop session))))
 
-(defcustom w-emacs-remote-client-send-resize nil
-  "Send this frame's size to the server when the frame changes (D2).
-When on, the server fits its own frame to this one, so every row of its layout
-fits in this window. Off by default: with it on, connecting from WSL2 made the
-Mac's Emacs hang. With it off, the server keeps its own size, and a window
-smaller than that size does not show the bottom rows."
-  :type 'boolean
-  :group 'w-emacs-remote)
+(defvar w-emacs-remote-mirror--resize-timer nil
+  "The timer that sends the mirror frame's size once it stops changing, or nil.")
 
-(defun w-emacs-remote-mirror--frame-resized (frame)
-  "Send the mirror FRAME's size to the server when it changes (D2).
-Also rebuild the windows when the frame reaches its layout's size. The rebuild
-runs from a timer, so it is not done inside the redisplay that noticed the
-resize."
-  (let* ((session w-emacs-remote-mirror--active)
-         (size (cons (frame-width frame) (frame-height frame)))
-         (known (and session (w-emacs-remote-mirror-session-size session))))
-    (when (and session (eq frame (w-emacs-remote-mirror-session-frame session)))
-      (run-at-time 0 nil #'w-emacs-remote-mirror--fit-layout session))
-    (when (and w-emacs-remote-client-send-resize
+(defun w-emacs-remote-mirror--send-size (session)
+  "Send SESSION's mirror frame size to the server if it changed (D2).
+The server gets the rows its frame needs: this frame's rows less its minibuffer
+line. Nothing is sent when D2 is off, when fit-font is on, or when disconnected."
+  (let* ((frame (w-emacs-remote-mirror-session-frame session))
+         (size (and frame (frame-live-p frame)
+                    (cons (frame-width frame) (frame-height frame)))))
+    (when (and size
+               w-emacs-remote-client-send-resize
                (not w-emacs-remote-client-fit-font)
                (w-emacs-remote-mirror--connected-p session)
-               (eq frame (w-emacs-remote-mirror-session-frame session))
-               (not (equal size known)))
+               (not (equal size (w-emacs-remote-mirror-session-size session))))
       (w-emacs-remote-trace "send resize %dx%d" (car size) (cdr size))
       (setf (w-emacs-remote-mirror-session-size session) size)
       (let ((proc (w-emacs-remote-mirror-session-proc session)))
         (when (process-live-p proc)
           (process-send-string
            proc (w-emacs-remote-protocol-encode
-                 ;; The server's frame has no minibuffer line of its own here.
                  (w-emacs-remote-protocol-resize (car size) (1- (cdr size))))))))))
+
+(defun w-emacs-remote-mirror--frame-resized (frame)
+  "Rebuild the windows when the mirror FRAME reaches its layout's size, and send
+its size to the server (D2). The send waits until the size has stopped changing
+for a fifth of a second, so a drag sends one size, not one per step. The rebuild
+runs from a timer, so it is not done inside the redisplay that noticed the
+resize."
+  (let ((session w-emacs-remote-mirror--active))
+    (when (and session (eq frame (w-emacs-remote-mirror-session-frame session)))
+      (run-at-time 0 nil #'w-emacs-remote-mirror--fit-layout session)
+      (when (timerp w-emacs-remote-mirror--resize-timer)
+        (cancel-timer w-emacs-remote-mirror--resize-timer))
+      (setq w-emacs-remote-mirror--resize-timer
+            (run-at-time 0.2 nil #'w-emacs-remote-mirror--send-size session)))))
 
 (add-hook 'window-size-change-functions #'w-emacs-remote-mirror--frame-resized)
 (add-hook 'delete-frame-functions #'w-emacs-remote-mirror--frame-deleted)

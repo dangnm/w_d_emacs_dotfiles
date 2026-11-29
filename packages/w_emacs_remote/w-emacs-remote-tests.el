@@ -1127,7 +1127,7 @@ those as one-line empty boxes."
 (ert-deftest w-emacs-remote-mirror-sends-frame-size-when-it-changes ()
   "The client tells the server its size (D2), so the server's rows fit. The
 client sizes its own frame only once, so the answer does not resize it again."
-  (should-not (default-value 'w-emacs-remote-client-send-resize))
+  (should (default-value 'w-emacs-remote-client-send-resize))
   (let* ((session (make-w-emacs-remote-mirror-session
                    :port 17853 :frame (selected-frame)))
          (sent nil))
@@ -1140,12 +1140,35 @@ client sizes its own frame only once, so the answer does not resize it again."
                  (lambda (_proc string) (push string sent))))
         (setf (w-emacs-remote-mirror-session-proc session) 'fake)
         (let ((w-emacs-remote-client-send-resize nil))
-          (w-emacs-remote-mirror--frame-resized (selected-frame)))
+          (w-emacs-remote-mirror--send-size session))
         (should-not sent)
         (let ((w-emacs-remote-client-send-resize t)
               (w-emacs-remote-client-fit-font nil))
-          (w-emacs-remote-mirror--frame-resized (selected-frame)))
-        (should sent)))))
+          (w-emacs-remote-mirror--send-size session))
+        (should sent)
+        ;; The same size again is not sent a second time.
+        (let ((count (length sent)))
+          (let ((w-emacs-remote-client-send-resize t)
+                (w-emacs-remote-client-fit-font nil))
+            (w-emacs-remote-mirror--send-size session))
+          (should (= (length sent) count)))))))
+
+(ert-deftest w-emacs-remote-mirror-resize-waits-for-the-size-to-settle ()
+  "A change of frame size schedules one send, which replaces the one before."
+  (let* ((session (make-w-emacs-remote-mirror-session
+                   :port 17853 :frame (selected-frame)))
+         (w-emacs-remote-mirror--active session)
+         (w-emacs-remote-mirror--resize-timer nil))
+    (unwind-protect
+        (progn
+          (w-emacs-remote-mirror--frame-resized (selected-frame))
+          (let ((first w-emacs-remote-mirror--resize-timer))
+            (should (timerp first))
+            (w-emacs-remote-mirror--frame-resized (selected-frame))
+            (should (timerp w-emacs-remote-mirror--resize-timer))
+            (should-not (eq first w-emacs-remote-mirror--resize-timer))))
+      (when (timerp w-emacs-remote-mirror--resize-timer)
+        (cancel-timer w-emacs-remote-mirror--resize-timer)))))
 
 (ert-deftest w-emacs-remote-client-shell-quote-adds-quotes-for-spaces ()
   (should (equal (w-emacs-remote-client-shell-quote "abc") "abc"))
@@ -1256,7 +1279,8 @@ client sizes its own frame only once, so the answer does not resize it again."
                        :children (vector (list :window 1 :lines 36 :cells 150)
                                          (list :window 2 :lines 1 :cells 150))))
            (calls nil))
-      (let ((w-emacs-remote-client-fit-font nil))
+      (let ((w-emacs-remote-client-fit-font nil)
+            (w-emacs-remote-client-send-resize nil))
       (cl-letf (((symbol-function 'set-frame-size)
                  (lambda (_frame cols rows) (push (cons cols rows) calls))))
         (w-emacs-remote-mirror--apply-layout session (list :cells 150 :lines 40) tree)
@@ -1488,10 +1512,20 @@ hung in the write, because it never reads a pipe while it waits to write it."
         (should (eq w-emacs-remote-server--wake-pending t)))
     (w-emacs-remote-tests--drop-wake-pipe)))
 
-(ert-deftest w-emacs-remote-mirror-font-candidates-step-down-from-the-base ()
-  (should (equal (w-emacs-remote-mirror--font-candidates 130)
-                 '(120 110 100 90 80 70 60)))
-  (should (null (w-emacs-remote-mirror--font-candidates 60))))
+(ert-deftest w-emacs-remote-mirror-largest-fitting-height-is-the-boundary ()
+  "The search finds the largest height that fits, to 1/10 pt."
+  (should (= (w-emacs-remote-mirror--largest-fitting-height
+              130 (lambda (height) (<= height 113)))
+             113))
+  (should (= (w-emacs-remote-mirror--largest-fitting-height
+              130 (lambda (_height) t))
+             130))
+  (should (= (w-emacs-remote-mirror--largest-fitting-height
+              130 (lambda (_height) nil))
+             60))
+  (should (= (w-emacs-remote-mirror--largest-fitting-height
+              130 (lambda (height) (<= height 60)))
+             60)))
 
 (ert-deftest w-emacs-remote-mirror-fit-font-takes-the-largest-size-that-fits ()
   "The text shrinks only as far as the server's grid needs, and no further."
@@ -1530,6 +1564,45 @@ hung in the write, because it never reads a pipe while it waits to write it."
                (lambda (&rest _) nil)))
       (w-emacs-remote-mirror--fit-font session))
     (should (= chosen 60))))
+
+(ert-deftest w-emacs-remote-mirror-d2-first-layout-keeps-the-frame ()
+  "With D2 the server follows the client's frame, so the first layout leaves it alone."
+  (save-window-excursion
+    (let* ((session (make-w-emacs-remote-mirror-session
+                     :port 17853 :frame (selected-frame)))
+           (tree (list :split "stacked"
+                       :children (vector (list :window 1 :lines 36 :cells 150)
+                                         (list :window 2 :lines 1 :cells 150))))
+           (calls nil))
+      (let ((w-emacs-remote-client-fit-font nil)
+            (w-emacs-remote-client-send-resize t))
+        (cl-letf (((symbol-function 'set-frame-size)
+                   (lambda (_frame cols rows) (push (cons cols rows) calls))))
+          (w-emacs-remote-mirror--apply-layout
+           session (list :cells 150 :lines 40) tree)))
+      (should-not calls))))
+
+(ert-deftest w-emacs-remote-server-fit-unmaximizes-and-restores ()
+  "A maximized frame is made normal to fit the client, then maximized again."
+  (let ((w-emacs-remote-server--saved-size nil)
+        (w-emacs-remote-resize-server t)
+        (params nil)
+        (sizes nil))
+    (cl-letf (((symbol-function 'frame-parameter)
+               (lambda (_frame name) (and (eq name 'fullscreen) 'maximized)))
+              ((symbol-function 'frame-width) (lambda (&optional _frame) 230))
+              ((symbol-function 'frame-height) (lambda (&optional _frame) 67))
+              ((symbol-function 'frame-live-p) (lambda (_frame) t))
+              ((symbol-function 'set-frame-parameter)
+               (lambda (_frame name value) (push (cons name value) params)))
+              ((symbol-function 'set-frame-size)
+               (lambda (_frame cols rows) (push (cons cols rows) sizes))))
+      (w-emacs-remote-server--fit 80 35)
+      (should (equal params '((fullscreen . nil))))
+      (should (equal sizes '((80 . 35))))
+      (w-emacs-remote-server--restore-size)
+      (should (equal (car params) '(fullscreen . maximized)))
+      (should (equal (length sizes) 1)))))
 
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here
