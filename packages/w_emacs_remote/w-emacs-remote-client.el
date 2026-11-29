@@ -183,14 +183,21 @@ Emacs keeps no pipe to it."
 
 (defun w-emacs-remote-client-start-command (program params log)
   "Return the PowerShell command that starts PROGRAM hidden with PARAMS.
-Its output goes to LOG and to LOG.out."
+Its standard output goes to LOG.out and its error output to LOG.err. LOG itself is
+ssh's own log (ssh -E), so PowerShell must not write to it: both would open the
+same file, and the second open failed with a broken pipe."
   (format (concat "Start-Process -WindowStyle Hidden -FilePath %s "
                   "-ArgumentList %s -RedirectStandardOutput %s "
                   "-RedirectStandardError %s")
           (w-emacs-remote-client-ps-quote program)
           (w-emacs-remote-client-ps-quote params)
           (w-emacs-remote-client-ps-quote (concat log ".out"))
-          (w-emacs-remote-client-ps-quote log)))
+          (w-emacs-remote-client-ps-quote (concat log ".err"))))
+
+(defun w-emacs-remote-client-ssh-logs ()
+  "Return the files a detached ssh writes: its -E log, then PowerShell's error file."
+  (list w-emacs-remote-ssh-log-file
+        (concat w-emacs-remote-ssh-log-file ".err")))
 
 (defun w-emacs-remote-client-shell-quote (arg)
   "Return ARG for a Windows command line, in double quotes if it has a space."
@@ -203,7 +210,9 @@ Its output goes to LOG and to LOG.out."
 ARGS is the list from `w-emacs-remote-client-ssh-args'. ssh writes its log to
 `w-emacs-remote-ssh-log-file', which is cleared first. Signal a fatal error if
 the shell cannot start ssh."
-  (ignore-errors (delete-file w-emacs-remote-ssh-log-file))
+  (dolist (file (w-emacs-remote-client-ssh-logs))
+    (ignore-errors (delete-file file)))
+  (ignore-errors (delete-file (concat w-emacs-remote-ssh-log-file ".out")))
   (let* ((params (mapconcat #'w-emacs-remote-client-shell-quote
                             (append (cdr args)
                                     (list "-E" w-emacs-remote-ssh-log-file))
@@ -222,14 +231,18 @@ the shell cannot start ssh."
               (list (format "could not start ssh through PowerShell (status %s)"
                             status))))))
 
-(defun w-emacs-remote-client-log-tail (file)
-  "Return the last three non-empty lines of FILE joined by \"; \", or \"\"."
-  (if (file-readable-p file)
-      (with-temp-buffer
-        (insert-file-contents file)
-        (string-join (last (split-string (buffer-string) "\n" t "[ \t\r]+") 3)
-                     "; "))
-    ""))
+(defun w-emacs-remote-client-log-tail (files)
+  "Return the last three non-empty lines of FILES joined by \"; \", or \"\".
+FILES is a file name or a list of them. Missing files count as empty."
+  (let ((text (mapconcat (lambda (file)
+                           (if (file-readable-p file)
+                               (with-temp-buffer
+                                 (insert-file-contents file)
+                                 (buffer-string))
+                             ""))
+                         (if (listp files) files (list files))
+                         "\n")))
+    (string-join (last (split-string text "\n" t "[ \t\r]+") 3) "; ")))
 
 (defun w-emacs-remote-client-wait-for-detached-tunnel (local-port timeout)
   "Return a connection to LOCAL-PORT once the detached tunnel accepts it.
@@ -243,7 +256,7 @@ problem, and a user-error when TIMEOUT seconds pass first."
       (setq conn (w-emacs-remote-client-try-open-listening local-port))
       (unless conn
         (let ((tail (w-emacs-remote-client-log-tail
-                     w-emacs-remote-ssh-log-file)))
+                     (w-emacs-remote-client-ssh-logs))))
           (when (w-emacs-remote-client-fatal-stderr-p tail)
             (signal 'w-emacs-remote-fatal
                     (list (format "ssh stopped: %s" tail)))))
@@ -254,7 +267,7 @@ problem, and a user-error when TIMEOUT seconds pass first."
       (user-error "w_emacs_remote: ssh did not open the tunnel within %s s: %s"
                   timeout
                   (w-emacs-remote-client-log-tail
-                   w-emacs-remote-ssh-log-file)))))
+                   (w-emacs-remote-client-ssh-logs))))))
 
 (defun w-emacs-remote-client-ssh-pids-on-port (port netstat-output)
   "Return the IDs of the processes listening on 127.0.0.1 PORT in NETSTAT-OUTPUT."

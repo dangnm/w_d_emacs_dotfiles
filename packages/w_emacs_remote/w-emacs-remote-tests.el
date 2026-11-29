@@ -1888,8 +1888,28 @@ hung in the write, because it never reads a pipe while it waits to write it."
                   "C:\\Temp\\ssh.log")))
     (should (string-prefix-p "Start-Process -WindowStyle Hidden" command))
     (should (string-match-p "-FilePath 'C:\\\\Program Files\\\\OpenSSH\\\\ssh.exe'" command))
-    (should (string-match-p "-RedirectStandardError 'C:\\\\Temp\\\\ssh.log'" command))
+    (should (string-match-p "-RedirectStandardError 'C:\\\\Temp\\\\ssh.log.err'" command))
     (should (string-match-p "-RedirectStandardOutput 'C:\\\\Temp\\\\ssh.log.out'" command))))
+
+(ert-deftest w-emacs-remote-client-log-tail-reads-every-file-given ()
+  "The failure check reads both ssh's log and PowerShell's error file."
+  (let ((log (make-temp-file "wer-log"))
+        (err (make-temp-file "wer-err")))
+    (unwind-protect
+        (progn
+          (with-temp-file log (insert "debug line\n"))
+          (with-temp-file err (insert "Permission denied (publickey)\n"))
+          (should (string-match-p "Permission denied"
+                                  (w-emacs-remote-client-log-tail (list log err))))
+          (should (equal (w-emacs-remote-client-log-tail "/nonexistent/wer-x") "")))
+      (delete-file log)
+      (delete-file err))))
+
+(ert-deftest w-emacs-remote-client-ssh-logs-include-the-error-file ()
+  (let ((w-emacs-remote-ssh-log-file "/tmp/wer/w-emacs-remote-ssh.log"))
+    (should (equal (w-emacs-remote-client-ssh-logs)
+                   '("/tmp/wer/w-emacs-remote-ssh.log"
+                     "/tmp/wer/w-emacs-remote-ssh.log.err")))))
 
 (ert-deftest w-emacs-remote-client-ssh-log-is-a-full-path ()
   "ssh cannot expand a ~ in its -E log path on Windows, so the path is full."
