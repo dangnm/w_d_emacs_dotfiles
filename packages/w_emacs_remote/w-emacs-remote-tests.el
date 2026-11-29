@@ -1142,7 +1142,8 @@ client sizes its own frame only once, so the answer does not resize it again."
         (let ((w-emacs-remote-client-send-resize nil))
           (w-emacs-remote-mirror--frame-resized (selected-frame)))
         (should-not sent)
-        (let ((w-emacs-remote-client-send-resize t))
+        (let ((w-emacs-remote-client-send-resize t)
+              (w-emacs-remote-client-fit-font nil))
           (w-emacs-remote-mirror--frame-resized (selected-frame)))
         (should sent)))))
 
@@ -1255,10 +1256,11 @@ client sizes its own frame only once, so the answer does not resize it again."
                        :children (vector (list :window 1 :lines 36 :cells 150)
                                          (list :window 2 :lines 1 :cells 150))))
            (calls nil))
+      (let ((w-emacs-remote-client-fit-font nil))
       (cl-letf (((symbol-function 'set-frame-size)
                  (lambda (_frame cols rows) (push (cons cols rows) calls))))
         (w-emacs-remote-mirror--apply-layout session (list :cells 150 :lines 40) tree)
-        (w-emacs-remote-mirror--apply-layout session (list :cells 200 :lines 60) tree))
+        (w-emacs-remote-mirror--apply-layout session (list :cells 200 :lines 60) tree)))
       ;; The client frame is one line taller than the server's (its minibuffer).
       (should (equal calls '((150 . 41)))))))
 
@@ -1271,7 +1273,11 @@ of 39 used to give the text window 38, so the mode line was cut off."
                  '(39)))
   (should (equal (w-emacs-remote-mirror--shares
                   (list '(:lines 20) '(:lines 10) '(:lines 1)) :lines 31)
-                 '(20 10))))
+                 '(20 10)))
+  ;; A taller window keeps the server's sizes: the extra rows go to the last one.
+  (should (equal (w-emacs-remote-mirror--shares
+                  (list '(:lines 39) '(:lines 1)) :lines 50)
+                 '(39))))
 
 (ert-deftest w-emacs-remote-mirror-hello-asks-for-the-server-rows ()
   "Hello sends the rows the server's frame needs: this frame less its minibuffer."
@@ -1481,6 +1487,49 @@ hung in the write, because it never reads a pipe while it waits to write it."
         (w-emacs-remote-server--wake)
         (should (eq w-emacs-remote-server--wake-pending t)))
     (w-emacs-remote-tests--drop-wake-pipe)))
+
+(ert-deftest w-emacs-remote-mirror-font-candidates-step-down-from-the-base ()
+  (should (equal (w-emacs-remote-mirror--font-candidates 130)
+                 '(120 110 100 90 80 70 60)))
+  (should (null (w-emacs-remote-mirror--font-candidates 60))))
+
+(ert-deftest w-emacs-remote-mirror-fit-font-takes-the-largest-size-that-fits ()
+  "The text shrinks only as far as the server's grid needs, and no further."
+  (let ((session (make-w-emacs-remote-mirror-session
+                  :port 17853 :frame (selected-frame)
+                  :layout (list (list :cells 200 :lines 67) nil)))
+        (chosen nil))
+    (cl-letf (((symbol-function 'face-attribute) (lambda (&rest _) 130))
+              ((symbol-function 'set-face-attribute)
+               (lambda (_face _frame &rest args)
+                 (setq chosen (plist-get args :height))))
+              ((symbol-function 'w-emacs-remote-mirror--grid-fits-p)
+               (lambda (_frame height _lines _cols) (<= height 100))))
+      (w-emacs-remote-mirror--fit-font session))
+    (should (= chosen 100))
+    (should (= (w-emacs-remote-mirror-session-font session) 130))))
+
+(ert-deftest w-emacs-remote-mirror-fit-font-keeps-text-that-fits ()
+  "Text that already fits keeps its size. When nothing fits, the smallest is used."
+  (let ((session (make-w-emacs-remote-mirror-session
+                  :port 17853 :frame (selected-frame)
+                  :layout (list (list :cells 200 :lines 67) nil)))
+        (chosen nil))
+    (cl-letf (((symbol-function 'face-attribute) (lambda (&rest _) 130))
+              ((symbol-function 'set-face-attribute)
+               (lambda (_face _frame &rest args)
+                 (setq chosen (plist-get args :height))))
+              ((symbol-function 'w-emacs-remote-mirror--grid-fits-p)
+               (lambda (&rest _) t)))
+      (w-emacs-remote-mirror--fit-font session))
+    (should (= chosen 130))
+    (cl-letf (((symbol-function 'set-face-attribute)
+               (lambda (_face _frame &rest args)
+                 (setq chosen (plist-get args :height))))
+              ((symbol-function 'w-emacs-remote-mirror--grid-fits-p)
+               (lambda (&rest _) nil)))
+      (w-emacs-remote-mirror--fit-font session))
+    (should (= chosen 60))))
 
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here
