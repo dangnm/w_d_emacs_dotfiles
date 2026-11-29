@@ -945,6 +945,7 @@ Mirror this Doom Emacs in another Emacs. Design: ~packages/w_emacs_remote/archit
 (autoload 'w-emacs-remote-mirror-connect "w-emacs-remote-mirror" nil t)
 (autoload 'w-emacs-remote-mirror-disconnect "w-emacs-remote-mirror" nil t)
 (autoload 'w-emacs-remote-mirror-forget "w-emacs-remote-mirror" nil t)
+(autoload 'w-emacs-remote-search "w-emacs-remote-discovery" nil t)
 
 (defun w/w-emacs-remote-serve ()
   "Make this Emacs the w_emacs_remote server (SPC o t s)."
@@ -975,7 +976,8 @@ Mirror this Doom Emacs in another Emacs. Design: ~packages/w_emacs_remote/archit
       :desc "w_emacs_remote: connect to this machine" "o t c" #'w/w-emacs-remote-connect
       :desc "w_emacs_remote: connect over SSH" "o t r c" #'w-emacs-remote-mirror-connect
       :desc "w_emacs_remote: disconnect" "o t r d" #'w-emacs-remote-mirror-disconnect
-      :desc "w_emacs_remote: forget a host" "o t r f" #'w-emacs-remote-mirror-forget)
+      :desc "w_emacs_remote: forget a host" "o t r f" #'w-emacs-remote-mirror-forget
+      :desc "w_emacs_remote: search the LAN for servers" "o t r s" #'w-emacs-remote-search)
 #+END_SRC
 
 * Tips

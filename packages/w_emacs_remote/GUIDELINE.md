@@ -112,6 +112,22 @@ start the SSH tunnel yourself, then connect Emacs to it:
 3. To disconnect, click the `remote:` window and press `C-c r d`. Then close
    that window. Closing the PowerShell window also ends the connection.
 
+### Find servers on the LAN
+
+1. On the Mac, the server must be listening (`SPC o t s`). It then advertises
+   itself on the LAN.
+2. In Emacs on Windows, press `SPC o t r s`. Emacs asks every address of your
+   /24 subnet, for about 2 seconds, and lists the servers that answer, with
+   their names and addresses.
+3. Pick one. Enter your SSH user name if it is not already saved. Then the
+   tunnel starts as it does for `SPC o t r c`.
+
+The search is only for /24 subnets (addresses 192.168.x.1 to 192.168.x.254).
+If the search picks the wrong network, set `w-emacs-remote-discovery-subnet`,
+for example to `192.168.1.0/24`. Servers on another subnet or behind a VPN are
+not found. Use the address with `SPC o t r c` instead. To hide the Mac from
+search, set `w-emacs-remote-advertise` to nil on the Mac.
+
 ### Keys in the client
 
 - Every key you press goes to the server.
@@ -148,8 +164,9 @@ it fails. Use `SPC o t r c` for another computer.
 
 ## 6. Limits in this version
 
-- Finding servers on the LAN is not built. Type the address each time. The
-  Mac's IP address can change.
+- Search (`SPC o t r s`) finds servers on /24 subnets only. Typing the address
+  (`SPC o t r c`) still works everywhere. The Mac's IP address can change, so
+  search again if it does.
 - One client at a time.
 - The server must be a Mac. Connecting from WSL2 is not supported yet.
 - Mouse input is not sent to the server.

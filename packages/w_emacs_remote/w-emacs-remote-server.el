@@ -25,9 +25,28 @@
   :group 'w-emacs-remote)
 
 (defcustom w-emacs-remote-name (system-name)
-  "Name the server reports in welcome."
+  "Name the server reports in welcome, and advertises for search."
   :type 'string
   :group 'w-emacs-remote)
+
+(defcustom w-emacs-remote-advertise t
+  "Advertise this server on the LAN while it listens, so search finds it (D10).
+Turning it off hides the server from search. SSH and history are not affected."
+  :type 'boolean
+  :group 'w-emacs-remote)
+
+(defcustom w-emacs-remote-advertised-ssh-port 22
+  "The SSH port that search reports for this server (architecture 6.8)."
+  :type 'integer
+  :group 'w-emacs-remote)
+
+(defcustom w-emacs-remote-dns-sd "/usr/bin/dns-sd"
+  "The dns-sd program that advertises the server on macOS."
+  :type 'file
+  :group 'w-emacs-remote)
+
+(defvar w-emacs-remote-server--advertiser nil
+  "The dns-sd process that advertises this server, or nil.")
 
 (defcustom w-emacs-remote-update-interval 0.02
   "Seconds to wait after a command before sending a snapshot (architecture 5.2).
@@ -422,7 +441,8 @@ it waits. The trace names the program and how long it took."
     (setq w-emacs-remote-server--listener nil))
   (when w-emacs-remote-server--wake-pipe
     (delete-process w-emacs-remote-server--wake-pipe)
-    (setq w-emacs-remote-server--wake-pipe nil)))
+    (setq w-emacs-remote-server--wake-pipe nil))
+  (w-emacs-remote-server--unadvertise))
 
 (defun w-emacs-remote-server-start (&optional port)
   "Listen on 127.0.0.1 at PORT and return the listening process.
@@ -468,13 +488,50 @@ Used by the two-process test in w-emacs-remote-tests.el."
       (accept-process-output nil 0.05))
     (w-emacs-remote-server-stop)))
 
+(defun w-emacs-remote-server--advertise-name ()
+  "Return `w-emacs-remote-name' without a trailing .local, as shown on the LAN."
+  (replace-regexp-in-string "\\.local\\'" "" (format "%s" w-emacs-remote-name)))
+
+(defun w-emacs-remote-server--advertise-args (name port)
+  "Return the dns-sd arguments that advertise NAME on PORT, with version and name."
+  (list "-R" name "_w-emacs-remote._tcp" "local" (number-to-string port)
+        (format "version=%d" w-emacs-remote-protocol-version)
+        (concat "name=" name)))
+
+(defun w-emacs-remote-server--unadvertise ()
+  "Stop advertising this server on the LAN, if it is."
+  (when (process-live-p w-emacs-remote-server--advertiser)
+    (delete-process w-emacs-remote-server--advertiser))
+  (setq w-emacs-remote-server--advertiser nil))
+
+(defun w-emacs-remote-server--advertise ()
+  "Advertise this server on the LAN with dns-sd, if enabled and available (D10).
+Return non-nil if it started."
+  (w-emacs-remote-server--unadvertise)
+  (when (and w-emacs-remote-advertise
+             (file-executable-p w-emacs-remote-dns-sd))
+    (let* ((process-connection-type nil)
+           (process (apply #'start-process "w-emacs-remote-advertise" nil
+                           w-emacs-remote-dns-sd
+                           (w-emacs-remote-server--advertise-args
+                            (w-emacs-remote-server--advertise-name)
+                            w-emacs-remote-advertised-ssh-port))))
+      (set-process-query-on-exit-flag process nil)
+      (set-process-filter process #'ignore)
+      (setq w-emacs-remote-server--advertiser process)
+      t)))
+
 ;;;###autoload
 (defun w-emacs-remote-server-listen ()
-  "Start mirroring on 127.0.0.1 at `w-emacs-remote-server-port'."
+  "Start mirroring on 127.0.0.1 at `w-emacs-remote-server-port', and advertise it."
   (interactive)
   (let ((listener (w-emacs-remote-server-start)))
-    (message "w_emacs_remote: listening on 127.0.0.1:%d"
-             (process-contact listener :service))))
+    (w-emacs-remote-server--advertise)
+    (message "w_emacs_remote: listening on 127.0.0.1:%d%s"
+             (process-contact listener :service)
+             (if (process-live-p w-emacs-remote-server--advertiser)
+                 ", advertised on the LAN"
+               ""))))
 
 (provide 'w-emacs-remote-server)
 ;;; w-emacs-remote-server.el ends here

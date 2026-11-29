@@ -1604,5 +1604,92 @@ hung in the write, because it never reads a pipe while it waits to write it."
       (should (equal (car params) '(fullscreen . maximized)))
       (should (equal (length sizes) 1)))))
 
+;;; Search (6.8)
+
+(require 'w-emacs-remote-discovery)
+
+(defun w-emacs-remote-discovery-test--reply (instance port name)
+  "Return a decoded reply, as `dns-read' gives it, for a server answering for INSTANCE."
+  (let ((full (concat instance "._w-emacs-remote._tcp.local")))
+    (list (list 'id 4242) (list 'response-p t) (list 'response-code 'no-error)
+          (list 'answers
+                (list (list "_w-emacs-remote._tcp.local" (list 'type 'PTR)
+                            (list 'class 'IN) (list 'ttl 10) (list 'data full))))
+          (list 'additionals
+                (list (list full (list 'type 'TXT) (list 'class 'IN) (list 'ttl 10)
+                            (list 'data (concat "\tversion=1\tname=" name)))
+                      (list full (list 'type 'SRV) (list 'class 'IN) (list 'ttl 10)
+                            (list 'data (list (list 'priority 0) (list 'weight 0)
+                                              (list 'port port)
+                                              (list 'target "mac.local")))))))))
+
+(ert-deftest w-emacs-remote-discovery-reads-the-subnet-text ()
+  (should (equal (w-emacs-remote-discovery--parse-subnet "192.168.1.0/24")
+                 '(192 168 1)))
+  (should-not (w-emacs-remote-discovery--parse-subnet "192.168.1.5/24"))
+  (should-not (w-emacs-remote-discovery--parse-subnet "10.0.0.0/16"))
+  (should-not (w-emacs-remote-discovery--parse-subnet "300.1.1.0/24"))
+  (should-not (w-emacs-remote-discovery--parse-subnet nil)))
+
+(ert-deftest w-emacs-remote-discovery-hosts-skip-network-and-broadcast ()
+  (let ((hosts (w-emacs-remote-discovery--hosts '(192 168 1))))
+    (should (= (length hosts) 254))
+    (should (equal (car hosts) "192.168.1.1"))
+    (should (equal (car (last hosts)) "192.168.1.254"))))
+
+(ert-deftest w-emacs-remote-discovery-picks-the-first-private-slash-24 ()
+  "Loopback and public addresses are skipped, and the first private /24 wins."
+  (cl-letf (((symbol-function 'network-interface-list)
+             (lambda (&rest _)
+               '(("lo0" . [127 0 0 1 0])
+                 ("utun0" . [100 96 5 117 0])
+                 ("en0" . [192 168 1 20 0])
+                 ("en1" . [10 0 0 5 0]))))
+            ((symbol-function 'network-interface-info)
+             (lambda (name)
+               (pcase name
+                 ("lo0" (list [127 0 0 1 0] nil [255 0 0 0 0] nil nil))
+                 ("utun0" (list [100 96 5 117 0] nil [255 255 255 255 0] nil nil))
+                 ("en0" (list [192 168 1 20 0] nil [255 255 255 0 0] nil nil))
+                 ("en1" (list [10 0 0 5 0] nil [255 0 0 0 0] nil nil))))))
+    (should (equal (w-emacs-remote-discovery--adapter-prefix) '(192 168 1)))))
+
+(ert-deftest w-emacs-remote-discovery-reads-an-answer ()
+  (let ((server (w-emacs-remote-discovery--parse
+                 (w-emacs-remote-discovery-test--reply "office-mac" 2222 "office-mac")
+                 "192.168.1.20")))
+    (should (equal server
+                   '(:host "192.168.1.20" :instance "office-mac"
+                     :name "office-mac" :ssh-port 2222)))))
+
+(ert-deftest w-emacs-remote-discovery-ignores-queries-and-other-services ()
+  (let ((query (w-emacs-remote-discovery-test--reply "office-mac" 22 "office-mac"))
+        (other (w-emacs-remote-discovery-test--reply "printer" 22 "printer")))
+    (setcar (cdr (assq 'response-p query)) nil)
+    (should-not (w-emacs-remote-discovery--parse query "192.168.1.20"))
+    (setcar (cdr (assq 'response-p other)) t)
+    (setcar (cdr (car (dns-get 'answers other))) 'A)
+    (should-not (w-emacs-remote-discovery--parse other "192.168.1.21"))))
+
+(ert-deftest w-emacs-remote-discovery-query-asks-for-the-service ()
+  (let* ((decoded (dns-read (w-emacs-remote-discovery--query)))
+         (question (car (dns-get 'queries decoded))))
+    (should-not (dns-get 'response-p decoded))
+    (should (equal (car question) "_w-emacs-remote._tcp.local"))
+    (should (eq (dns-get 'type question) 'PTR))))
+
+(ert-deftest w-emacs-remote-discovery-says-so-when-no-socket-opens ()
+  (cl-letf (((symbol-function 'make-network-process)
+             (lambda (&rest _) (error "no datagram sockets"))))
+    (should-error (w-emacs-remote-discovery--sweep '(192 168 1))
+                  :type 'user-error)))
+
+(ert-deftest w-emacs-remote-server-advertises-the-service-name-and-port ()
+  (should (equal (w-emacs-remote-server--advertise-args "office-mac" 22)
+                 '("-R" "office-mac" "_w-emacs-remote._tcp" "local" "22"
+                   "version=1" "name=office-mac")))
+  (let ((w-emacs-remote-name "example-host.local"))
+    (should (equal (w-emacs-remote-server--advertise-name) "example-host"))))
+
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here
