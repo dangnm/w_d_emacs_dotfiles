@@ -1259,7 +1259,29 @@ client sizes its own frame only once, so the answer does not resize it again."
                  (lambda (_frame cols rows) (push (cons cols rows) calls))))
         (w-emacs-remote-mirror--apply-layout session (list :cells 150 :lines 40) tree)
         (w-emacs-remote-mirror--apply-layout session (list :cells 200 :lines 60) tree))
-      (should (equal calls '((150 . 40)))))))
+      ;; The client frame is one line taller than the server's (its minibuffer).
+      (should (equal calls '((150 . 41)))))))
+
+(ert-deftest w-emacs-remote-mirror-shares-keep-every-server-row ()
+  "Windows stacked in a frame with the server's total keep every server row.
+A text window of 39 rows and an echo line of 1 are 40 rows. Scaling to a total
+of 39 used to give the text window 38, so the mode line was cut off."
+  (should (equal (w-emacs-remote-mirror--shares
+                  (list '(:lines 39) '(:lines 1)) :lines 40)
+                 '(39)))
+  (should (equal (w-emacs-remote-mirror--shares
+                  (list '(:lines 20) '(:lines 10) '(:lines 1)) :lines 31)
+                 '(20 10))))
+
+(ert-deftest w-emacs-remote-mirror-hello-asks-for-the-server-rows ()
+  "Hello sends the rows the server's frame needs: this frame less its minibuffer."
+  (let* ((frame (selected-frame))
+         (session (make-w-emacs-remote-mirror-session :port 17853 :frame frame))
+         (asked nil))
+    (cl-letf (((symbol-function 'w-emacs-remote-client-hello)
+               (lambda (_proc columns rows) (setq asked (cons columns rows)))))
+      (w-emacs-remote-mirror--hello session))
+    (should (equal asked (cons (frame-width frame) (1- (frame-height frame)))))))
 
 (ert-deftest w-emacs-remote-server-limits-screen-updates ()
   ;; Held keys must not queue one full update each: updates wait for the gap.

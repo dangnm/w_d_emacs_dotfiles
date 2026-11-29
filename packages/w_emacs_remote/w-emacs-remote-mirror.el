@@ -236,10 +236,14 @@ FRAME-SIZE is (:cells C :lines L). Mirror buffers are reset to the new lines."
       ;; so a layout change cannot resize the window (WSL2 resized it on cursor
       ;; moves).
       (unless (w-emacs-remote-mirror-session-built session)
-        (set-frame-size frame (plist-get frame-size :cells)
-                        (plist-get frame-size :lines))
-        (setf (w-emacs-remote-mirror-session-size session)
-              (cons (plist-get frame-size :cells) (plist-get frame-size :lines))))
+        ;; The server's frame height includes its echo line, which the mirror
+        ;; shows in its own window. This frame's own minibuffer is one more
+        ;; line, so the frame is one line taller than the server's. Without
+        ;; that line the mirror windows lose a row: the mode line was cut off.
+        (let ((lines (1+ (plist-get frame-size :lines))))
+          (set-frame-size frame (plist-get frame-size :cells) lines)
+          (setf (w-emacs-remote-mirror-session-size session)
+                (cons (plist-get frame-size :cells) lines))))
       (w-emacs-remote-mirror--show-layout session))))
 
 (defun w-emacs-remote-mirror--show-layout (session)
@@ -512,7 +516,9 @@ in place of a process."
   (w-emacs-remote-trace "send hello")
   (let* ((frame (w-emacs-remote-mirror-session-frame session))
          (columns (frame-width frame))
-         (rows (frame-height frame)))
+         ;; The bottom line of this frame is its own minibuffer, which the
+         ;; server's frame does not have.
+         (rows (1- (frame-height frame))))
     (condition-case err
         (w-emacs-remote-client-hello
          (w-emacs-remote-mirror-session-proc session) columns rows)
@@ -705,7 +711,8 @@ resize."
         (when (process-live-p proc)
           (process-send-string
            proc (w-emacs-remote-protocol-encode
-                 (w-emacs-remote-protocol-resize (car size) (cdr size)))))))))
+                 ;; The server's frame has no minibuffer line of its own here.
+                 (w-emacs-remote-protocol-resize (car size) (1- (cdr size))))))))))
 
 (add-hook 'window-size-change-functions #'w-emacs-remote-mirror--frame-resized)
 (add-hook 'delete-frame-functions #'w-emacs-remote-mirror--frame-deleted)
