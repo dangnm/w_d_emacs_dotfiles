@@ -331,11 +331,25 @@ the minibuffer is in use are compared, so face changes do not count."
       (setq w-emacs-remote-server--echo-seen seen)
       (w-emacs-remote-server--schedule))))
 
+(defun w-emacs-remote-server--time-send (orig proc string)
+  "Around advice for `process-send-string': trace a send that took over a second.
+A send waits while the other side does not read, and Emacs can stop responding
+during the wait. The trace names the process, so the one that stopped reading
+can be found."
+  (let ((t0 (float-time)))
+    (prog1 (funcall orig proc string)
+      (let ((took (- (float-time) t0)))
+        (when (> took 1.0)
+          (w-emacs-remote-trace "slow send %.1fs to %s"
+                                took
+                                (or (ignore-errors (process-name proc)) "?")))))))
+
 (defun w-emacs-remote-server-stop ()
   "Close the listener and every open client, and stop mirroring."
   (interactive)
   (dolist (hook w-emacs-remote-server--hooks)
     (remove-hook (car hook) (cdr hook)))
+  (advice-remove 'process-send-string #'w-emacs-remote-server--time-send)
   (when w-emacs-remote-server--timer
     (cancel-timer w-emacs-remote-server--timer)
     (setq w-emacs-remote-server--timer nil))
@@ -372,6 +386,7 @@ read it back with (process-contact LISTENER :service)."
          :log #'w-emacs-remote-server--accept))
   (dolist (hook w-emacs-remote-server--hooks)
     (add-hook (car hook) (cdr hook)))
+  (advice-add 'process-send-string :around #'w-emacs-remote-server--time-send)
   (setq w-emacs-remote-server--heartbeat-timer
         (run-at-time 5 5
                      (lambda ()

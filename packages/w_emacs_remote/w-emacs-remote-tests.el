@@ -1274,6 +1274,12 @@ client sizes its own frame only once, so the answer does not resize it again."
     (let ((w-emacs-remote-max-updates-per-second 0))
       (should (= (w-emacs-remote-server--tick-delay 100.01 100.0) 0.02)))))
 
+(ert-deftest w-emacs-remote-server-send-wrapper-passes-the-result-through ()
+  ;; The slow-send trace must not change what process-send-string returns.
+  (should (equal (w-emacs-remote-server--time-send
+                  (lambda (_proc string) (concat string "!")) nil "x")
+                 "x!")))
+
 (ert-deftest w-emacs-remote-status-describes-each-state ()
   (let ((session (make-w-emacs-remote-mirror-session
                   :port 17853 :label "mac.local:17853" :profile "macos")))
