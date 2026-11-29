@@ -332,17 +332,23 @@ the minibuffer is in use are compared, so face changes do not count."
       (w-emacs-remote-server--schedule))))
 
 (defun w-emacs-remote-server--time-send (orig proc string)
-  "Around advice for `process-send-string': trace a send that took over a second.
-A send waits while the other side does not read, and Emacs can stop responding
-during the wait. The trace names the process, so the one that stopped reading
-can be found."
-  (let ((t0 (float-time)))
-    (prog1 (funcall orig proc string)
-      (let ((took (- (float-time) t0)))
-        (when (> took 1.0)
-          (w-emacs-remote-trace "slow send %.1fs to %s"
-                                took
-                                (or (ignore-errors (process-name proc)) "?")))))))
+  "Around advice for `process-send-string', for tracing only.
+A send can wait while the other side does not read, and then Emacs stops
+responding. Sends to processes other than network connections, and large sends,
+write a line before they start, so the last line names the process that stopped
+reading even if Emacs never gets past the send. Sends that take over a second
+are also traced when they end."
+  (let* ((name (or (ignore-errors (process-name proc)) "?"))
+         (type (ignore-errors (process-type proc)))
+         (logged (or (not (eq type 'network)) (> (length string) 4096))))
+    (when logged
+      (w-emacs-remote-trace "send start to %s (%s, %d bytes)"
+                            name type (length string)))
+    (let ((t0 (float-time)))
+      (prog1 (funcall orig proc string)
+        (let ((took (- (float-time) t0)))
+          (when (or logged (> took 1.0))
+            (w-emacs-remote-trace "send end to %s, %.2fs" name took)))))))
 
 (defun w-emacs-remote-server-stop ()
   "Close the listener and every open client, and stop mirroring."
