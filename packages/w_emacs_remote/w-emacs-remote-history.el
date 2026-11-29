@@ -30,6 +30,10 @@
 (defvar w-emacs-remote-history--entries :unloaded
   "Entries in memory, most recent first, or :unloaded before the first read.")
 
+(defvar w-emacs-remote-history-found nil
+  "The servers the last search found on the LAN, in memory only.
+Each is a plist with :host, :name, and :ssh-port. The connect prompt lists them.")
+
 (defun w-emacs-remote-history--key (entry)
   "Return the identity of ENTRY: host, user, and SSH port."
   (list (plist-get entry :host) (plist-get entry :user)

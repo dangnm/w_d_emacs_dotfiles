@@ -22,8 +22,9 @@
 ;; program, a host key or login failure. Reconnect gives up on these (6.2).
 (define-error 'w-emacs-remote-fatal "w_emacs_remote" 'user-error)
 
-(defconst w-emacs-remote-protocol-version 1
-  "Protocol version sent in hello and welcome (architecture 7.2).")
+(defconst w-emacs-remote-protocol-version 2
+  "Protocol version sent in hello and welcome (architecture 7.2).
+Version 2 adds the client's ack messages, which the server's flow control needs.")
 
 (defconst w-emacs-remote-protocol-max-line-bytes (* 4 1024 1024)
   "Largest line accepted from a peer, in bytes. A longer line is an error.")
@@ -110,6 +111,10 @@ chunk. Signal `w-emacs-remote-protocol-error' if a line is too long."
 (defun w-emacs-remote-protocol-resize (columns rows)
   "Return a resize message: the client's frame is COLUMNS by ROWS cells (D2)."
   (list :type "resize" :columns columns :rows rows))
+
+(defun w-emacs-remote-protocol-ack (received)
+  "Return an ack: the client has read RECEIVED characters of the server's messages."
+  (list :type "ack" :received received))
 
 (defun w-emacs-remote-protocol--attribute-name (name)
   "Return NAME, a keyword such as :foreground or a string, as a string."

@@ -19,22 +19,6 @@
 (defconst w-emacs-remote-client-name "w_emacs_remote client"
   "Client name sent in hello.")
 
-(defvar w-emacs-remote-trace-file (locate-user-emacs-file "w-emacs-remote-trace.log")
-  "File that records each client step, so that a freeze can be traced to its
-last line. Set it to nil to stop recording.")
-
-(defun w-emacs-remote-trace (format-string &rest args)
-  "Append a timestamped line made from FORMAT-STRING and ARGS to the trace file.
-Messages are not shown, and errors are ignored, so tracing does not disturb
-the client. The file holds step names and sizes only, never screen content."
-  (when w-emacs-remote-trace-file
-    (ignore-errors
-      (let ((inhibit-message t))
-        (append-to-file
-         (concat (format-time-string "%T.%3N ")
-                 (apply #'format format-string args) "\n")
-         nil w-emacs-remote-trace-file)))))
-
 (defun w-emacs-remote-client--enqueue (proc message)
   "Pass MESSAGE from PROC to its handler, or queue it if there is none."
   (let ((handler (process-get proc 'w-emacs-remote-handler)))
@@ -44,16 +28,28 @@ the client. The file holds step names and sizes only, never screen content."
                    (append (process-get proc 'w-emacs-remote-inbox)
                            (list message))))))
 
+(defun w-emacs-remote-client--acknowledge (proc)
+  "Tell the server how many characters of its messages PROC has read."
+  (when (process-live-p proc)
+    (process-send-string
+     proc (w-emacs-remote-protocol-encode
+           (w-emacs-remote-protocol-ack
+            (or (process-get proc 'w-emacs-remote-received) 0))))))
+
 (defun w-emacs-remote-client--filter (proc chunk)
-  "Split CHUNK from the server into lines, and handle each message."
+  "Split CHUNK into lines, handle each message, and acknowledge it."
   (condition-case err
       (let ((split (w-emacs-remote-protocol-split
                     (process-get proc 'w-emacs-remote-pending) chunk)))
         (process-put proc 'w-emacs-remote-pending (cdr split))
+        (process-put proc 'w-emacs-remote-received
+                     (+ (or (process-get proc 'w-emacs-remote-received) 0)
+                        (length chunk)))
         (dolist (line (car split))
           (unless (string= line "")
             (w-emacs-remote-client--enqueue
-             proc (w-emacs-remote-protocol-decode line)))))
+             proc (w-emacs-remote-protocol-decode line))))
+        (w-emacs-remote-client--acknowledge proc))
     (w-emacs-remote-protocol-error
      (process-put proc 'w-emacs-remote-error (cadr err))
      (delete-process proc))))
@@ -133,7 +129,6 @@ make-process, never through a shell. A name that starts with \"-\" is refused."
 (defun w-emacs-remote-client-start-tunnel (args)
   "Start the ssh tunnel with ARGS, whose first item is the full program path.
 Its stderr goes to a buffer that `w-emacs-remote-client-stderr' reads."
-  (w-emacs-remote-trace "start ssh tunnel")
   (let* ((stderr (generate-new-buffer " *w-emacs-remote ssh*"))
          (proc (make-process :name "w-emacs-remote-ssh"
                              :command args
@@ -156,7 +151,6 @@ Its stderr goes to a buffer that `w-emacs-remote-client-stderr' reads."
 
 (defun w-emacs-remote-client-stop-tunnel (tunnel)
   "Stop TUNNEL: a process, or the local port of a detached tunnel."
-  (w-emacs-remote-trace "stop tunnel")
   (if (integerp tunnel)
       (w-emacs-remote-client-stop-detached-tunnel tunnel)
     (let ((buffer (process-get tunnel 'w-emacs-remote-stderr)))
@@ -170,10 +164,26 @@ Its stderr goes to a buffer that `w-emacs-remote-client-stderr' reads."
 stopped.")
 
 (defun w-emacs-remote-client-detached-p ()
-  "Return non-nil if the tunnel should start through the Windows shell.
+  "Return non-nil if the tunnel should start through PowerShell on Windows.
 Emacs started ssh with pipes on Windows, and Emacs froze after the connection
-started. A process started through the shell has no pipes to Emacs."
-  (and (eq system-type 'windows-nt) (fboundp 'w32-shell-execute)))
+started. PowerShell's Start-Process starts ssh with its output in files, so
+Emacs keeps no pipe to it."
+  (eq system-type 'windows-nt))
+
+(defun w-emacs-remote-client-ps-quote (text)
+  "Return TEXT as a PowerShell single-quoted string."
+  (concat "'" (replace-regexp-in-string "'" "''" text t t) "'"))
+
+(defun w-emacs-remote-client-start-command (program params log)
+  "Return the PowerShell command that starts PROGRAM hidden with PARAMS.
+Its output goes to LOG and to LOG.out."
+  (format (concat "Start-Process -WindowStyle Hidden -FilePath %s "
+                  "-ArgumentList %s -RedirectStandardOutput %s "
+                  "-RedirectStandardError %s")
+          (w-emacs-remote-client-ps-quote program)
+          (w-emacs-remote-client-ps-quote params)
+          (w-emacs-remote-client-ps-quote (concat log ".out"))
+          (w-emacs-remote-client-ps-quote log)))
 
 (defun w-emacs-remote-client-shell-quote (arg)
   "Return ARG for a Windows command line, in double quotes if it has a space."
@@ -182,21 +192,28 @@ started. A process started through the shell has no pipes to Emacs."
     arg))
 
 (defun w-emacs-remote-client-start-detached-tunnel (args)
-  "Start the ssh tunnel with ARGS through the Windows shell, hidden.
+  "Start the ssh tunnel with ARGS through PowerShell on Windows, hidden.
 ARGS is the list from `w-emacs-remote-client-ssh-args'. ssh writes its log to
 `w-emacs-remote-ssh-log-file', which is cleared first. Signal a fatal error if
 the shell cannot start ssh."
   (ignore-errors (delete-file w-emacs-remote-ssh-log-file))
-  (let ((params (mapconcat #'w-emacs-remote-client-shell-quote
-                           (append (cdr args)
-                                   (list "-E" w-emacs-remote-ssh-log-file))
-                           " ")))
-    (w-emacs-remote-trace "start detached ssh tunnel")
-    (let ((started (w32-shell-execute "open" (car args) params 0)))
-      (w-emacs-remote-trace "shell execute returned %S" started)
-      (unless started
-        (signal 'w-emacs-remote-fatal
-                (list "could not start ssh through the Windows shell"))))))
+  (let* ((params (mapconcat #'w-emacs-remote-client-shell-quote
+                            (append (cdr args)
+                                    (list "-E" w-emacs-remote-ssh-log-file))
+                            " "))
+         (command (w-emacs-remote-client-start-command
+                   (car args) params w-emacs-remote-ssh-log-file))
+         (status (with-temp-buffer
+                   (condition-case nil
+                       (call-process (or (executable-find "powershell.exe")
+                                         "powershell.exe")
+                                     nil t nil "-NoProfile" "-NonInteractive"
+                                     "-Command" command)
+                     (error -1)))))
+    (unless (eql status 0)
+      (signal 'w-emacs-remote-fatal
+              (list (format "could not start ssh through PowerShell (status %s)"
+                            status))))))
 
 (defun w-emacs-remote-client-log-tail (file)
   "Return the last three non-empty lines of FILE joined by \"; \", or \"\"."
@@ -216,9 +233,6 @@ problem, and a user-error when TIMEOUT seconds pass first."
         conn)
     (while (and (not conn) (< (float-time) deadline))
       (setq attempts (1+ attempts))
-      (when (= 1 (mod attempts 10))
-        (w-emacs-remote-trace "wait for tunnel on %d, attempt %d"
-                              local-port attempts))
       (setq conn (w-emacs-remote-client-try-open-listening local-port))
       (unless conn
         (let ((tail (w-emacs-remote-client-log-tail
@@ -229,9 +243,7 @@ problem, and a user-error when TIMEOUT seconds pass first."
         (sit-for 0.1)))
     (if conn
         (progn
-          (w-emacs-remote-trace "tunnel accepted after %d attempts" attempts)
           conn)
-      (w-emacs-remote-trace "tunnel not accepted after %d attempts" attempts)
       (user-error "w_emacs_remote: ssh did not open the tunnel within %s s: %s"
                   timeout
                   (w-emacs-remote-client-log-tail
@@ -260,7 +272,6 @@ problem, and a user-error when TIMEOUT seconds pass first."
                                   "/FO" "CSV" "/NH")
                     (buffer-string))))
         (when (string-match-p "ssh\\.exe" task)
-          (w-emacs-remote-trace "stop detached ssh pid %s" pid)
           (call-process "taskkill" nil nil nil "/PID" pid "/F"))))))
 
 (defun w-emacs-remote-client-fatal-stderr-p (text)
@@ -366,7 +377,6 @@ COLUMNS and ROWS default to 80 and 24."
 (defun w-emacs-remote-client-close (proc)
   "Say bye on PROC, then close it. The server may have closed its end already,
 so a failed send is ignored."
-  (w-emacs-remote-trace "close connection (live %s)" (process-live-p proc))
   (when (process-live-p proc)
     (ignore-errors
       (process-send-string

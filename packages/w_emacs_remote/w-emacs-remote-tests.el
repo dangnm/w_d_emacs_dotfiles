@@ -21,7 +21,6 @@
 (require 'w-emacs-remote-platform)
 (require 'w-emacs-remote-history)
 (require 'hl-line)
-(setq w-emacs-remote-trace-file nil)
 (require 'paren)
 (require 'w-emacs-remote-mirror)
 
@@ -1326,20 +1325,6 @@ of 39 used to give the text window 38, so the mode line was cut off."
     (let ((w-emacs-remote-max-updates-per-second 0))
       (should (= (w-emacs-remote-server--tick-delay 100.01 100.0) 0.02)))))
 
-(ert-deftest w-emacs-remote-server-send-wrapper-passes-the-result-through ()
-  ;; The slow-send trace must not change what process-send-string returns.
-  (should (equal (w-emacs-remote-server--time-send
-                  (lambda (_proc string) (concat string "!")) nil "x")
-                 "x!")))
-
-(ert-deftest w-emacs-remote-server-call-wrappers-pass-the-result-through ()
-  (should (equal (w-emacs-remote-server--time-call
-                  (lambda (program &rest args) (list program args)) "ls" 1 2)
-                 '("ls" (1 2))))
-  (should (equal (w-emacs-remote-server--time-region-call
-                  (lambda (start end program &rest args) (list start end program args))
-                  1 9 "pbcopy" 3)
-                 '(1 9 "pbcopy" (3)))))
 
 (ert-deftest w-emacs-remote-status-describes-each-state ()
   (let ((session (make-w-emacs-remote-mirror-session
@@ -1687,9 +1672,12 @@ hung in the write, because it never reads a pipe while it waits to write it."
 (ert-deftest w-emacs-remote-server-advertises-the-service-name-and-port ()
   (should (equal (w-emacs-remote-server--advertise-args "office-mac" 22)
                  '("-R" "office-mac" "_w-emacs-remote._tcp" "local" "22"
-                   "version=1" "name=office-mac")))
-  (let ((w-emacs-remote-name "example-host.local"))
-    (should (equal (w-emacs-remote-server--advertise-name) "example-host"))))
+                   "version=2" "name=office-mac")))
+  (let ((w-emacs-remote-advertised-name "example-host"))
+    (should (equal (w-emacs-remote-server--advertise-name) "example-host")))
+  ;; The default must not be the computer name, which can hold a person's name.
+  (should (equal (default-value 'w-emacs-remote-advertised-name)
+                 "w_emacs_remote server")))
 
 (ert-deftest w-emacs-remote-discovery-reads-the-windows-lan-on-wsl ()
   "The Windows adapter with a gateway wins. /20 and public addresses are skipped."
@@ -1747,6 +1735,114 @@ hung in the write, because it never reads a pipe while it waits to write it."
                (lambda () nil)))
       (should-not (w-emacs-remote-server--quit-blocked-p))
       (should (w-emacs-remote-server--query-quit)))))
+
+(ert-deftest w-emacs-remote-mirror-connect-prompt-lists-found-servers ()
+  "A server the search found is offered unless it is already saved."
+  (let ((w-emacs-remote-history-found
+         '((:host "192.168.1.20" :name "office-mac" :ssh-port 22)
+           (:host "192.168.1.30" :name "other" :ssh-port 22)))
+        (saved (list '(:host "192.168.1.30" :user "alice" :ssh-port 22))))
+    (let ((found (w-emacs-remote-mirror--found-candidates saved)))
+      (should (= (length found) 1))
+      (should (string-prefix-p "found: office-mac" (car (car found))))
+      (should (equal (plist-get (cdr (car found)) :host) "192.168.1.20")))))
+
+(ert-deftest w-emacs-remote-mirror-found-server-asks-for-the-user ()
+  (cl-letf (((symbol-function 'w-emacs-remote-history-entries) (lambda () nil))
+            ((symbol-function 'read-string) (lambda (&rest _) "alice")))
+    (let ((entry (w-emacs-remote-mirror--found-entry
+                  '(:host "192.168.1.20" :name "office-mac" :ssh-port 22))))
+      (should (equal (plist-get entry :user) "alice"))
+      (should (equal (plist-get entry :host) "192.168.1.20"))
+      (should (= (plist-get entry :ssh-port) 22)))))
+
+;;; Flow control
+
+(defun w-emacs-remote-flow-test--proc ()
+  "Return a live process to hold flow-control state on."
+  (let ((proc (start-process "w-emacs-remote-flow-test" nil "cat")))
+    (set-process-query-on-exit-flag proc nil)
+    proc))
+
+(ert-deftest w-emacs-remote-server-flow-control-holds-what-the-window-cannot-take ()
+  (let ((proc (w-emacs-remote-flow-test--proc))
+        (w-emacs-remote-server-window 100)
+        (sent nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'process-send-string)
+                   (lambda (_proc text) (push text sent))))
+          (dotimes (_ 5)
+            (w-emacs-remote-server--queue proc (make-string 40 ?x)))
+          (should (= (length sent) 2))
+          (should (= (length (process-get proc 'w-emacs-remote-flow-queue)) 3))
+          (w-emacs-remote-server--acknowledge proc 80)
+          (should (= (length sent) 4))
+          (should (= (length (process-get proc 'w-emacs-remote-flow-queue)) 1))
+          ;; More than was sent is clamped, so the last message goes out.
+          (w-emacs-remote-server--acknowledge proc 200)
+          (should (= (length sent) 5))
+          (should (null (process-get proc 'w-emacs-remote-flow-queue))))
+      (delete-process proc))))
+
+(ert-deftest w-emacs-remote-server-flow-control-sends-a-large-message-when-idle ()
+  (let ((proc (w-emacs-remote-flow-test--proc))
+        (w-emacs-remote-server-window 10)
+        (sent nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'process-send-string)
+                   (lambda (_proc text) (push text sent))))
+          (w-emacs-remote-server--queue proc (make-string 50 ?y))
+          (should (= (length sent) 1))
+          (should-not (process-get proc 'w-emacs-remote-flow-queue)))
+      (delete-process proc))))
+
+(ert-deftest w-emacs-remote-server-drops-a-client-that-stops-reading ()
+  (let* ((proc (w-emacs-remote-flow-test--proc))
+         (w-emacs-remote-server-window 10)
+         (w-emacs-remote-server-stall-timeout 5)
+         (w-emacs-remote-server--clients (list proc)))
+    (cl-letf (((symbol-function 'process-send-string) (lambda (_p _s) nil)))
+      (w-emacs-remote-server--queue proc (make-string 10 ?a))
+      (w-emacs-remote-server--queue proc (make-string 10 ?b))
+      (should-not (w-emacs-remote-server--stalled-p proc))
+      (should (w-emacs-remote-server--stalled-p proc (+ (float-time) 6)))
+      (w-emacs-remote-server--watch-clients (+ (float-time) 6))
+      (should-not (process-live-p proc))
+      (should-not (memq proc w-emacs-remote-server--clients)))))
+
+(ert-deftest w-emacs-remote-client-acknowledges-what-it-read ()
+  (let ((proc (w-emacs-remote-flow-test--proc))
+        (sent nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'process-send-string)
+                   (lambda (_proc text) (push text sent))))
+          (let ((ping (w-emacs-remote-protocol-encode
+                       (w-emacs-remote-protocol-ping 7))))
+            (w-emacs-remote-client--filter proc ping)
+            (w-emacs-remote-client--filter proc ping)
+            (let ((ack (w-emacs-remote-protocol-decode
+                        (string-trim-right (car sent)))))
+              (should (equal (plist-get ack :type) "ack"))
+              (should (= (plist-get ack :received) (* 2 (length ping)))))))
+      (delete-process proc))))
+
+(ert-deftest w-emacs-remote-client-powershell-start-quotes-its-text ()
+  "The tunnel's command quotes single quotes for PowerShell and keeps the log paths."
+  (should (equal (w-emacs-remote-client-ps-quote "it's") "'it''s'"))
+  (let ((command (w-emacs-remote-client-start-command
+                  "C:\\Program Files\\OpenSSH\\ssh.exe"
+                  "-N -i \"C:\\Users\\A B\\.ssh\\key\""
+                  "C:\\Temp\\ssh.log")))
+    (should (string-prefix-p "Start-Process -WindowStyle Hidden" command))
+    (should (string-match-p "-FilePath 'C:\\\\Program Files\\\\OpenSSH\\\\ssh.exe'" command))
+    (should (string-match-p "-RedirectStandardError 'C:\\\\Temp\\\\ssh.log'" command))
+    (should (string-match-p "-RedirectStandardOutput 'C:\\\\Temp\\\\ssh.log.out'" command))))
+
+(ert-deftest w-emacs-remote-client-starts-the-tunnel-through-powershell-on-windows ()
+  (let ((system-type 'windows-nt))
+    (should (w-emacs-remote-client-detached-p)))
+  (let ((system-type 'darwin))
+    (should-not (w-emacs-remote-client-detached-p))))
 
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here

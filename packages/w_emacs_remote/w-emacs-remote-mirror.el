@@ -238,7 +238,6 @@ its share and the last child gets the rest."
 (defun w-emacs-remote-mirror--apply-layout (session frame-size tree)
   "Rebuild SESSION's windows for TREE, a decoded layout node.
 FRAME-SIZE is (:cells C :lines L). Mirror buffers are reset to the new lines."
-  (w-emacs-remote-trace "apply layout %S" frame-size)
   (let* ((leaves (w-emacs-remote-mirror--leaves tree))
          (frame (w-emacs-remote-mirror-session-frame session)))
     (dolist (leaf leaves)
@@ -302,7 +301,7 @@ when the sizes differ, or when the windows were built at this size already."
       (w-emacs-remote-mirror--show-layout session))))
 
 (defun w-emacs-remote-mirror--largest-fitting-height (base fits-p)
-  "Return the largest text height from 60 up to BASE for which FITS-P is non-nil.
+  "Return the largest text height from 60 up to BASE for which FITS-P is true.
 Heights are in tenths of a point, as `face-attribute' gives them. A smaller text
 gives more rows and columns, so a height that fits makes every smaller height
 fit too. The search halves the range each time, so each step is 1/10 pt and the
@@ -332,7 +331,7 @@ This sets FRAME's text height as it goes, so the last height tried stays set."
          (>= (frame-width frame) cols))))
 
 (defun w-emacs-remote-mirror--fit-font (session)
-  "Set the mirror frame's text to the largest height that fits the server's grid.
+  "Set the mirror frame's text to the largest height that fits the grid.
 The grid needs one row more than the server's frame, for this frame's own
 minibuffer. Only the mirror frame's default text changes. The base height is
 kept, so a text that fits again goes back to it. When nothing fits, the smallest
@@ -592,7 +591,6 @@ in place of a process."
 
 (defun w-emacs-remote-mirror--hello (session)
   "Say hello to SESSION's server with the frame size. Signal on failure."
-  (w-emacs-remote-trace "send hello")
   (let* ((frame (w-emacs-remote-mirror-session-frame session))
          (columns (frame-width frame))
          ;; The bottom line of this frame is its own minibuffer, which the
@@ -631,8 +629,6 @@ Signal an error on failure, with the connection already closed."
 (defun w-emacs-remote-mirror--stop (session &optional banner)
   "Disconnect SESSION. Its frame and buffers stay. BANNER is the text to show,
 or \"disconnected\" by default."
-  (w-emacs-remote-trace "stop session (state %s)"
-                        (w-emacs-remote-mirror-session-state session))
   (w-emacs-remote-mirror--cancel-timer session)
   (setf (w-emacs-remote-mirror-session-state session) 'stopped)
   (w-emacs-remote-mirror--close-links session)
@@ -754,7 +750,6 @@ second call must do nothing."
 
 (defun w-emacs-remote-mirror--frame-deleted (frame)
   "Disconnect when the user closes the mirror FRAME."
-  (w-emacs-remote-trace "frame deleted")
   (let ((session w-emacs-remote-mirror--active))
     (when (and session
                (eq frame (w-emacs-remote-mirror-session-frame session))
@@ -776,7 +771,6 @@ line. Nothing is sent when D2 is off, when fit-font is on, or when disconnected.
                (not w-emacs-remote-client-fit-font)
                (w-emacs-remote-mirror--connected-p session)
                (not (equal size (w-emacs-remote-mirror-session-size session))))
-      (w-emacs-remote-trace "send resize %dx%d" (car size) (cdr size))
       (setf (w-emacs-remote-mirror-session-size session) size)
       (let ((proc (w-emacs-remote-mirror-session-proc session)))
         (when (process-live-p proc)
@@ -841,7 +835,6 @@ Used by `kill-emacs-query-functions'."
   "Apply MESSAGE from the server to SESSION."
   (condition-case err
       (let ((type (plist-get message :type)))
-        (w-emacs-remote-trace "message %s" type)
         (cond
          ((equal type "faces")
           (mapc (lambda (face)
@@ -917,7 +910,6 @@ disconnected are dropped, not queued (9)."
 (defun w-emacs-remote-mirror-disconnect ()
   "Disconnect from the server (SPC o t r d, C-c r d)."
   (interactive)
-  (w-emacs-remote-trace "disconnect command")
   (let ((session (w-emacs-remote-mirror--current)))
     (if (w-emacs-remote-mirror--in-use-p session)
         (progn
@@ -1043,25 +1035,64 @@ ANNOTATE takes a candidate and returns its annotation (6.7)."
           :server-port w-emacs-remote-server-port
           :identity w-emacs-remote-ssh-identity)))
 
+(defun w-emacs-remote-mirror--found-candidates (saved)
+  "Return (LABEL . SERVER) for each server the search found that is not saved."
+  (cl-loop for server in w-emacs-remote-history-found
+           unless (seq-find (lambda (entry)
+                              (equal (plist-get entry :host)
+                                     (plist-get server :host)))
+                            saved)
+           collect (cons (format "found: %s  (%s:%d)"
+                                 (plist-get server :name)
+                                 (plist-get server :host)
+                                 (plist-get server :ssh-port))
+                         server)))
+
+(defun w-emacs-remote-mirror--found-user (host)
+  "Return the SSH user for HOST: the one from history if known, else asked for."
+  (let ((known (seq-find (lambda (entry)
+                           (equal (plist-get entry :host) host))
+                         (w-emacs-remote-history-entries))))
+    (if known
+        (plist-get known :user)
+      (string-trim (read-string (format "SSH user for %s: " host) nil nil
+                                (user-login-name))))))
+
+(defun w-emacs-remote-mirror--found-entry (server)
+  "Return the connection entry for SERVER, a server the search found."
+  (let* ((host (plist-get server :host))
+         (user (w-emacs-remote-mirror--found-user host)))
+    (unless (and (w-emacs-remote-platform-valid-name-p host)
+                 (w-emacs-remote-platform-valid-name-p user))
+      (user-error "w_emacs_remote: host or user is not a valid name"))
+    (list :host host :user user
+          :ssh-port (plist-get server :ssh-port)
+          :server-port w-emacs-remote-server-port
+          :identity w-emacs-remote-ssh-identity)))
+
 (defun w-emacs-remote-mirror--choose-entry ()
-  "Ask which saved connection to use, or a new one. Return its entry."
+  "Ask which saved connection to use, a server the search found, or a new one."
   (let* ((saved (w-emacs-remote-history-entries))
+         (found (w-emacs-remote-mirror--found-candidates saved))
          (new "New connection")
          (labels (append (mapcar #'w-emacs-remote-history-label saved)
+                         (mapcar #'car found)
                          (list new)))
          (annotate (lambda (candidate)
                      (let ((entry (w-emacs-remote-mirror--entry-for-label
                                    saved candidate)))
-                       (if entry
-                           (w-emacs-remote-mirror--annotation entry)
-                         ""))))
+                       (cond (entry (w-emacs-remote-mirror--annotation entry))
+                             ((assoc candidate found) "   found on the LAN")
+                             (t "")))))
          (choice (completing-read
                   "Connect to: "
                   (w-emacs-remote-mirror--prompt-table labels annotate)
                   nil t nil nil (car labels))))
-    (if (equal choice new)
-        (w-emacs-remote-mirror--new-entry)
-      (w-emacs-remote-mirror--entry-for-label saved choice))))
+    (cond ((equal choice new)
+           (w-emacs-remote-mirror--new-entry))
+          ((assoc choice found)
+           (w-emacs-remote-mirror--found-entry (cdr (assoc choice found))))
+          (t (w-emacs-remote-mirror--entry-for-label saved choice)))))
 
 (defun w-emacs-remote-mirror--connect-entry (entry)
   "Connect to ENTRY, a plist of host, user, ports and identity (6.7)."

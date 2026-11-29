@@ -3,8 +3,17 @@ w_emacs_remote - Architecture Design
 
 Status:   DRAFT. M0 to M4 are built. M4's SSH path is tested with a stand-in
           ssh, not yet over a real login. See Build scope.
+          Since 2026-11-28, built and checked by hand: D2 (the Mac's window
+          follows the client's, 5.6); LAN search (6.8), with WSL2 reading the
+          Windows adapter and found servers in the connect prompt; the wake
+          fix (5.5); the quit guard on both sides; flow control with the
+          client's acks (7.1, protocol version 2); the trace log removed; a
+          neutral advertised name by default (D10). SPC o t r c starts the
+          Windows tunnel through PowerShell, not yet confirmed on Windows.
+          Not built: the gateway check in D11, the batches in D14, and
+          subnets other than /24.
 Date:     2026-11-24
-Revised:  2026-11-28 (M1 to M3 checked in the GUI; M4 built; D2, D8, D9 decided)
+Revised:  2026-11-29 (status above; D2 and D10 implemented)
 Location: packages/w_emacs_remote/architecture.txt
 
 Build scope

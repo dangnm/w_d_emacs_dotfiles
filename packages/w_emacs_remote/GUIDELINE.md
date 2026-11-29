@@ -97,8 +97,9 @@ If you name your key `id_ed25519` instead, skip this section.
 
 ### Connect (Windows)
 
-`SPC o t r c` does not work on Windows yet. Emacs can't start `ssh` there, so
-start the SSH tunnel yourself, then connect Emacs to it:
+`SPC o t r c` starts the tunnel through PowerShell, hidden. This is new and is
+not yet confirmed on Windows. If it does not connect, start the tunnel yourself,
+then connect Emacs to it:
 
 1. In PowerShell, start the tunnel and leave that window open. It shows no
    output when it works:
@@ -156,7 +157,7 @@ it fails. Use `SPC o t r c` for another computer.
 |---|---|---|
 | `no server on this computer, 127.0.0.1:17853` | `SPC o t c` was used on a computer with no server | Use `SPC o t r c`, and start the server on the Mac with `SPC o t s` |
 | `Permission denied (publickey,password,keyboard-interactive)` | The key is not on the Mac. The usual cause is that step 2.3 sent the wrong text, so `authorized_keys` on the Mac has no `ssh-ed25519` line | On the Mac, run `rm ~/.ssh/authorized_keys`. Then repeat step 2.3 with `mac_remote_key.pub`, and test with step 2.4. If the key works in step 2.4 but Emacs still fails, check the `IdentityFile` line in "Let SSH find your key" |
-| `w_emacs_remote: ssh did not open the tunnel within 20 s` after `SPC o t r c` | Known problem: on Windows, Emacs does not start `ssh` | Use the tunnel steps in "Connect (Windows)" |
+| `w_emacs_remote: ssh did not open the tunnel within 20 s` after `SPC o t r c` | The tunnel did not start. On Windows, the log is in `w-emacs-remote-ssh.log` in the Emacs config folder | Check that log, then use the tunnel steps in "Connect (Windows)" |
 | `Connection refused` or a timeout | The Mac is asleep, the address is wrong, or Remote Login is off | Check the IP address, keep the Mac awake, and check Remote Login |
 | `ssh` is not found | The OpenSSH client is not installed | Turn on OpenSSH Client (step 2.1) |
 | `port 17853 is in use by another Emacs` | Two servers on one computer | Close one of them |
@@ -173,8 +174,11 @@ it fails. Use `SPC o t r c` for another computer.
 - The server must be a Mac. Connecting from WSL2 is not supported yet.
 - Mouse input is not sent to the server.
 - Magit's collapse arrows and right-margin dates are not shown in the client.
-- `SPC o t r c` does not work on Windows yet. Use the tunnel steps in
-  "Connect (Windows)".
+- On Windows, `SPC o t r c` starts the tunnel through PowerShell. This is new
+  and not yet confirmed; the tunnel steps in "Connect (Windows)" still work.
+- A client that stops reading its screen updates is dropped after 15 seconds,
+  so it cannot freeze the Mac's Emacs. Queued updates wait for the client's
+  acknowledgements.
 - While connected, the Mac's Emacs resizes to the Windows window. A maximized
   Mac window is made normal while connected, and maximized again on disconnect.
 
@@ -198,4 +202,6 @@ it fails. Use `SPC o t r c` for another computer.
 ## 8. Updating
 
 After you pull new changes, reload the config with `SPC h r r`, then restart
-the server on the Mac with `SPC o t s`. Restart the client too.
+the server on the Mac with `SPC o t s`. Restart the client too. The protocol
+changed (version 2): a computer running the old version cannot connect to one
+running the new version, so update both.

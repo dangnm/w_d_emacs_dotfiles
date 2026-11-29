@@ -31,8 +31,6 @@
   :type '(choice (const nil) string)
   :group 'w-emacs-remote)
 
-(defvar w-emacs-remote-discovery--found nil
-  "The servers the last search found, in memory only.")
 
 ;;; Subnet
 
@@ -264,28 +262,6 @@ addresses (A18). The sockets close when the timeout ends."
           (plist-get server :name) (plist-get server :host)
           (plist-get server :ssh-port)))
 
-(defun w-emacs-remote-discovery--user (host)
-  "Return the SSH user for HOST: the one from history if known, else asked for."
-  (let ((known (seq-find (lambda (entry)
-                           (equal (plist-get entry :host) host))
-                         (w-emacs-remote-history-entries))))
-    (if known
-        (plist-get known :user)
-      (string-trim (read-string (format "SSH user for %s: " host) nil nil
-                                (user-login-name))))))
-
-(defun w-emacs-remote-discovery--entry (server)
-  "Return the connection entry for SERVER, a found server."
-  (let* ((host (plist-get server :host))
-         (user (w-emacs-remote-discovery--user host)))
-    (unless (and (w-emacs-remote-platform-valid-name-p host)
-                 (w-emacs-remote-platform-valid-name-p user))
-      (user-error "w_emacs_remote: host or user is not a valid name"))
-    (list :host host :user user
-          :ssh-port (plist-get server :ssh-port)
-          :server-port w-emacs-remote-server-port
-          :identity w-emacs-remote-ssh-identity)))
-
 ;;;###autoload
 (defun w-emacs-remote-search ()
   "Search the LAN for servers, and connect to the one chosen (SPC o t r s)."
@@ -296,7 +272,7 @@ addresses (A18). The sockets close when the timeout ends."
          (base (mapconcat #'number-to-string prefix ".")))
     (message "w_emacs_remote: searching %s.0/24 for servers ..." base)
     (let ((found (w-emacs-remote-discovery--sweep prefix)))
-      (setq w-emacs-remote-discovery--found found)
+      (setq w-emacs-remote-history-found found)
       (unless found
         (user-error "w_emacs_remote: no server answered on %s.0/24" base))
       (let* ((table (mapcar (lambda (server)
@@ -306,7 +282,7 @@ addresses (A18). The sockets close when the timeout ends."
                                       (mapcar #'car table) nil t))
              (server (cdr (assoc choice table))))
         (w-emacs-remote-mirror--connect-entry
-         (w-emacs-remote-discovery--entry server))))))
+         (w-emacs-remote-mirror--found-entry server))))))
 
 (provide 'w-emacs-remote-discovery)
 ;;; w-emacs-remote-discovery.el ends here

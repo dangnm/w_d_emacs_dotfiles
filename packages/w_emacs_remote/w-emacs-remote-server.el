@@ -40,6 +40,13 @@ Turning it off hides the server from search. SSH and history are not affected."
   :type 'integer
   :group 'w-emacs-remote)
 
+(defcustom w-emacs-remote-advertised-name "w_emacs_remote server"
+  "The name this server shows to search on the LAN.
+It is not the computer name, which can contain a person's name. Set it to
+the name you want the Mac to show, such as a short label."
+  :type 'string
+  :group 'w-emacs-remote)
+
 (defcustom w-emacs-remote-dns-sd "/usr/bin/dns-sd"
   "The dns-sd program that advertises the server on macOS."
   :type 'file
@@ -79,8 +86,6 @@ FULLSCREEN is the frame's `fullscreen' parameter then, such as `maximized'.")
 (defvar w-emacs-remote-server--timer nil
   "The pending snapshot timer, or nil.")
 
-(defvar w-emacs-remote-server--heartbeat-timer nil
-  "The repeating timer that writes a heartbeat to the trace, or nil.")
 
 (defconst w-emacs-remote-server--echo-interval 0.1
   "Seconds between checks of the echo area while the server listens.")
@@ -104,9 +109,86 @@ schedule another one.")
     (after-change-functions . w-emacs-remote-server--schedule))
   "Hooks that schedule a snapshot while the server listens.")
 
-(defun w-emacs-remote-server--send (proc message)
-  "Encode MESSAGE and send it to PROC."
+(defcustom w-emacs-remote-server-window 32768
+  "Most characters the server sends a client before the client acknowledges.
+The client acknowledges what it has read. Messages beyond this wait in a queue,
+so a client that stops reading cannot block the server's Emacs (flow control).
+The socket's buffer must hold this many characters, and it does by default."
+  :type 'integer
+  :group 'w-emacs-remote)
+
+(defcustom w-emacs-remote-server-stall-timeout 15
+  "Seconds a client may hold queued messages with no acknowledgement before a drop."
+  :type 'number
+  :group 'w-emacs-remote)
+
+(defvar w-emacs-remote-server--watch-timer nil
+  "The repeating timer that drops clients which stop reading, or nil.")
+
+(defun w-emacs-remote-server--send-now (proc message)
+  "Encode MESSAGE and send it to PROC at once, ahead of anything queued.
+Used for the last message to a client, which must not wait."
   (process-send-string proc (w-emacs-remote-protocol-encode message)))
+
+(defun w-emacs-remote-server--in-flight (proc)
+  "Return how many characters sent to PROC it has not acknowledged yet."
+  (- (or (process-get proc 'w-emacs-remote-flow-sent) 0)
+     (or (process-get proc 'w-emacs-remote-flow-acked) 0)))
+
+(defun w-emacs-remote-server--flush (proc)
+  "Write queued messages to PROC while the window has room.
+A message larger than the window waits until nothing is in flight, then goes
+out, so it cannot hold up the queue."
+  (let ((queue (process-get proc 'w-emacs-remote-flow-queue)))
+    (while (and queue
+                (process-live-p proc)
+                (let ((in-flight (w-emacs-remote-server--in-flight proc))
+                      (size (length (car queue))))
+                  (or (zerop in-flight)
+                      (<= (+ in-flight size) w-emacs-remote-server-window))))
+      (let ((text (pop queue)))
+        (process-put proc 'w-emacs-remote-flow-sent
+                     (+ (or (process-get proc 'w-emacs-remote-flow-sent) 0)
+                        (length text)))
+        (process-send-string proc text)))
+    (process-put proc 'w-emacs-remote-flow-queue queue)))
+
+(defun w-emacs-remote-server--queue (proc text)
+  "Send TEXT, an encoded message, to PROC after what is queued, as allowed."
+  (unless (process-get proc 'w-emacs-remote-flow-queue)
+    (process-put proc 'w-emacs-remote-flow-progress (float-time)))
+  (process-put proc 'w-emacs-remote-flow-queue
+               (append (process-get proc 'w-emacs-remote-flow-queue)
+                       (list text)))
+  (w-emacs-remote-server--flush proc))
+
+(defun w-emacs-remote-server--send (proc message)
+  "Encode MESSAGE and send it to PROC, through the flow-control window."
+  (w-emacs-remote-server--queue proc (w-emacs-remote-protocol-encode message)))
+
+(defun w-emacs-remote-server--acknowledge (proc received)
+  "Record that PROC has read RECEIVED characters, and write what the window allows."
+  (let ((sent (or (process-get proc 'w-emacs-remote-flow-sent) 0)))
+    (when (and (integerp received)
+               (> (min received sent)
+                  (or (process-get proc 'w-emacs-remote-flow-acked) 0)))
+      (process-put proc 'w-emacs-remote-flow-acked (min received sent))
+      (process-put proc 'w-emacs-remote-flow-progress (float-time))
+      (w-emacs-remote-server--flush proc))))
+
+(defun w-emacs-remote-server--stalled-p (proc &optional now)
+  "Return non-nil if PROC has queued messages and has been silent too long.
+NOW is the time to check at; it defaults to the current time."
+  (and (process-get proc 'w-emacs-remote-flow-queue)
+       (> (- (or now (float-time))
+             (or (process-get proc 'w-emacs-remote-flow-progress) 0))
+          w-emacs-remote-server-stall-timeout)))
+
+(defun w-emacs-remote-server--watch-clients (&optional now)
+  "Drop each client that has stopped reading. NOW is the time to check at."
+  (dolist (proc (copy-sequence w-emacs-remote-server--clients))
+    (when (w-emacs-remote-server--stalled-p proc now)
+      (w-emacs-remote-server--drop proc))))
 
 (defun w-emacs-remote-server--size-valid-p (columns rows)
   "Return non-nil if COLUMNS and ROWS, from a client, are a sane frame size."
@@ -118,7 +200,6 @@ schedule another one.")
 A maximized frame is made normal first, because macOS ignores a size change
 while the frame is maximized. It is maximized again when the client leaves.
 Does nothing when `w-emacs-remote-resize-server' is nil."
-  (w-emacs-remote-trace "fit frame to %s x %s" columns rows)
   (when w-emacs-remote-resize-server
     (let* ((frame (selected-frame))
            (fullscreen (frame-parameter frame 'fullscreen)))
@@ -157,7 +238,7 @@ A frame that was maximized is maximized again, which sets its own size."
 (defun w-emacs-remote-server--refuse (proc reason)
   "Tell PROC why it is being closed, then close it."
   (when (process-live-p proc)
-    (w-emacs-remote-server--send proc (w-emacs-remote-protocol-bye reason))
+    (w-emacs-remote-server--send-now proc (w-emacs-remote-protocol-bye reason))
     (w-emacs-remote-server--drop proc)))
 
 (defun w-emacs-remote-server--displace (proc reason)
@@ -165,7 +246,7 @@ A frame that was maximized is maximized again, which sets its own size."
 The client that replaces PROC sets the size next, so the size saved from
 before the first client must be kept."
   (when (process-live-p proc)
-    (w-emacs-remote-server--send proc (w-emacs-remote-protocol-bye reason)))
+    (w-emacs-remote-server--send-now proc (w-emacs-remote-protocol-bye reason)))
   (setq w-emacs-remote-server--clients
         (delq proc w-emacs-remote-server--clients))
   (delete-process proc))
@@ -213,8 +294,6 @@ pty, so the echo comes back at once and the pipe never fills."
     (process-send-string w-emacs-remote-server--wake-pipe "w")))
 
 (defun w-emacs-remote-server--inject (wire)
-  "Queue WIRE, and trace only how many events there were (never which keys)."
-  (w-emacs-remote-trace "inject %d events" (length wire))
   "Queue the key events in WIRE, a vector, after the ones already queued.
 Strings name symbol events such as \"f5\". Each event is queued as a pair
 of t and the event, so the command loop records it as part of the current
@@ -264,6 +343,8 @@ woken (architecture 5.5, A3)."
           (w-emacs-remote-server--fit (plist-get message :columns)
                                       (plist-get message :rows))
         (w-emacs-remote-server--refuse proc "bad frame size in resize")))
+     ((equal type "ack")
+      (w-emacs-remote-server--acknowledge proc (plist-get message :received)))
      ((equal type "bye")
       (w-emacs-remote-server--drop proc))
      (t
@@ -351,7 +432,6 @@ Calls are coalesced, so a burst of commands makes one snapshot."
 (defun w-emacs-remote-server--tick ()
   "Take one snapshot and send each mirroring client what changed."
   (setq w-emacs-remote-server--timer nil)
-  (w-emacs-remote-trace "tick")
   (setq w-emacs-remote-server--last-tick (float-time))
   (let ((clients (w-emacs-remote-server--mirrored-clients)))
     (when clients
@@ -378,57 +458,17 @@ the minibuffer is in use are compared, so face changes do not count."
       (setq w-emacs-remote-server--echo-seen seen)
       (w-emacs-remote-server--schedule))))
 
-(defun w-emacs-remote-server--time-send (orig proc string)
-  "Around advice for `process-send-string', for tracing only.
-A send can wait while the other side does not read, and then Emacs stops
-responding. Sends to processes other than network connections, and large sends,
-write a line before they start, so the last line names the process that stopped
-reading even if Emacs never gets past the send. Sends that take over a second
-are also traced when they end."
-  (let* ((name (or (ignore-errors (process-name proc)) "?"))
-         (type (ignore-errors (process-type proc)))
-         (logged (or (not (eq type 'network)) (> (length string) 4096))))
-    (when logged
-      (w-emacs-remote-trace "send start to %s (%s, %d bytes)"
-                            name type (length string)))
-    (let ((t0 (float-time)))
-      (prog1 (funcall orig proc string)
-        (let ((took (- (float-time) t0)))
-          (when (or logged (> took 1.0))
-            (w-emacs-remote-trace "send end to %s, %.2fs" name took)))))))
-
-(defun w-emacs-remote-server--time-call (orig program &rest args)
-  "Around advice for `call-process', for tracing only.
-A synchronous call waits for the outside program, and Emacs cannot respond while
-it waits. The trace names the program and how long it took."
-  (let ((t0 (float-time)))
-    (w-emacs-remote-trace "call-process start %s" program)
-    (prog1 (apply orig program args)
-      (w-emacs-remote-trace "call-process end %s, %.2fs"
-                            program (- (float-time) t0)))))
-
-(defun w-emacs-remote-server--time-region-call (orig start end program &rest args)
-  "Around advice for `call-process-region', for tracing only (see the above)."
-  (let ((t0 (float-time)))
-    (w-emacs-remote-trace "call-process-region start %s" program)
-    (prog1 (apply orig start end program args)
-      (w-emacs-remote-trace "call-process-region end %s, %.2fs"
-                            program (- (float-time) t0)))))
-
 (defun w-emacs-remote-server-stop ()
   "Close the listener and every open client, and stop mirroring."
   (interactive)
   (dolist (hook w-emacs-remote-server--hooks)
     (remove-hook (car hook) (cdr hook)))
-  (advice-remove 'process-send-string #'w-emacs-remote-server--time-send)
-  (advice-remove 'call-process #'w-emacs-remote-server--time-call)
-  (advice-remove 'call-process-region #'w-emacs-remote-server--time-region-call)
   (when w-emacs-remote-server--timer
     (cancel-timer w-emacs-remote-server--timer)
     (setq w-emacs-remote-server--timer nil))
-  (when w-emacs-remote-server--heartbeat-timer
-    (cancel-timer w-emacs-remote-server--heartbeat-timer)
-    (setq w-emacs-remote-server--heartbeat-timer nil))
+  (when w-emacs-remote-server--watch-timer
+    (cancel-timer w-emacs-remote-server--watch-timer)
+    (setq w-emacs-remote-server--watch-timer nil))
   (when w-emacs-remote-server--echo-timer
     (cancel-timer w-emacs-remote-server--echo-timer)
     (setq w-emacs-remote-server--echo-timer nil
@@ -460,18 +500,12 @@ read it back with (process-contact LISTENER :service)."
          :log #'w-emacs-remote-server--accept))
   (dolist (hook w-emacs-remote-server--hooks)
     (add-hook (car hook) (cdr hook)))
-  (advice-add 'process-send-string :around #'w-emacs-remote-server--time-send)
-  (advice-add 'call-process :around #'w-emacs-remote-server--time-call)
-  (advice-add 'call-process-region :around #'w-emacs-remote-server--time-region-call)
-  (setq w-emacs-remote-server--heartbeat-timer
-        (run-at-time 5 5
-                     (lambda ()
-                       (w-emacs-remote-trace "heartbeat, %d clients"
-                                             (length w-emacs-remote-server--clients)))))
   (setq w-emacs-remote-server--echo-timer
         (run-at-time w-emacs-remote-server--echo-interval
                      w-emacs-remote-server--echo-interval
                      #'w-emacs-remote-server--watch-echo))
+  (setq w-emacs-remote-server--watch-timer
+        (run-at-time 2 2 #'w-emacs-remote-server--watch-clients))
   w-emacs-remote-server--listener)
 
 (defun w-emacs-remote-server-serve-once (port &optional timeout)
@@ -489,8 +523,9 @@ Used by the two-process test in w-emacs-remote-tests.el."
     (w-emacs-remote-server-stop)))
 
 (defun w-emacs-remote-server--advertise-name ()
-  "Return `w-emacs-remote-name' without a trailing .local, as shown on the LAN."
-  (replace-regexp-in-string "\\.local\\'" "" (format "%s" w-emacs-remote-name)))
+  "Return `w-emacs-remote-advertised-name', without control characters."
+  (replace-regexp-in-string "[[:cntrl:]]" ""
+                            (format "%s" w-emacs-remote-advertised-name)))
 
 (defun w-emacs-remote-server--advertise-args (name port)
   "Return the dns-sd arguments that advertise NAME on PORT, with version and name."
