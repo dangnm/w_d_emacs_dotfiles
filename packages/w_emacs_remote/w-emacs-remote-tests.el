@@ -1261,6 +1261,19 @@ client sizes its own frame only once, so the answer does not resize it again."
         (w-emacs-remote-mirror--apply-layout session (list :cells 200 :lines 60) tree))
       (should (equal calls '((150 . 40)))))))
 
+(ert-deftest w-emacs-remote-server-limits-screen-updates ()
+  ;; Held keys must not queue one full update each: updates wait for the gap.
+  (let ((w-emacs-remote-update-interval 0.02)
+        (w-emacs-remote-max-updates-per-second 10))
+    (should (= (w-emacs-remote-server--tick-delay 100.0 nil) 0.02))
+    ;; The last update was 0.02 s ago, so the next waits until 0.1 s has passed.
+    (should (< (abs (- (w-emacs-remote-server--tick-delay 100.02 100.0) 0.08))
+               1e-6))
+    ;; The last update was long ago, so the minimum interval applies.
+    (should (= (w-emacs-remote-server--tick-delay 100.5 100.0) 0.02))
+    (let ((w-emacs-remote-max-updates-per-second 0))
+      (should (= (w-emacs-remote-server--tick-delay 100.01 100.0) 0.02)))))
+
 (ert-deftest w-emacs-remote-status-describes-each-state ()
   (let ((session (make-w-emacs-remote-mirror-session
                   :port 17853 :label "mac.local:17853" :profile "macos")))

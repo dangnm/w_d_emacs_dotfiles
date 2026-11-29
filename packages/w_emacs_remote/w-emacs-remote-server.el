@@ -261,6 +261,27 @@ woken (architecture 5.5, A3)."
                            (process-get proc 'w-emacs-remote-greeted)))
                     w-emacs-remote-server--clients))
 
+(defcustom w-emacs-remote-max-updates-per-second 12
+  "Most screen updates per second the server sends a mirroring client.
+Keys are still handled as they arrive. Updates that come too fast are merged, so
+a held key does not queue one full screen update per key. 0 means no limit."
+  :type 'number
+  :group 'w-emacs-remote)
+
+(defvar w-emacs-remote-server--last-tick nil
+  "The `float-time' when the last snapshot was taken, or nil.")
+
+(defun w-emacs-remote-server--tick-delay (now last)
+  "Return the seconds from NOW until the next snapshot, given the LAST one.
+Never sooner than `w-emacs-remote-update-interval', and never more often than
+`w-emacs-remote-max-updates-per-second'."
+  (if (null last)
+      w-emacs-remote-update-interval
+    (let ((gap (if (> w-emacs-remote-max-updates-per-second 0)
+                   (/ 1.0 w-emacs-remote-max-updates-per-second)
+                 0)))
+      (max w-emacs-remote-update-interval (- (+ last gap) now)))))
+
 (defun w-emacs-remote-server--schedule (&rest _)
   "Send a snapshot soon, if a client is mirroring.
 Calls are coalesced, so a burst of commands makes one snapshot."
@@ -268,8 +289,9 @@ Calls are coalesced, so a burst of commands makes one snapshot."
              (not w-emacs-remote-server--in-tick)
              (w-emacs-remote-server--mirrored-clients))
     (setq w-emacs-remote-server--timer
-          (run-at-time w-emacs-remote-update-interval nil
-                       #'w-emacs-remote-server--tick))))
+          (run-at-time (w-emacs-remote-server--tick-delay
+                        (float-time) w-emacs-remote-server--last-tick)
+                       nil #'w-emacs-remote-server--tick))))
 
 (defun w-emacs-remote-server--send-changes (proc snapshot)
   "Send PROC the messages that bring it up to SNAPSHOT."
@@ -283,6 +305,7 @@ Calls are coalesced, so a burst of commands makes one snapshot."
   "Take one snapshot and send each mirroring client what changed."
   (setq w-emacs-remote-server--timer nil)
   (w-emacs-remote-trace "tick")
+  (setq w-emacs-remote-server--last-tick (float-time))
   (let ((clients (w-emacs-remote-server--mirrored-clients)))
     (when clients
       (let ((w-emacs-remote-server--in-tick t))
