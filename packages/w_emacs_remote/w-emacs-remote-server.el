@@ -350,12 +350,32 @@ are also traced when they end."
           (when (or logged (> took 1.0))
             (w-emacs-remote-trace "send end to %s, %.2fs" name took)))))))
 
+(defun w-emacs-remote-server--time-call (orig program &rest args)
+  "Around advice for `call-process', for tracing only.
+A synchronous call waits for the outside program, and Emacs cannot respond while
+it waits. The trace names the program and how long it took."
+  (let ((t0 (float-time)))
+    (w-emacs-remote-trace "call-process start %s" program)
+    (prog1 (apply orig program args)
+      (w-emacs-remote-trace "call-process end %s, %.2fs"
+                            program (- (float-time) t0)))))
+
+(defun w-emacs-remote-server--time-region-call (orig start end program &rest args)
+  "Around advice for `call-process-region', for tracing only (see the above)."
+  (let ((t0 (float-time)))
+    (w-emacs-remote-trace "call-process-region start %s" program)
+    (prog1 (apply orig start end program args)
+      (w-emacs-remote-trace "call-process-region end %s, %.2fs"
+                            program (- (float-time) t0)))))
+
 (defun w-emacs-remote-server-stop ()
   "Close the listener and every open client, and stop mirroring."
   (interactive)
   (dolist (hook w-emacs-remote-server--hooks)
     (remove-hook (car hook) (cdr hook)))
   (advice-remove 'process-send-string #'w-emacs-remote-server--time-send)
+  (advice-remove 'call-process #'w-emacs-remote-server--time-call)
+  (advice-remove 'call-process-region #'w-emacs-remote-server--time-region-call)
   (when w-emacs-remote-server--timer
     (cancel-timer w-emacs-remote-server--timer)
     (setq w-emacs-remote-server--timer nil))
@@ -393,6 +413,8 @@ read it back with (process-contact LISTENER :service)."
   (dolist (hook w-emacs-remote-server--hooks)
     (add-hook (car hook) (cdr hook)))
   (advice-add 'process-send-string :around #'w-emacs-remote-server--time-send)
+  (advice-add 'call-process :around #'w-emacs-remote-server--time-call)
+  (advice-add 'call-process-region :around #'w-emacs-remote-server--time-region-call)
   (setq w-emacs-remote-server--heartbeat-timer
         (run-at-time 5 5
                      (lambda ()

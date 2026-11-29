@@ -1280,6 +1280,15 @@ client sizes its own frame only once, so the answer does not resize it again."
                   (lambda (_proc string) (concat string "!")) nil "x")
                  "x!")))
 
+(ert-deftest w-emacs-remote-server-call-wrappers-pass-the-result-through ()
+  (should (equal (w-emacs-remote-server--time-call
+                  (lambda (program &rest args) (list program args)) "ls" 1 2)
+                 '("ls" (1 2))))
+  (should (equal (w-emacs-remote-server--time-region-call
+                  (lambda (start end program &rest args) (list start end program args))
+                  1 9 "pbcopy" 3)
+                 '(1 9 "pbcopy" (3)))))
+
 (ert-deftest w-emacs-remote-status-describes-each-state ()
   (let ((session (make-w-emacs-remote-mirror-session
                   :port 17853 :label "mac.local:17853" :profile "macos")))
