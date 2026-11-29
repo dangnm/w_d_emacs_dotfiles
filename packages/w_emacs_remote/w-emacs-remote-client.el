@@ -89,6 +89,13 @@ the client. The file holds step names and sizes only, never screen content."
       (w-emacs-remote-client-open port)
     (file-error nil)))
 
+(defun w-emacs-remote-client-try-open-listening (port)
+  "Return a connection to 127.0.0.1 on PORT if something listens there, or nil.
+The check connects without blocking Emacs first. A blocking connect to a port
+that nothing listens on yet froze Windows Emacs while ssh was still starting."
+  (and (w-emacs-remote-platform-port-open-p "127.0.0.1" port 0.5)
+       (w-emacs-remote-client-try-open port)))
+
 (defun w-emacs-remote-client-free-port ()
   "Return a loopback port that nothing is using now, for the tunnel's end."
   (let* ((probe (make-network-process :name "w-emacs-remote-port"
@@ -212,7 +219,7 @@ problem, and a user-error when TIMEOUT seconds pass first."
       (when (= 1 (mod attempts 10))
         (w-emacs-remote-trace "wait for tunnel on %d, attempt %d"
                               local-port attempts))
-      (setq conn (w-emacs-remote-client-try-open local-port))
+      (setq conn (w-emacs-remote-client-try-open-listening local-port))
       (unless conn
         (let ((tail (w-emacs-remote-client-log-tail
                      w-emacs-remote-ssh-log-file)))
@@ -275,7 +282,7 @@ Both messages carry the last lines of ssh's stderr."
     (while (and (not conn)
                 (process-live-p tunnel)
                 (< (float-time) deadline))
-      (setq conn (w-emacs-remote-client-try-open local-port))
+      (setq conn (w-emacs-remote-client-try-open-listening local-port))
       (unless conn
         (accept-process-output nil 0.1)))
     (cond

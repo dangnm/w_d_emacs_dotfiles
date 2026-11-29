@@ -1003,23 +1003,20 @@ without a key press."
       (w-emacs-remote-server-stop))))
 
 (ert-deftest w-emacs-remote-tunnel-without-server-reports-closed ()
+  "A tunnel that accepts a connection and then closes it, because the server is
+not running, is reported as a tunnel that did not open."
   (let* ((remote (w-emacs-remote-client-free-port))
          (local (w-emacs-remote-client-free-port))
          (program (w-emacs-remote-test--forwarding-ssh local remote))
          (tunnel (w-emacs-remote-client-start-tunnel
                   (w-emacs-remote-client-ssh-args
-                   program "mac.local" "dang" 22 nil local remote)))
-         (proc nil))
+                   program "mac.local" "dang" 22 nil local remote))))
     (unwind-protect
-        (progn
-          (setq proc (w-emacs-remote-client-wait-for-tunnel tunnel local 15))
-          (let ((err (should-error (w-emacs-remote-client-hello proc 80 24)
-                                   :type 'error)))
-            (should (string-match-p "connection closed"
-                                    (cadr err)))))
-      (when (and proc (process-live-p proc)) (delete-process proc))
+        (let ((err (should-error
+                    (w-emacs-remote-client-wait-for-tunnel tunnel local 2)
+                    :type 'user-error)))
+          (should (string-match-p "did not open the tunnel" (cadr err))))
       (w-emacs-remote-client-stop-tunnel tunnel))))
-
 (ert-deftest w-emacs-remote-newest-client-replaces-the-first ()
   (let* ((server (w-emacs-remote-server-start 0))
          (port (process-contact server :service))
