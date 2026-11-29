@@ -188,7 +188,7 @@ ssh's own log (ssh -E), so PowerShell must not write to it: both would open the
 same file, and the second open failed with a broken pipe."
   (format (concat "Start-Process -WindowStyle Hidden -FilePath %s "
                   "-ArgumentList %s -RedirectStandardOutput %s "
-                  "-RedirectStandardError %s")
+                  "-RedirectStandardError %s -ErrorAction Stop")
           (w-emacs-remote-client-ps-quote program)
           (w-emacs-remote-client-ps-quote params)
           (w-emacs-remote-client-ps-quote (concat log ".out"))
@@ -219,13 +219,20 @@ the shell cannot start ssh."
                             " "))
          (command (w-emacs-remote-client-start-command
                    (car args) params w-emacs-remote-ssh-log-file))
-         (status (with-temp-buffer
-                   (condition-case nil
-                       (call-process (or (executable-find "powershell.exe")
-                                         "powershell.exe")
-                                     nil t nil "-NoProfile" "-NonInteractive"
-                                     "-Command" command)
-                     (error -1)))))
+         ;; No output destination: ssh inherits PowerShell's handles, and Emacs
+         ;; waits for a captured pipe to close, which a running tunnel never does.
+         (status (condition-case nil
+                     (call-process (or (executable-find "powershell.exe")
+                                       "powershell.exe")
+                                   nil nil nil
+                                   "-NoProfile" "-NonInteractive"
+                                   "-EncodedCommand"
+                                   (base64-encode-string
+                                    (encode-coding-string
+                                     (format "try { %s } catch { exit 1 }" command)
+                                     'utf-16le)
+                                    t))
+                   (error -1))))
     (unless (eql status 0)
       (signal 'w-emacs-remote-fatal
               (list (format "could not start ssh through PowerShell (status %s)"

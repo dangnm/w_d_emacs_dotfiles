@@ -1919,6 +1919,24 @@ hung in the write, because it never reads a pipe while it waits to write it."
       (should-not (string-prefix-p "~" path))
       (should (string-suffix-p "w-emacs-remote-ssh.log" path)))))
 
+(ert-deftest w-emacs-remote-client-tunnel-start-waits-on-no-pipe ()
+  "PowerShell gets no output destination, so Emacs does not wait for ssh to close a pipe."
+  (let ((seen nil))
+    (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) "powershell.exe"))
+              ((symbol-function 'call-process)
+               (lambda (program infile destination display &rest args)
+                 (setq seen (list program infile destination display args))
+                 0)))
+      (let ((w-emacs-remote-ssh-log-file "/tmp/wer/w-emacs-remote-ssh.log"))
+        (w-emacs-remote-client-start-detached-tunnel '("ssh" "-N" "host"))))
+    (should (null (nth 1 seen)))
+    (should (null (nth 2 seen)))
+    (let ((script (decode-coding-string
+                   (base64-decode-string (car (last (nth 4 seen)))) 'utf-16le)))
+      (should (string-match-p "Start-Process" script))
+      (should (string-match-p "catch { exit 1 }" script))
+      (should (string-match-p "-ErrorAction Stop" script)))))
+
 (ert-deftest w-emacs-remote-client-starts-the-tunnel-through-powershell-on-windows ()
   (let ((system-type 'windows-nt))
     (should (w-emacs-remote-client-detached-p)))
