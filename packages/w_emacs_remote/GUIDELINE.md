@@ -126,10 +126,14 @@ then connect Emacs to it:
 The search is only for /24 subnets (addresses 192.168.x.1 to 192.168.x.254).
 On WSL2 it reads the Windows network adapter through PowerShell, since WSL2's
 own address is internal. If the search picks the wrong network, set
-`w-emacs-remote-discovery-subnet`,
-for example to `192.168.1.0/24`. Servers on another subnet or behind a VPN are
-not found. Use the address with `SPC o t r c` instead. To hide the Mac from
-search, set `w-emacs-remote-advertise` to nil on the Mac.
+`w-emacs-remote-discovery-subnet`, for example to `192.168.1.0/24`. Servers on
+another subnet or behind a VPN are not found. Use the address with `SPC o t r c`
+instead. To hide the Mac from search, set `w-emacs-remote-advertise` to nil on
+the Mac.
+
+Windows Emacs may not be able to search at all. Its message says "could not open
+UDP sockets". If you see it, use `SPC o t r c` with the Mac's address, or run
+the search from the WSL2 Emacs, where it works on Linux sockets.
 
 ### Keys in the client
 

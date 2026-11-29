@@ -1663,6 +1663,17 @@ hung in the write, because it never reads a pipe while it waits to write it."
     (should (equal (car question) "_w-emacs-remote._tcp.local"))
     (should (eq (dns-get 'type question) 'PTR))))
 
+(ert-deftest w-emacs-remote-discovery-no-socket-message-names-the-error-and-the-way-out ()
+  (let ((system-type 'gnu/linux))
+    (should (string-prefix-p "w_emacs_remote: could not open UDP sockets for the search"
+                             (w-emacs-remote-discovery--no-socket-text nil)))
+    (should (string-match-p "Datagram not supported"
+                            (w-emacs-remote-discovery--no-socket-text
+                             '(error "Datagram not supported")))))
+  (let ((system-type 'windows-nt))
+    (should (string-match-p "SPC o t r c"
+                            (w-emacs-remote-discovery--no-socket-text nil)))))
+
 (ert-deftest w-emacs-remote-discovery-says-so-when-no-socket-opens ()
   (cl-letf (((symbol-function 'make-network-process)
              (lambda (&rest _) (error "no datagram sockets"))))

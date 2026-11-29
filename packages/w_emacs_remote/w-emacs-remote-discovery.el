@@ -207,32 +207,44 @@ read with PowerShell, because WSL2's own adapter is an internal NAT address."
 
 ;;; Sweep
 
+(defun w-emacs-remote-discovery--no-socket-text (failure)
+  "Return the message for a search that could not open any UDP socket.
+FAILURE is the first error Emacs gave, or nil. Windows Emacs may have no
+datagram sockets (architecture D14), so on Windows the message says what to do."
+  (concat "w_emacs_remote: could not open UDP sockets for the search"
+          (if failure (format " (%s)" (error-message-string failure)) "")
+          (if (eq system-type 'windows-nt)
+              ". Use SPC o t r c with the server's address, or search from WSL"
+            "")))
+
 (defun w-emacs-remote-discovery--sweep (prefix)
   "Ask every host of the /24 PREFIX for the service, and return the servers found.
 Each host gets its own datagram socket, since one socket cannot send to many
 addresses (A18). The sockets close when the timeout ends."
   (let ((query (w-emacs-remote-discovery--query))
         (sockets nil)
-        (replies nil))
+        (replies nil)
+        (failure nil))
     (unwind-protect
         (progn
           (dolist (host (w-emacs-remote-discovery--hosts prefix))
             (let* ((address host)
-                   (proc (condition-case nil
+                   (proc (condition-case err
                              (make-network-process
                               :name "w-emacs-remote-search" :type 'datagram
                               :host address :service 5353
                               :coding 'no-conversion :noquery t
                               :filter (lambda (_proc data)
                                         (push (cons address data) replies)))
-                           (error nil))))
+                           (error (unless failure (setq failure err)) nil))))
               (when proc
                 (push proc sockets)
                 (condition-case nil
                     (process-send-string proc query)
                   (error nil)))))
           (unless sockets
-            (user-error "w_emacs_remote: could not open UDP sockets for the search"))
+            (user-error "%s"
+                        (w-emacs-remote-discovery--no-socket-text failure)))
           ;; A responder can miss a query, or answer only once a fresh service has
           ;; settled, so every query is sent again halfway through the timeout
           ;; (RFC 6762 repeats queries for the same reason).
