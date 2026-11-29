@@ -929,6 +929,57 @@ Two-pane code reader: source on the left, AI explanations (Vietnamese) on the ri
 (map! :leader :desc "Explain block" "c b" #'code-reader-explain-block)
 (map! :leader :desc "Explain function" "c F" #'code-reader-explain-function)
 #+END_SRC
+** w_emacs_remote (mirror another Emacs)
+Mirror this Doom Emacs in another Emacs. Design: ~packages/w_emacs_remote/architecture.txt~.
+- ~SPC o t s~ serve: make this Emacs the server on 127.0.0.1 (port 17853)
+- ~SPC o t c~ connect to 127.0.0.1 on this machine (testing; run it in the other Emacs)
+- ~SPC o t r c~ connect over SSH to a saved host, or a new one (RET uses the last host)
+- ~SPC o t r d~ disconnect; ~SPC o t r f~ forget a saved host
+- In the mirror, ~C-c r d~ disconnects and ~C-c r s~ shows status
+
+#+BEGIN_SRC emacs-lisp
+(setq w-emacs-remote-path (format "%s/packages/w_emacs_remote" w-dotfiles-folder-path))
+(add-to-list 'load-path w-emacs-remote-path)
+(autoload 'w-emacs-remote-server-listen "w-emacs-remote-server" nil t)
+(autoload 'w-emacs-remote-mirror-open "w-emacs-remote-mirror" nil t)
+(autoload 'w-emacs-remote-mirror-connect "w-emacs-remote-mirror" nil t)
+(autoload 'w-emacs-remote-mirror-disconnect "w-emacs-remote-mirror" nil t)
+(autoload 'w-emacs-remote-mirror-forget "w-emacs-remote-mirror" nil t)
+(autoload 'w-emacs-remote-search "w-emacs-remote-discovery" nil t)
+
+(defun w/w-emacs-remote-serve ()
+  "Make this Emacs the w_emacs_remote server (SPC o t s)."
+  (interactive)
+  (condition-case _err
+      (w-emacs-remote-server-listen)
+    (file-error
+     (user-error "w_emacs_remote: port %d is in use by another Emacs"
+                 w-emacs-remote-server-port))))
+
+(defun w/w-emacs-remote-connect ()
+  "Open the mirror of the server on this machine (SPC o t c)."
+  (interactive)
+  (require 'w-emacs-remote-mirror)
+  (when (bound-and-true-p w-emacs-remote-server--listener)
+    (user-error "This Emacs is the server. Press SPC o t c in the other Emacs"))
+  (condition-case err
+      (w-emacs-remote-mirror-open w-emacs-remote-server-port)
+    (file-error
+     (user-error (concat "w_emacs_remote: no server on this computer, 127.0.0.1:%d (%s). "
+                         "SPC o t c only reaches a server on this computer. "
+                         "For another computer use SPC o t r c (SSH). "
+                         "On the server computer, start it with SPC o t s")
+                 w-emacs-remote-server-port (error-message-string err)))))
+
+(map! :leader
+      :desc "w_emacs_remote: serve this Emacs" "o t s" #'w/w-emacs-remote-serve
+      :desc "w_emacs_remote: connect to this machine" "o t c" #'w/w-emacs-remote-connect
+      :desc "w_emacs_remote: connect over SSH" "o t r c" #'w-emacs-remote-mirror-connect
+      :desc "w_emacs_remote: disconnect" "o t r d" #'w-emacs-remote-mirror-disconnect
+      :desc "w_emacs_remote: forget a host" "o t r f" #'w-emacs-remote-mirror-forget
+      :desc "w_emacs_remote: search the LAN for servers" "o t r s" #'w-emacs-remote-search)
+#+END_SRC
+
 * Tips
 ** Emacs
 - User ~Ctrl Z~ or ~evil-emacs-state~ to toggle Emacs mode & Vi mode

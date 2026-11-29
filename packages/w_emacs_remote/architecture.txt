@@ -1,10 +1,36 @@
 w_emacs_remote - Architecture Design
 ====================================
 
-Status:   DRAFT - design only. No code written yet.
+Status:   DRAFT. M0 to M4 are built. M4's SSH path is tested with a stand-in
+          ssh, not yet over a real login. See Build scope.
+          Since 2026-11-28, built and checked by hand: D2 (the Mac's window
+          follows the client's, 5.6); LAN search (6.8), with WSL2 reading the
+          Windows adapter and found servers in the connect prompt; the wake
+          fix (5.5); the quit guard on both sides; flow control with the
+          client's acks (7.1, protocol version 2); the trace log removed; a
+          neutral advertised name by default (D10). SPC o t r c starts the
+          Windows tunnel through PowerShell, and LAN search on Windows
+          through PowerShell (D14), both checked on Windows. LAN search from
+          WSL2 is checked too.
+          Not built: the gateway check in D11, the batches in D14, and
+          subnets other than /24.
 Date:     2026-11-24
-Revised:  2026-11-25 (platform detection, 6.1 and 6.8; reuse review, 18)
+Revised:  2026-11-29 (status above; D2 and D10 implemented)
 Location: packages/w_emacs_remote/architecture.txt
+
+Build scope
+-----------
+  First build: M0, the GUI spike, M1 to M3, and M4 with typed addresses and
+  connect history.
+
+  Later version: LAN discovery (6.8, M4b). Its decisions are D10, D11, D13,
+  and D14. Its assumptions are A7 to A10, A12 to A15, and A18. The WSL2
+  mirrored and NAT split (6.1) and the route and ipconfig lookups serve only
+  discovery, so they move with it.
+
+  Platform detection in the first build: system type, the WSL marker, the
+  WSL1 and unknown stops, the ssh program, and preflight. A11 stays: a typed
+  name must resolve in ssh.exe, so typed addresses are the safe Windows path.
 
 
 1. Purpose
@@ -91,9 +117,15 @@ Data flow:
 5.2 Snapshot builder
   Runs when the server's state may have changed. Triggers:
     - post-command-hook
-    - window-state-change-hook
     - window-size-change-functions
     - window-scroll-functions
+    - after-change-functions: text that changes with no command, such as the
+      which-key popup after its idle delay. Without this the client keeps the
+      old popup until the next key.
+    - the echo area, polled every 0.1 s while the server listens. Its text is
+      not in a buffer, so no hook sees it: messages and the prefix hint such as
+      "SPC-". The minibuffer row sends the echo text when no minibuffer input
+      is active (2026-11-28: the hint and messages were missing on the client).
   Updates are coalesced: a timer (run-at-time) waits for an idle interval
   (proposed 15-20 ms) so a burst of commands produces one patch (section 18).
 
@@ -108,8 +140,15 @@ Data flow:
     - region:        region runs added to the face runs
     - mode line and header line as formatted text with faces
 
-  Layout comes from window-tree, and the cursor cell from posn-col-row
-  (section 18).
+  Layout comes from window-tree. The cursor row comes from vertical motion
+  (A1). The cursor column comes from current-column, not posn-col-row, which
+  was one cell low after a wide character in the macOS GUI check (A16).
+  See section 18.
+  M2: each window has a stable ID, for as long as its window object lives.
+  The layout is the window tree, with the minibuffer as the bottom child.
+  Each window's rows are its header line (if any), its body, and its mode line
+  (if any), so the client window has the same height as the server window.
+  The header and mode line text come from format-mode-line.
 
   Effective face per character = text-property face, merged with overlay
   faces by the face rule below. This covers isearch, show-paren, hl-line, and
@@ -125,7 +164,12 @@ Data flow:
   overlay background and a text foreground must both survive (section 18).
 
   Invisible text is skipped (invisible-p). Display strings are replaced by
-  their text. Overlay before-string and after-string are included.
+  their text. Overlay before-string and after-string are included, except two
+  kinds that are left out: strings in invisible text, and strings whose display
+  property puts them in a fringe or margin. Magit uses both. Its section markers
+  are "fringe" with (left-fringe BITMAP FACE), and its commit dates are "o" with
+  ((margin right-margin) TEXT). Their text is only a placeholder, and the client
+  does not draw fringes or margins yet, so they are not sent.
   (`(space ...)` display specs become spaces, approximated by width.)
 
   Minibuffer: the minibuffer window is a window like the others, with kind
@@ -144,7 +188,8 @@ Data flow:
   content becomes supported again.
 
 5.4 Delta engine
-  - Each screen line gets a hash of its text and runs.
+  - Each screen line gets a hash of its text and runs. M1 compares the rows
+    directly (equal); hashes can come later with the same result.
   - A patch carries only the lines whose hash changed, per window.
   - Layout changes (window added, removed, resized, or moved) send a full
     layout message instead of a patch.
@@ -153,24 +198,41 @@ Data flow:
     read with face-all-attributes (section 18).
     Later messages refer to the face by ID. New faces are added as they
     appear.
+  - Cells: a wide character (CJK) takes two cells. current-column counts it
+    that way, and it matched the drawn cells in the macOS check (A16).
   - Sanitizing: control characters are replaced with visible placeholders.
     Lines longer than the window are cut at the window width.
 
 5.5 Key injection
   - Received keys are queued and pushed into the server's command loop in
-    the same order they were received. unread-command-events is the native
-    queue for this (section 18).
+    the same order they were received. The queue is unread-command-events
+    (section 18). Each key is queued as (t . KEY), so the command loop records
+    it in the current key sequence. which-key and the echo area need that.
+  - Emacs reads that queue only after its wait for input returns, and a
+    process filter runs after that check. So after queuing, the server writes
+    one byte to a private pipe (w-emacs-remote-server--wake) to end the wait.
+    Without it, a key that arrives while Emacs waits for input is not run
+    until the next key or event on the server. Checked in a terminal Emacs
+    31.1 with the Doom config: SPC shows the leader popup, SPC f shows the f
+    popup, and SPC f p opens the prompt. Source: src/process.c
+    wait_reading_process_output and src/keyboard.c kbd_buffer_get_event.
   - C-g is queued like any other key. The filter that receives keys runs only
     when Lisp yields, so a C-g cannot interrupt a command that is already
     running on the server (A17, D15, R10).
   - The client does not echo or predict locally. It waits for the patch.
+  - Keys run through the server's own keymaps, modal ones included. With
+    evil in normal state on the server, "a" is evil-append there (A3).
   - Mouse events are not handled in v1.
 
 5.6 Frame size
   - While a client is connected, the server frame is resized to the client's
     character grid (option w-emacs-remote-resize-server, default on).
   - On disconnect, the original size is restored.
-  - Open decision D2 (see section 13).
+  - Decided (D2, 2026-11-28): yes. The size comes from the client's hello and
+    resize messages. A new client replaces the one connected (N6). The one
+    replaced stops and does not reconnect, so two clients cannot keep
+    displacing each other. Its frame size is not restored, because the new
+    client sets the size next.
 
 
 6. Client side
@@ -265,10 +327,22 @@ Data flow:
     and leaves with sizes in character cells.
   - Rebuilds the client window tree with split-window to the same sizes,
     then assigns each leaf its mirror buffer.
-  - Runs only when the layout message arrives, not on every patch.
+  - The layout is kept in the session. The client frame can take a moment to
+    reach the size it was asked for, so a layout built before then is scaled
+    to the window's size as a stopgap. When the frame reaches the layout's
+    size, the windows are built again (from a timer, on the frame's resize),
+    so the heights match the server's rows. Without the rebuild the mode lines
+    and the minibuffer row were cut off or pushed down (2026-11-28, C-x 3).
+  - Splits use a minimum of one line or column, because the server's windows
+    can be that small (a minibuffer is one line). Emacs's default minimum is
+    four lines, so the minimums are bound only while splitting.
+  - Runs when the layout message arrives and when the frame's size changes.
 
 6.5 Renderer
   - One mirror buffer per server window, named "*remote:<host>:<id>*".
+    M2 builds one buffer per window, as above. The client frame has no
+    minibuffer of its own. It is sized to the server frame in characters, so
+    the layouts match without a server resize (D2 is still open).
   - Buffer contents are only the visible screen lines (not the whole buffer),
     so the client never scrolls on its own. Scrolling is done on the server.
   - Lines are inserted and replaced in place. Only changed lines are touched.
@@ -278,8 +352,25 @@ Data flow:
     from the server's resolved attributes.
   - Point is set from the cursor message. Cursor type is box, unless the
     server says otherwise.
+  - The server sends the cursor only when it moves, but replacing a row moves
+    point to that row's end. So the client keeps the cursor spot (row and
+    column) and puts point back after every rows message. Without this the
+    cursor drifted to the end of its line after a row on that line changed
+    (for example, a face change when the cursor moved). Checked against the
+    real server in a terminal Emacs 31.1, and by a test that fails without it.
   - Mirror buffers are read-only, have no file, and have autosave and backup
-    off.
+    off. This Emacs's own line highlight and paren match are off in them too.
+    They would be drawn over the server's faces, and the line highlight would
+    hide the server's region. Doom's sticky-window line highlight does not read
+    the buffer-local global-hl-line-mode. It matches global-hl-line-buffers for
+    each window's buffer, so the mirror sets that to nil as well. Checked by a
+    test that calls global-hl-line-window-redisplay, the function that draws it.
+  - A character the client's font lacks is drawn by Emacs as a hex code, in a
+    box that takes two lines (for example U+F0C13 becomes "0F0" over "C13").
+    The server draws its mode line whole. A client row is one line of a text
+    window, so the bottom of the box is cut off by the window below (seen in
+    the Doom mode line, in the client's screenshots). Mirror buffers draw these
+    as one-line empty boxes (glyphless-char-display, extra slot 0).
   - Variable-pitch text is shown in monospace. Content whose column alignment
     depends on variable-pitch fonts may drift.
   - Unsupported windows show an error panel:
@@ -290,7 +381,8 @@ Data flow:
 
 6.6 Key capture
   - Mirror buffers use a minor mode whose keymap captures every key and sends
-    it to the server.
+    it to the server. Its keymap is also placed in emulation-mode-map-alists,
+    so it wins over evil and other minor-mode maps (M1).
   - Evil and the Doom leader are disabled in mirror buffers (evil-emacs state
     or local evil off), so the server receives SPC and the other keys.
   - A small client-side escape prefix (default C-c r, open decision D1) is the
@@ -300,6 +392,9 @@ Data flow:
     buffer:
         SPC o t r c    connect to the server
         SPC o t r d    disconnect
+    For testing (M2), config.org uses SPC o t s to serve and SPC o t c to
+    connect to 127.0.0.1 on this machine. The M4 keys above are built, and
+    SPC o t r f forgets a saved host (D9).
     Inside a mirror buffer, SPC goes to the server, so these keys are not
     available there. Disconnect is also available from the escape prefix.
   - Whether the capture covers every key, including keys bound globally on
@@ -316,7 +411,9 @@ Data flow:
       entry shows user@host:port, last connected time, and last result.
       Example label: "dang@mac-mini.local:22   2026-11-24 15:03   ok"
     - The first entry is the default, so RET connects to the last server.
-    - "New connection" at the top of the list asks for host and user.
+    - "New connection" is last, so RET connects to the most recent host (this
+      differs from the first draft, which put it first). It asks for host and
+      user.
     - The entry is saved when a connect is attempted, and its result is
       updated when the attempt ends (connected, auth failed, unreachable,
       protocol mismatch, server closed).
@@ -347,7 +444,7 @@ Data flow:
     - A command removes one entry. No key is assigned yet (see D9).
 
 
-6.8 LAN discovery
+6.8 LAN discovery (later version, see Build scope)
   Purpose: list servers on the LAN in the connect prompt, without changing
   any client's network setup. The client does not listen for multicast. It
   asks each address on the subnet directly.
@@ -397,11 +494,9 @@ Data flow:
   about 90 us per reply (254 replies, about 23 ms); a self-pointing name
   errors in about 7 ms and is caught.
 
-  UDP: the sweep needs datagram sockets. dns.el's own comment says they are
-  missing on MS-Windows, so this is checked on Windows first (A14). Windows
-  must also hold 254 sockets at once (A18). If datagram sockets are missing,
-  discovery is off on Windows with one message. If the limit is lower, the
-  sweep runs in batches (D14).
+  UDP: on macOS and WSL2 the sweep uses one datagram socket per host. Windows
+  Emacs has no datagram sockets (A14, confirmed 2026-11-29), so Windows uses a
+  PowerShell helper (D14).
 
   Limits (v1):
     - Only /24 subnets are swept (254 queries). A larger subnet shows a
@@ -439,9 +534,11 @@ Data flow:
   name (for example "f5" or "return").
 
 7.4 Server to client
-  welcome    version, server name, frame columns, rows
+  welcome    version, server name, frame columns, rows (M0 sends version
+             and name only; frame size comes with M1)
   faces      new face IDs and their resolved attributes
-  layout     full window tree and window kinds (text, minibuffer, unsupported)
+  layout     frame size, and the full window tree with each window's kind
+             (text, minibuffer, unsupported) and size (M2)
   lines      full or partial screen lines for one window:
              window ID, start row, list of lines
              each line: text, list of runs (start, length, face ID)
@@ -569,7 +666,7 @@ Client:
   w-emacs-remote-debug                opt-in debug log file
   w-emacs-remote-history-file         path of the saved connections file
   w-emacs-remote-history-max          maximum saved connections (default 20)
-  w-emacs-remote-discovery-subnet     LAN subnet to sweep, e.g. 192.168.150.0/24 (default: auto)
+  w-emacs-remote-discovery-subnet     LAN subnet to sweep, e.g. 192.168.x.0/24 (default: auto)
   w-emacs-remote-discovery-timeout    seconds to wait for discovery replies (default 2)
   w-emacs-remote-advertise            advertise on the LAN while server mode is on (D10)
   w-emacs-remote-name                 name shown in discovery (default: computer name)
@@ -590,12 +687,15 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
                                   keymaps, global mode wiring
     w-emacs-remote-protocol.el    framing, encode and decode, versions,
                                   message builders
-    w-emacs-remote-server.el      listener, snapshot builder, delta engine,
-                                  key injection, frame resize,
-                                  unsupported detection, dns-sd advertisement
-    w-emacs-remote-client.el      ssh and network connection, mirror frame,
-                                  layout rebuilder, renderer, face mapping,
-                                  key capture, error panels
+    w-emacs-remote-snapshot.el    what the client draws: rows, faces, cursor,
+                                  and the changes since the last snapshot (M1)
+    w-emacs-remote-server.el      listener, snapshot schedule, key injection,
+                                  frame resize, unsupported detection,
+                                  dns-sd advertisement
+    w-emacs-remote-client.el      ssh and network connection, message handler
+    w-emacs-remote-mirror.el      mirror frame and buffer, renderer, face
+                                  mapping, key capture, escape prefix (M1).
+                                  Layout rebuilder and error panels come later
     w-emacs-remote-platform.el    platform detection, ssh program, subnet and
                                   gateway lookup, preflight checks (no UI)
     w-emacs-remote-history.el     saved connections: load, save, dedupe,
@@ -610,12 +710,12 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
 13. Open decisions
 ------------------
 
-  D1  Escape prefix used inside a mirror buffer. Default proposed: C-c r.
+  D1  Escape prefix used inside a mirror buffer. Decided: C-c r (2026-11-28).
       The connect and disconnect keys (SPC o t r c, SPC o t r d) are decided
       (section 6.6). D1 covers only the keys used inside mirror buffers.
   D2  Resize the Mac's Emacs frame to match the client while connected.
       Default proposed: yes, restore on disconnect. The Mac user will see the
-      window change size while connected.
+      window change size while connected. Decided 2026-11-28: yes.
   D3  Child-frame popups (corfu, company, which-key, posframe). Default
       proposed: not mirrored in v1. Tell me if this blocks you.
   D4  Line numbers and fringe or margin markers. Default proposed: not in
@@ -630,10 +730,11 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
       binds SPC o t to open a terminal. The dotfiles repo does not include
       the Doom module list (init.el), so I could not confirm whether :term
       is enabled. If it is, either move the terminal binding or choose
-      another prefix for the remote commands.
+      another prefix for the remote commands. Decided 2026-11-28: no conflict.
+      SPC o t s and SPC o t c already work in Doom, so the prefix is free.
 
   D9  Key to forget a saved connection. Proposed: SPC o t r f.
-      Confirm, or leave it as a command with no key.
+      Decided 2026-11-28: SPC o t r f.
 
   D10 Advertise on the LAN while server mode is on. Default proposed: on,
       with w-emacs-remote-advertise to turn it off. Turning it off hides the
@@ -650,11 +751,11 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
       user: it is a Windows-side change that restarts WSL. NAT mode still works
       with the sweep and a typed IP address.
   D14 Windows without UDP datagram sockets (A14), or with a socket limit below
-      254 (A18). Default proposed: if datagram sockets are missing, turn
-      discovery off on Windows with one message and keep the typed address. If
-      the limit is lower, run the sweep in batches of that size, which is
-      slower. The alternative is a helper process for the sweep, which this
-      design does not have yet.
+      254 (A18). Decided 2026-11-29: Windows Emacs reports "Unsupported
+      connection type" for datagram sockets, so on Windows the sweep runs in a
+      PowerShell helper, which sends the same queries and prints the replies.
+      Emacs parses the replies as before. Checked on Windows. The batching
+      is not built.
   D15 C-g while a server command is busy (A17). Default proposed: document the
       limit. C-g works between commands and during minibuffer reads. The
       alternative is to deliver SIGINT to the server, which Emacs treats as a
@@ -698,7 +799,7 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
       Dropping the network and reconnecting restores the same server state.
       Each failure in section 9 shows its own message.
 
-  M4b Discovery
+  M4b Discovery (later version, see Build scope)
       Mac advertises with dns-sd while server mode is on. Each client sweeps
       on connect, with the subnet source for its profile (6.1, 6.8). WSL2
       mirrored mode is detected and reported in the status line. Packets are
@@ -770,9 +871,23 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
 
   A1  Visible screen lines can be computed with vertical motion from
       window-start, matching the server's wrapping.
+      Result (macOS GUI, 2026-11-28): PASS for wrapped ASCII text: 64 rows
+      and 33 logical lines, no mismatches. Wide characters not tested here.
   A2  The cursor position can be computed as column and row inside a window.
+      Result: PASS for wrapped ASCII text (400 cursor cells). Wide characters
+      and tabs are not covered; see A16.
   A3  Keys can be injected into the server's command loop in order, without
       breaking prefix keys or the minibuffer.
+      Result (macOS, 2026-11-28): PASS. The prefix key and the minibuffer
+      match, the command loop ran a, b, c, C-x 3, d in order, and the text is
+      "abcd" with two windows. The first run's "bcd" was not a lost key: "a"
+      ran as evil-append, because evil was on in the test buffer. Evil turns
+      itself on again when a buffer is shown (reproduced in batch with Doom's
+      evil). The spike now turns evil off before the loop.
+      Correction (2026-11-28): the check queued the keys before the loop read
+      them. It did not test keys that arrive while Emacs waits for input. Those
+      were not run until the next key. The wake pipe (5.5) fixes this, and it
+      was checked in a terminal Emacs 31.1 with the Doom config.
   A4  The client's key capture covers every key in mirror buffers, including
       keys bound globally on the client.
   A5  Window trees can be rebuilt on the client with the same character
@@ -800,6 +915,12 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
       mirrored as well as on macOS. Verified on macOS only.
   A16 posn-col-row returns character cells in a GUI frame. Batch mode has no
       redisplay, so the prototype must check it.
+      Result: FAIL on macOS. After a CJK wide character, the next two
+      characters and the tab were one cell low in posn-col-row; e onward
+      matched. current-column matched the drawn cell (pixel x) for all 9
+      positions. The line with 中 is 1.11 character heights tall, so pixel
+      rows are not uniform. Design: columns from current-column, rows from
+      screen lines, no pixel arithmetic.
   A17 C-g from the client interrupts a busy server command. Expected: no. A
       process filter runs only when Lisp yields (checked with a pipe: 0 calls
       during a 2 s busy loop, 1 call after it). SIGINT as a quit path is
@@ -875,11 +996,12 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
                              en0 with a /24 mask, plus utun0 and lo0. The
                              gateway still needs route or ipconfig.
     face-all-attributes      face table (5.4). Follows :inherit (tested).
-    unread-command-events    ordinary keys, in order (5.5, A3). C-g is excluded
+    unread-command-events    ordinary keys, in order, queued as (t . KEY) and
+                             woken by a pipe write (5.5, A3). C-g is excluded
                              (see below).
     window-tree              layout message (5.2, 6.4). Needs a GUI check.
-    posn-col-row,            cursor cell (5.2, A2). Needs a GUI check (A16).
-    posn-at-point
+    posn-col-row,            cursor row (A1). Column not used: off after wide
+    posn-at-point            characters (A16). Columns use current-column.
     completing-read          connect prompt (6.7). Documented.
 
   Rebuilt or changed:
@@ -942,8 +1064,59 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
 19. Next step
 -------------
 
-  Review this document. Answer D1-D15, especially D2 (resize), D8
-  (SPC o t conflict), D9 (forget key), D10, D11, D13 (WSL2 mirrored
-  mode), D14 (Windows sweep), and D15 (C-g). Run the Windows checks in
-  section 18 before M4b. After that, the first build step is M0 on one
-  machine, with no SSH and no UI, to test the protocol.
+  M0 is built: protocol, and hello, welcome, ping, pong, and bye over
+  loopback, with ERT tests in w-emacs-remote-tests.el.
+
+  GUI spike on one window, run on macOS (2026-11-28): A1, A2 (wrapped ASCII),
+  and A3 pass. A16 fails on columns: posn-col-row is one cell low after a
+  wide character, so columns come from current-column, which matched the
+  drawn cells. Not yet tested: a wide character at a wrap point, and tabs in
+  the cursor check. Test them in M1.
+
+  M1 was checked in a GUI on macOS over loopback, two Emacs instances (server
+  in the Doom Emacs, mirror in a -Q Emacs): works smoothly, per the user. Not
+  yet confirmed item by item: C-g, CJK wrapping, faces, and evil in the mirror.
+
+  M2 is built: window tree, one buffer per window, header and mode lines, the
+  minibuffer as a window, and the client frame sized to the server frame.
+  First GUI test (SPC p f, find file): the candidates were missing on the
+  client. Vertico draws them as overlay strings, which vertical motion does
+  not count. Fixed: before-strings and after-strings are spliced into the
+  rows, and the cursor row comes from the row spans. The cursor column is
+  counted in the row text that is sent, so before-text and invisible text are
+  handled as drawn (it used buffer columns before, which ignored both). Batch:
+  24 ERT tests pass.
+
+  M3 is built: the face rule (5.2) with overlays by decreasing priority, then
+  the region, then the text face, then the default; the region as runs; the
+  cursor type sent with the cursor (box, hollow, bar, hbar, none); and the
+  error panel for windows in w-emacs-remote-unsupported-modes or showing an
+  image in the visible text (5.3). Batch: 33 ERT tests pass. GUI: the user ran
+  the M3 checks (isearch and show-paren highlights, hl-line, the region, evil
+  cursor shapes, the image panel) and reported nothing wrong.
+  format-mode-line returns "" in batch, so mode-line text is confirmed only in
+  the GUI. An overlay string in the middle of a line is approximated:
+  before-strings go at the start of the row, after-strings at its end.
+
+  M4 is built: the platform check (macos, windows, wsl2; WSL1 and unknown stop
+  with a message), the ssh program, and the preflight (a name skips the TCP
+  probe; an IPv4 address gets one). The tunnel is ssh -N -L on 127.0.0.1 with
+  BatchMode, accept-new host keys, and keepalives. Hello sends the client's
+  frame size, and the server frame follows it (D2). A new client replaces the
+  one connected, which stops and does not reconnect. A dropped connection
+  retries with backoff (1 s, doubling, to 30 s). Login, host key, and name
+  failures stop the retry. While disconnected, a banner shows in each window's
+  header line, and keys are dropped. Saved connections are a JSON file (20 at
+  most, one per host, user, and port, written through a temp file). Keys:
+  SPC o t r c connect, SPC o t r d disconnect, SPC o t r f forget. Batch: 60
+  ERT tests pass, including two real tunnels through a stand-in ssh (an Emacs
+  forwarder). Not tested yet: a real SSH login. The Mac needs Remote Login and
+  a key for this. Not in this build: WSL2 mirrored or NAT detection and the
+  last IP stored with each host (both come with discovery, M4b), and greying
+  out the last state (the banner replaces it).
+
+  Decisions: D1 decided (C-c r). D2, D8, and D9 decided 2026-11-28 (see 13).
+  Defaults proposed for D3, D4, D6, D7, D12, and D15; confirm. D5 looks
+  answered (Emacs 31.1). D10, D11, D13, and D14 belong to the discovery version.
+
+  Before M4 on Windows: run the ping check for A11 in PowerShell (section 18).
