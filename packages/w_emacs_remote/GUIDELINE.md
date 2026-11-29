@@ -187,6 +187,13 @@ it fails. Use `SPC o t r c` for another computer.
   config folder, stores the host, user, port, and the path to the key file. It
   never stores key contents.
 - Turn off Remote Login on the Mac when you are not using this.
+- Emacs does not quit by accident during a session. While the Windows client
+  is connected, quitting it (`C-x C-c`, closing the last window, `M-x
+  kill-emacs`) is refused, and the Mac's Emacs refuses to quit while a client
+  is connected. Disconnect (`C-c r d`) or stop the server (`M-x
+  w-emacs-remote-server-stop`) first. To allow quitting, set
+  `w-emacs-remote-client-protect-quit` or `w-emacs-remote-server-protect-quit`
+  to nil.
 
 ## 8. Updating
 

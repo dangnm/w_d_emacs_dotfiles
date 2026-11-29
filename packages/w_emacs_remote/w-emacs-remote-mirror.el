@@ -801,6 +801,40 @@ resize."
 (add-hook 'window-size-change-functions #'w-emacs-remote-mirror--frame-resized)
 (add-hook 'delete-frame-functions #'w-emacs-remote-mirror--frame-deleted)
 
+;;; Quitting
+
+(defcustom w-emacs-remote-client-protect-quit t
+  "Refuse to quit this Emacs while a session to a server is in use.
+A session is in use while it is connecting, connected, or reconnecting.
+Disconnect with C-c r d first. Covers C-x C-c, closing the last window, and
+M-x kill-emacs. Set this to nil to allow quitting."
+  :type 'boolean
+  :group 'w-emacs-remote)
+
+(defun w-emacs-remote-mirror--quit-blocked-p ()
+  "Return why quitting is refused now, or nil if quitting is allowed."
+  (when (and w-emacs-remote-client-protect-quit
+             (w-emacs-remote-mirror--in-use-p w-emacs-remote-mirror--active))
+    "connected to a server: disconnect with C-c r d first"))
+
+(defun w-emacs-remote-mirror--query-quit ()
+  "Return nil to refuse quitting while a session is in use.
+Used by `kill-emacs-query-functions'."
+  (let ((reason (w-emacs-remote-mirror--quit-blocked-p)))
+    (when reason
+      (message "w_emacs_remote: not quitting Emacs: %s" reason))
+    (not reason)))
+
+(defun w-emacs-remote-mirror--guard-kill-emacs (&rest _)
+  "Stop `kill-emacs' while a session is in use.
+`kill-emacs' does not run the query functions, so this advice does it."
+  (let ((reason (w-emacs-remote-mirror--quit-blocked-p)))
+    (when reason
+      (user-error "w_emacs_remote: not quitting Emacs: %s" reason))))
+
+(add-hook 'kill-emacs-query-functions #'w-emacs-remote-mirror--query-quit)
+(advice-add 'kill-emacs :before #'w-emacs-remote-mirror--guard-kill-emacs)
+
 ;;; Messages
 
 (defun w-emacs-remote-mirror--handle (session message)

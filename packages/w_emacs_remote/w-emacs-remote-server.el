@@ -521,6 +521,40 @@ Return non-nil if it started."
       (setq w-emacs-remote-server--advertiser process)
       t)))
 
+;;; Quitting
+
+(defcustom w-emacs-remote-server-protect-quit t
+  "Refuse to quit this Emacs while a client is connected to it.
+This also covers a quit key sent from the client, such as C-x C-c in its remote
+window. Stop the server first (M-x w-emacs-remote-server-stop). Set this to nil
+to allow quitting."
+  :type 'boolean
+  :group 'w-emacs-remote)
+
+(defun w-emacs-remote-server--quit-blocked-p ()
+  "Return why quitting is refused now, or nil if quitting is allowed."
+  (when (and w-emacs-remote-server-protect-quit
+             (w-emacs-remote-server--mirrored-clients))
+    "a client is connected: stop the server first"))
+
+(defun w-emacs-remote-server--query-quit ()
+  "Return nil to refuse quitting while a client is connected.
+Used by `kill-emacs-query-functions'."
+  (let ((reason (w-emacs-remote-server--quit-blocked-p)))
+    (when reason
+      (message "w_emacs_remote: not quitting Emacs: %s" reason))
+    (not reason)))
+
+(defun w-emacs-remote-server--guard-kill-emacs (&rest _)
+  "Stop `kill-emacs' while a client is connected.
+`kill-emacs' does not run the query functions, so this advice does it."
+  (let ((reason (w-emacs-remote-server--quit-blocked-p)))
+    (when reason
+      (user-error "w_emacs_remote: not quitting Emacs: %s" reason))))
+
+(add-hook 'kill-emacs-query-functions #'w-emacs-remote-server--query-quit)
+(advice-add 'kill-emacs :before #'w-emacs-remote-server--guard-kill-emacs)
+
 ;;;###autoload
 (defun w-emacs-remote-server-listen ()
   "Start mirroring on 127.0.0.1 at `w-emacs-remote-server-port', and advertise it."

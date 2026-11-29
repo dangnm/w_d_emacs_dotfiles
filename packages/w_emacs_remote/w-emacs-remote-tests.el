@@ -1706,5 +1706,47 @@ hung in the write, because it never reads a pipe while it waits to write it."
   (should-not (w-emacs-remote-discovery--parse-windows-adapters
                "172.20.1.5|20|True\n\n")))
 
+;;; Quitting
+
+(ert-deftest w-emacs-remote-quit-guards-are-installed ()
+  (should (memq #'w-emacs-remote-mirror--query-quit kill-emacs-query-functions))
+  (should (memq #'w-emacs-remote-server--query-quit kill-emacs-query-functions))
+  (should (advice-member-p #'w-emacs-remote-mirror--guard-kill-emacs 'kill-emacs))
+  (should (advice-member-p #'w-emacs-remote-server--guard-kill-emacs 'kill-emacs)))
+
+(ert-deftest w-emacs-remote-client-refuses-to-quit-while-in-use ()
+  (let ((w-emacs-remote-client-protect-quit t))
+    (dolist (state '(connecting connected reconnecting))
+      (let ((w-emacs-remote-mirror--active
+             (make-w-emacs-remote-mirror-session :port 17853 :state state)))
+        (should (w-emacs-remote-mirror--quit-blocked-p))
+        (should-not (w-emacs-remote-mirror--query-quit))
+        (should-error (w-emacs-remote-mirror--guard-kill-emacs)
+                      :type 'user-error)))))
+
+(ert-deftest w-emacs-remote-client-allows-quit-when-idle-or-off ()
+  (let ((w-emacs-remote-client-protect-quit t)
+        (w-emacs-remote-mirror--active nil))
+    (should-not (w-emacs-remote-mirror--quit-blocked-p))
+    (should (w-emacs-remote-mirror--query-quit))
+    (should-not (w-emacs-remote-mirror--guard-kill-emacs)))
+  (let ((w-emacs-remote-client-protect-quit nil)
+        (w-emacs-remote-mirror--active
+         (make-w-emacs-remote-mirror-session :port 17853 :state 'connected)))
+    (should-not (w-emacs-remote-mirror--quit-blocked-p))
+    (should (w-emacs-remote-mirror--query-quit))))
+
+(ert-deftest w-emacs-remote-server-refuses-to-quit-while-a-client-is-connected ()
+  (let ((w-emacs-remote-server-protect-quit t))
+    (cl-letf (((symbol-function 'w-emacs-remote-server--mirrored-clients)
+               (lambda () '(fake-client))))
+      (should (w-emacs-remote-server--quit-blocked-p))
+      (should-not (w-emacs-remote-server--query-quit))
+      (should-error (w-emacs-remote-server--guard-kill-emacs) :type 'user-error))
+    (cl-letf (((symbol-function 'w-emacs-remote-server--mirrored-clients)
+               (lambda () nil)))
+      (should-not (w-emacs-remote-server--quit-blocked-p))
+      (should (w-emacs-remote-server--query-quit)))))
+
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here
