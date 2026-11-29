@@ -19,6 +19,22 @@
 (defconst w-emacs-remote-client-name "w_emacs_remote client"
   "Client name sent in hello.")
 
+(defvar w-emacs-remote-trace-file (locate-user-emacs-file "w-emacs-remote-trace.log")
+  "File that records each client step, so that a freeze can be traced to its
+last line. Set it to nil to stop recording.")
+
+(defun w-emacs-remote-trace (format-string &rest args)
+  "Append a timestamped line made from FORMAT-STRING and ARGS to the trace file.
+Messages are not shown, and errors are ignored, so tracing does not disturb
+the client. The file holds step names and sizes only, never screen content."
+  (when w-emacs-remote-trace-file
+    (ignore-errors
+      (let ((inhibit-message t))
+        (append-to-file
+         (concat (format-time-string "%T.%3N ")
+                 (apply #'format format-string args) "\n")
+         nil w-emacs-remote-trace-file)))))
+
 (defun w-emacs-remote-client--enqueue (proc message)
   "Pass MESSAGE from PROC to its handler, or queue it if there is none."
   (let ((handler (process-get proc 'w-emacs-remote-handler)))
@@ -110,6 +126,7 @@ make-process, never through a shell. A name that starts with \"-\" is refused."
 (defun w-emacs-remote-client-start-tunnel (args)
   "Start the ssh tunnel with ARGS, whose first item is the full program path.
 Its stderr goes to a buffer that `w-emacs-remote-client-stderr' reads."
+  (w-emacs-remote-trace "start ssh tunnel")
   (let* ((stderr (generate-new-buffer " *w-emacs-remote ssh*"))
          (proc (make-process :name "w-emacs-remote-ssh"
                              :command args
@@ -132,6 +149,7 @@ Its stderr goes to a buffer that `w-emacs-remote-client-stderr' reads."
 
 (defun w-emacs-remote-client-stop-tunnel (proc)
   "Stop the tunnel PROC and forget its stderr buffer."
+  (w-emacs-remote-trace "stop tunnel")
   (let ((buffer (process-get proc 'w-emacs-remote-stderr)))
     (when (process-live-p proc)
       (delete-process proc))
@@ -241,6 +259,7 @@ COLUMNS and ROWS default to 80 and 24."
 (defun w-emacs-remote-client-close (proc)
   "Say bye on PROC, then close it. The server may have closed its end already,
 so a failed send is ignored."
+  (w-emacs-remote-trace "close connection (live %s)" (process-live-p proc))
   (when (process-live-p proc)
     (ignore-errors
       (process-send-string

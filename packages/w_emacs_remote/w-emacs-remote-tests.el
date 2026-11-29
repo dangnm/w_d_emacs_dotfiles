@@ -21,6 +21,7 @@
 (require 'w-emacs-remote-platform)
 (require 'w-emacs-remote-history)
 (require 'hl-line)
+(setq w-emacs-remote-trace-file nil)
 (require 'paren)
 (require 'w-emacs-remote-mirror)
 

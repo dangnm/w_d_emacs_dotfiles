@@ -216,6 +216,7 @@ its share and the last child gets the rest."
 (defun w-emacs-remote-mirror--apply-layout (session frame-size tree)
   "Rebuild SESSION's windows for TREE, a decoded layout node.
 FRAME-SIZE is (:cells C :lines L). Mirror buffers are reset to the new lines."
+  (w-emacs-remote-trace "apply layout %S" frame-size)
   (let* ((leaves (w-emacs-remote-mirror--leaves tree))
          (frame (w-emacs-remote-mirror-session-frame session)))
     (dolist (leaf leaves)
@@ -440,6 +441,7 @@ an entry, the session is the loopback port."
 
 (defun w-emacs-remote-mirror--hello (session)
   "Say hello to SESSION's server with the frame size. Signal on failure."
+  (w-emacs-remote-trace "send hello")
   (let* ((frame (w-emacs-remote-mirror-session-frame session))
          (columns (frame-width frame))
          (rows (frame-height frame)))
@@ -476,6 +478,8 @@ Signal an error on failure, with the connection already closed."
 (defun w-emacs-remote-mirror--stop (session &optional banner)
   "Disconnect SESSION. Its frame and buffers stay. BANNER is the text to show,
 or \"disconnected\" by default."
+  (w-emacs-remote-trace "stop session (state %s)"
+                        (w-emacs-remote-mirror-session-state session))
   (w-emacs-remote-mirror--cancel-timer session)
   (setf (w-emacs-remote-mirror-session-state session) 'stopped)
   (w-emacs-remote-mirror--close-links session)
@@ -597,6 +601,7 @@ second call must do nothing."
 
 (defun w-emacs-remote-mirror--frame-deleted (frame)
   "Disconnect when the user closes the mirror FRAME."
+  (w-emacs-remote-trace "frame deleted")
   (let ((session w-emacs-remote-mirror--active))
     (when (and session
                (eq frame (w-emacs-remote-mirror-session-frame session))
@@ -616,6 +621,7 @@ resize."
     (when (and (w-emacs-remote-mirror--connected-p session)
                (eq frame (w-emacs-remote-mirror-session-frame session))
                (not (equal size known)))
+      (w-emacs-remote-trace "send resize %dx%d" (car size) (cdr size))
       (setf (w-emacs-remote-mirror-session-size session) size)
       (let ((proc (w-emacs-remote-mirror-session-proc session)))
         (when (process-live-p proc)
@@ -632,6 +638,7 @@ resize."
   "Apply MESSAGE from the server to SESSION."
   (condition-case err
       (let ((type (plist-get message :type)))
+        (w-emacs-remote-trace "message %s" type)
         (cond
          ((equal type "faces")
           (mapc (lambda (face)
@@ -707,6 +714,7 @@ disconnected are dropped, not queued (9)."
 (defun w-emacs-remote-mirror-disconnect ()
   "Disconnect from the server (SPC o t r d, C-c r d)."
   (interactive)
+  (w-emacs-remote-trace "disconnect command")
   (let ((session (w-emacs-remote-mirror--current)))
     (if (w-emacs-remote-mirror--in-use-p session)
         (progn

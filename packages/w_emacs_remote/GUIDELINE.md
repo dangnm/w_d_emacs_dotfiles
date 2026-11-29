@@ -40,26 +40,46 @@ Use PowerShell for these steps.
    If it is missing, turn it on under **Settings > System > Optional features >
    Add a feature > OpenSSH Client**.
 
-2. Create a key. Skip this step if `$env:USERPROFILE\.ssh\id_ed25519.pub`
+2. Create the key. Skip this step if `$env:USERPROFILE\.ssh\mac_remote_key.pub`
    already exists. Press Enter at each prompt:
 
    ```powershell
-   ssh-keygen -t ed25519
+   ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\mac_remote_key
    ```
 
-3. Copy the public key to the Mac. This asks for the Mac's password once:
+3. Copy the **public** key (`.pub`) from step 2 to the Mac. This asks for the
+   Mac's password once. The command sends the file's contents, so the path must
+   exist:
 
    ```powershell
-   type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh <mac-user>@<mac-address> "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
+   type $env:USERPROFILE\.ssh\mac_remote_key.pub | ssh <mac-user>@<mac-address> "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
    ```
 
-4. Test the login. It should not ask for a password. Type `exit` to leave:
+4. Test the login with the key. It should not ask for a password. Type `exit`
+   to leave:
 
    ```powershell
-   ssh <mac-user>@<mac-address>
+   ssh -i $env:USERPROFILE\.ssh\mac_remote_key <mac-user>@<mac-address>
    ```
 
-Running step 3 again adds the same key a second time. That does no harm.
+Running step 3 again adds the same key a second time. That does no harm. If the
+Mac's `~/.ssh/authorized_keys` does not contain a line that starts with
+`ssh-ed25519`, the key did not arrive. Remove that file on the Mac with
+`rm ~/.ssh/authorized_keys` and repeat step 3.
+
+### Tell Emacs which key to use
+
+SSH tries a key by itself only if its name is a standard one, such as
+`id_ed25519`. For `mac_remote_key`, Emacs needs the path to the **private** key
+(the file without `.pub`):
+
+1. In Emacs on Windows, press `M-x customize-variable`, enter
+   `w-emacs-remote-ssh-identity`, and set it to
+   `C:/Users/<windows-user>/.ssh/mac_remote_key`. Then press **Save**.
+2. Connections saved before this step keep their old setting. Forget them with
+   `SPC o t r f`, then connect again with `SPC o t r c`.
+
+If you name your key `id_ed25519` instead, skip this section.
 
 ## 3. Daily use
 
@@ -101,7 +121,7 @@ it fails. Use `SPC o t r c` for another computer.
 | What you see | Likely cause | What to do |
 |---|---|---|
 | `no server on this computer, 127.0.0.1:17853` | `SPC o t c` was used on a computer with no server | Use `SPC o t r c`, and start the server on the Mac with `SPC o t s` |
-| `Permission denied (publickey)` | The key is not on the Mac, or Remote Login is off | Repeat step 2.3, and check Remote Login on the Mac |
+| `Permission denied (publickey,password,keyboard-interactive)` | The key is not on the Mac. The usual cause is that step 2.3 sent the wrong text, so `authorized_keys` on the Mac has no `ssh-ed25519` line | On the Mac, run `rm ~/.ssh/authorized_keys`. Then repeat step 2.3 with `mac_remote_key.pub`, and test with step 2.4. If the key works in step 2.4 but Emacs still fails, check the setting in "Tell Emacs which key to use" |
 | `Connection refused` or a timeout | The Mac is asleep, the address is wrong, or Remote Login is off | Check the IP address, keep the Mac awake, and check Remote Login |
 | `ssh` is not found | The OpenSSH client is not installed | Turn on OpenSSH Client (step 2.1) |
 | `port 17853 is in use by another Emacs` | Two servers on one computer | Close one of them |
