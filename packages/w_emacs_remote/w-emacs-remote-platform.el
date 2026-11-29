@@ -138,5 +138,50 @@ runs only when HOST is an IP address; a name is left to ssh."
                   host ssh-port w-emacs-remote-preflight-timeout))
     program))
 
+;;; WSL keys
+
+(defvar w-emacs-remote-windows-users-dir "/mnt/c/Users"
+  "On WSL, the folder of the Windows user profiles. Keys are copied from there.")
+
+(defun w-emacs-remote-platform-wsl-p ()
+  "Return non-nil if this Emacs runs under WSL and can see the Windows profiles."
+  (and (memq (w-emacs-remote-platform-current) '(wsl2 wsl1))
+       (file-directory-p w-emacs-remote-windows-users-dir)))
+
+(defun w-emacs-remote-platform-windows-ssh-dirs ()
+  "Return the .ssh folders of the Windows user profiles that have one."
+  (let ((skip '("Public" "Default" "Default User" "All Users" "desktop.ini")))
+    (cl-loop for dir in (directory-files w-emacs-remote-windows-users-dir
+                                         t "\\`[^.]")
+             for ssh = (expand-file-name ".ssh" dir)
+             when (and (file-directory-p dir)
+                       (not (member (file-name-nondirectory dir) skip))
+                       (file-directory-p ssh))
+             collect ssh)))
+
+(defun w-emacs-remote-platform-key-candidates (ssh-dir)
+  "Return the private keys in SSH-DIR: files that have a matching .pub file."
+  (cl-remove-if-not
+   (lambda (file)
+     (let ((name (file-name-nondirectory file)))
+       (and (file-regular-p file)
+            (not (string-suffix-p ".pub" name))
+            (not (member name '("config" "known_hosts" "known_hosts.old"
+                                "authorized_keys")))
+            (file-exists-p (concat file ".pub")))))
+   (directory-files ssh-dir t "\\`[^.]")))
+
+(defun w-emacs-remote-platform-copy-key (source ssh-dir)
+  "Copy the private key SOURCE and its .pub file into SSH-DIR.
+The copy gets private-key permissions (ssh refuses keys on the Windows drive).
+Return the new private key path."
+  (let ((target (expand-file-name (file-name-nondirectory source) ssh-dir)))
+    (make-directory ssh-dir t)
+    (set-file-modes ssh-dir #o700)
+    (copy-file source target t)
+    (copy-file (concat source ".pub") (concat target ".pub") t)
+    (set-file-modes target #o600)
+    target))
+
 (provide 'w-emacs-remote-platform)
 ;;; w-emacs-remote-platform.el ends here

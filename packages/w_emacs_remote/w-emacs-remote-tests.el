@@ -1183,6 +1183,59 @@ answer change the frame again, and Emacs froze on Windows."
            :type 'w-emacs-remote-fatal))
       (delete-file w-emacs-remote-ssh-log-file))))
 
+(defun w-emacs-remote-test--touch (file)
+  (make-directory (file-name-directory file) t)
+  (with-temp-file file (insert "x")))
+
+(ert-deftest w-emacs-remote-platform-key-candidates-are-private-keys-with-pub ()
+  (let* ((dir (make-temp-file "w-emacs-remote-keys" t)))
+    (unwind-protect
+        (progn
+          (dolist (name '("mac_remote_key" "mac_remote_key.pub"
+                          "emacs_remote_key" "emacs_remote_key.pub"
+                          "known_hosts" "config" "notes.txt"))
+            (w-emacs-remote-test--touch (expand-file-name name dir)))
+          (should (equal (mapcar #'file-name-nondirectory
+                                 (w-emacs-remote-platform-key-candidates dir))
+                         '("emacs_remote_key" "mac_remote_key"))))
+      (delete-directory dir t))))
+
+(ert-deftest w-emacs-remote-platform-copy-key-sets-private-permissions ()
+  (let* ((src (make-temp-file "w-emacs-remote-src" t))
+         (dst (make-temp-file "w-emacs-remote-dst" t))
+         (key (expand-file-name "mac_remote_key" src)))
+    (unwind-protect
+        (progn
+          (w-emacs-remote-test--touch key)
+          (w-emacs-remote-test--touch (concat key ".pub"))
+          (let ((target (w-emacs-remote-platform-copy-key key dst)))
+            (should (file-exists-p target))
+            (should (file-exists-p (concat target ".pub")))
+            (should (= (logand (file-modes target) #o777) #o600))))
+      (delete-directory src t)
+      (delete-directory dst t))))
+
+(ert-deftest w-emacs-remote-platform-windows-ssh-dirs-skip-system-profiles ()
+  (let ((root (make-temp-file "w-emacs-remote-users" t)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "wilber/.ssh" root) t)
+          (make-directory (expand-file-name "Public/.ssh" root) t)
+          (make-directory (expand-file-name "Default/.ssh" root) t)
+          (make-directory (expand-file-name "NoKeys" root) t)
+          (let ((w-emacs-remote-windows-users-dir root))
+            (should (equal (w-emacs-remote-platform-windows-ssh-dirs)
+                           (list (expand-file-name "wilber/.ssh" root))))))
+      (delete-directory root t))))
+
+(ert-deftest w-emacs-remote-mirror-identity-prefers-the-entry-and-is-nil-off-wsl ()
+  ;; On this Mac there is no WSL, so no key is copied and ssh chooses itself.
+  (let ((w-emacs-remote-ssh-identity nil))
+    (should-not (w-emacs-remote-mirror--auto-identity))
+    (should-not (w-emacs-remote-mirror--identity nil))
+    (should (equal (w-emacs-remote-mirror--identity '(:identity "/k/a"))
+                   "/k/a"))))
+
 (ert-deftest w-emacs-remote-status-describes-each-state ()
   (let ((session (make-w-emacs-remote-mirror-session
                   :port 17853 :label "mac.local:17853" :profile "macos")))

@@ -401,6 +401,63 @@ updates can put point back (see `w-emacs-remote-mirror--apply-lines')."
     (when tunnel
       (w-emacs-remote-client-stop-tunnel tunnel))))
 
+(defvar w-emacs-remote-mirror--declined-identity nil
+  "Non-nil after the user declines to copy a Windows key in this Emacs session.")
+
+(defun w-emacs-remote-mirror--windows-key (name)
+  "Return the Windows private key file called NAME, or nil."
+  (cl-some (lambda (ssh-dir)
+             (let ((file (expand-file-name name ssh-dir)))
+               (and (file-exists-p file) file)))
+           (w-emacs-remote-platform-windows-ssh-dirs)))
+
+(defun w-emacs-remote-mirror--auto-identity ()
+  "Return the private key that ssh should use, or nil to let ssh choose.
+Only WSL needs this: ssh refuses keys on the Windows drive, so a key found in a
+Windows profile is copied into ~/.ssh. The first time, Emacs asks which key to
+use and whether to copy it, then saves the choice in `w-emacs-remote-ssh-identity'."
+  (cond
+   ((and w-emacs-remote-ssh-identity (file-exists-p w-emacs-remote-ssh-identity))
+    w-emacs-remote-ssh-identity)
+   ((and w-emacs-remote-ssh-identity
+         (w-emacs-remote-platform-wsl-p)
+         (w-emacs-remote-mirror--windows-key
+          (file-name-nondirectory w-emacs-remote-ssh-identity)))
+    (w-emacs-remote-platform-copy-key
+     (w-emacs-remote-mirror--windows-key
+      (file-name-nondirectory w-emacs-remote-ssh-identity))
+     (expand-file-name "~/.ssh")))
+   ((and (not w-emacs-remote-ssh-identity)
+         (not w-emacs-remote-mirror--declined-identity)
+         (w-emacs-remote-platform-wsl-p))
+    (let* ((sources
+            (cl-mapcan (lambda (ssh-dir)
+                         (copy-sequence
+                          (w-emacs-remote-platform-key-candidates ssh-dir)))
+                       (w-emacs-remote-platform-windows-ssh-dirs)))
+           (alist (mapcar (lambda (file)
+                            (cons (file-name-nondirectory file) file))
+                          sources)))
+      (when alist
+        (let* ((name (if (cdr alist)
+                         (completing-read "Key for the Mac: " alist nil t)
+                       (caar alist)))
+               (source (cdr (assoc name alist))))
+          (if (y-or-n-p (format "Copy %s into WSL and use it for this server? "
+                                name))
+              (let ((local (w-emacs-remote-platform-copy-key
+                            source (expand-file-name "~/.ssh"))))
+                (customize-save-variable 'w-emacs-remote-ssh-identity local)
+                local)
+            (setq w-emacs-remote-mirror--declined-identity t)
+            nil)))))
+   (t nil)))
+
+(defun w-emacs-remote-mirror--identity (entry)
+  "Return the identity for ENTRY: its own, else the WSL key, else nil."
+  (or (plist-get entry :identity)
+      (w-emacs-remote-mirror--auto-identity)))
+
 (defun w-emacs-remote-mirror--open-socket (session)
   "Open SESSION's connection and return its process.
 An entry with a host starts an ssh tunnel (6.1 preflight, then 6.2). Without
@@ -422,7 +479,7 @@ in place of a process."
                        host ssh-port platform))
              (local-port (w-emacs-remote-client-free-port))
              (args (w-emacs-remote-client-ssh-args
-                    program host user ssh-port (plist-get entry :identity)
+                    program host user ssh-port (w-emacs-remote-mirror--identity entry)
                     local-port (w-emacs-remote-mirror-session-port session))))
         (setf (w-emacs-remote-mirror-session-profile session)
               (symbol-name platform))
