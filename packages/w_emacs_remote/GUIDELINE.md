@@ -133,8 +133,8 @@ the Mac.
 On Windows the search runs through PowerShell, because Windows Emacs cannot
 send the UDP queries itself. Emacs waits about 3 seconds while PowerShell runs.
 Windows may ask whether to allow PowerShell to use the network; allow it on
-your private network. If the search still fails, its message gives the reason.
-You can always use `SPC o t r c` with the Mac's address.
+your private network. If the search fails, its message gives the reason. You
+can always use `SPC o t r c` with the Mac's address.
 
 ### Keys in the client
 

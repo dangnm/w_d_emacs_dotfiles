@@ -9,7 +9,8 @@ Status:   DRAFT. M0 to M4 are built. M4's SSH path is tested with a stand-in
           fix (5.5); the quit guard on both sides; flow control with the
           client's acks (7.1, protocol version 2); the trace log removed; a
           neutral advertised name by default (D10). SPC o t r c starts the
-          Windows tunnel through PowerShell, checked on Windows.
+          Windows tunnel through PowerShell, and LAN search on Windows
+          through PowerShell (D14), both checked on Windows.
           Not built: the gateway check in D11, the batches in D14, and
           subnets other than /24.
 Date:     2026-11-24
@@ -752,8 +753,8 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
       254 (A18). Decided 2026-11-29: Windows Emacs reports "Unsupported
       connection type" for datagram sockets, so on Windows the sweep runs in a
       PowerShell helper, which sends the same queries and prints the replies.
-      Emacs parses the replies as before. The helper is untested on Windows
-      until the user checks it. The batching is not built.
+      Emacs parses the replies as before. Checked on Windows. The batching
+      is not built.
   D15 C-g while a server command is busy (A17). Default proposed: document the
       limit. C-g works between commands and during minibuffer reads. The
       alternative is to deliver SIGINT to the server, which Emacs treats as a
