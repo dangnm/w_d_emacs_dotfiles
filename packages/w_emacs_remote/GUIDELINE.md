@@ -67,17 +67,24 @@ Mac's `~/.ssh/authorized_keys` does not contain a line that starts with
 `ssh-ed25519`, the key did not arrive. Remove that file on the Mac with
 `rm ~/.ssh/authorized_keys` and repeat step 3.
 
-### Tell Emacs which key to use
+### Let SSH find your key
 
 SSH tries a key by itself only if its name is a standard one, such as
-`id_ed25519`. For `mac_remote_key`, Emacs needs the path to the **private** key
-(the file without `.pub`):
+`id_ed25519`. For `mac_remote_key`, tell SSH which key to use in
+`%USERPROFILE%\.ssh\config`. This command creates that file as plain text.
+Replace `<mac-address>` with the Mac's IP address:
 
-1. In Emacs on Windows, press `M-x customize-variable`, enter
-   `w-emacs-remote-ssh-identity`, and set it to
-   `C:/Users/<windows-user>/.ssh/mac_remote_key`. Then press **Save**.
-2. Connections saved before this step keep their old setting. Forget them with
-   `SPC o t r f`, then connect again with `SPC o t r c`.
+```powershell
+[IO.File]::WriteAllText("$env:USERPROFILE\.ssh\config", "Host <mac-address>`n    IdentityFile ~/.ssh/mac_remote_key`n")
+```
+
+Check it. The output should include `mac_remote_key`:
+
+```powershell
+ssh -G <mac-user>@<mac-address> | findstr /i identityfile
+```
+
+If the Mac's IP address changes, change the `Host` line to the new address.
 
 If you name your key `id_ed25519` instead, skip this section.
 
@@ -90,11 +97,20 @@ If you name your key `id_ed25519` instead, skip this section.
 
 ### Connect (Windows)
 
-1. Press `SPC o t r c`. Emacs waits while it connects, for up to 20 seconds.
-2. At **SSH host**, type the Mac's IP address.
-3. At **SSH user**, type the Mac's login name. The default is your Windows
-   login name, so change it.
-4. Later, pick a saved connection from the list. `RET` uses the last host.
+Currently, `SPC o t r c` freezes Windows Emacs after it starts the connection.
+Until that is fixed, start the SSH tunnel yourself, then connect Emacs to it:
+
+1. In PowerShell, start the tunnel and leave that window open. It shows no
+   output when it works:
+
+   ```powershell
+   ssh -N -L 17999:127.0.0.1:17853 <mac-user>@<mac-address>
+   ```
+
+2. In Emacs on Windows, press `M-x`, type `w-emacs-remote-mirror-open`, press
+   Enter, and enter `17999` as the port.
+3. To disconnect, click the `remote:` window and press `C-c r d`. Then close
+   that window. Closing the PowerShell window also ends the connection.
 
 ### Keys in the client
 
@@ -121,7 +137,8 @@ it fails. Use `SPC o t r c` for another computer.
 | What you see | Likely cause | What to do |
 |---|---|---|
 | `no server on this computer, 127.0.0.1:17853` | `SPC o t c` was used on a computer with no server | Use `SPC o t r c`, and start the server on the Mac with `SPC o t s` |
-| `Permission denied (publickey,password,keyboard-interactive)` | The key is not on the Mac. The usual cause is that step 2.3 sent the wrong text, so `authorized_keys` on the Mac has no `ssh-ed25519` line | On the Mac, run `rm ~/.ssh/authorized_keys`. Then repeat step 2.3 with `mac_remote_key.pub`, and test with step 2.4. If the key works in step 2.4 but Emacs still fails, check the setting in "Tell Emacs which key to use" |
+| `Permission denied (publickey,password,keyboard-interactive)` | The key is not on the Mac. The usual cause is that step 2.3 sent the wrong text, so `authorized_keys` on the Mac has no `ssh-ed25519` line | On the Mac, run `rm ~/.ssh/authorized_keys`. Then repeat step 2.3 with `mac_remote_key.pub`, and test with step 2.4. If the key works in step 2.4 but Emacs still fails, check the `IdentityFile` line in "Let SSH find your key" |
+| Windows Emacs freezes after `SPC o t r c` | Known problem: Emacs freezes when it starts the tunnel itself | Use the tunnel steps in "Connect (Windows)" |
 | `Connection refused` or a timeout | The Mac is asleep, the address is wrong, or Remote Login is off | Check the IP address, keep the Mac awake, and check Remote Login |
 | `ssh` is not found | The OpenSSH client is not installed | Turn on OpenSSH Client (step 2.1) |
 | `port 17853 is in use by another Emacs` | Two servers on one computer | Close one of them |
@@ -137,7 +154,10 @@ it fails. Use `SPC o t r c` for another computer.
 - The server must be a Mac. Connecting from WSL2 is not supported yet.
 - Mouse input is not sent to the server.
 - Magit's collapse arrows and right-margin dates are not shown in the client.
-- Connecting blocks Emacs for up to 20 seconds.
+- `SPC o t r c` freezes Windows Emacs. Use the tunnel steps in "Connect
+  (Windows)".
+- Resizing the Windows window does not resize the Mac's Emacs. The client shows
+  the Mac's size.
 
 ## 7. Security
 
