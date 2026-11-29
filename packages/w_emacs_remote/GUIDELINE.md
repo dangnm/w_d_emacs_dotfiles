@@ -131,9 +131,11 @@ another subnet or behind a VPN are not found. Use the address with `SPC o t r c`
 instead. To hide the Mac from search, set `w-emacs-remote-advertise` to nil on
 the Mac.
 
-Windows Emacs may not be able to search at all. Its message says "could not open
-UDP sockets". If you see it, use `SPC o t r c` with the Mac's address, or run
-the search from the WSL2 Emacs, where it works on Linux sockets.
+On Windows the search runs through PowerShell, because Windows Emacs cannot
+send the UDP queries itself. Emacs waits about 3 seconds while PowerShell runs.
+Windows may ask whether to allow PowerShell to use the network; allow it on
+your private network. If the search still fails, its message gives the reason.
+You can always use `SPC o t r c` with the Mac's address.
 
 ### Keys in the client
 

@@ -1663,6 +1663,48 @@ hung in the write, because it never reads a pipe while it waits to write it."
     (should (equal (car question) "_w-emacs-remote._tcp.local"))
     (should (eq (dns-get 'type question) 'PTR))))
 
+(ert-deftest w-emacs-remote-discovery-windows-script-has-the-query-and-subnet ()
+  (let ((script (w-emacs-remote-discovery--windows-script "QUJD" "192.168.1." 2)))
+    (should (string-match-p "FromBase64String('QUJD')" script))
+    (should (string-match-p "'192\\.168\\.1\\.' +" script))
+    (should (string-match-p "5353" script))
+    ;; The script goes in as an encoded command, and double quotes would break it.
+    (should-not (string-match-p "\"" script))))
+
+(ert-deftest w-emacs-remote-discovery-parses-powershell-replies ()
+  (should (equal (w-emacs-remote-discovery--parse-windows-output
+                  "192.168.1.20 YWJj\r\nnot a line\r\n10.0.0.5 eHl6\r\n")
+                 '(("192.168.1.20" . "abc") ("10.0.0.5" . "xyz")))))
+
+(ert-deftest w-emacs-remote-discovery-sweep-picks-powershell-on-windows ()
+  (let ((seen nil))
+    (cl-letf (((symbol-function 'w-emacs-remote-discovery--sweep-windows)
+               (lambda (_prefix) (push 'windows seen) nil))
+              ((symbol-function 'w-emacs-remote-discovery--sweep-datagram)
+               (lambda (_prefix) (push 'datagram seen) nil)))
+      (let ((system-type 'windows-nt))
+        (w-emacs-remote-discovery--sweep '(192 168 1)))
+      (let ((system-type 'gnu/linux))
+        (w-emacs-remote-discovery--sweep '(192 168 1))))
+    (should (equal (reverse seen) '(windows datagram)))))
+
+(ert-deftest w-emacs-remote-discovery-windows-search-runs-in-powershell ()
+  (let ((seen nil))
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (&rest _) "powershell.exe"))
+              ((symbol-function 'call-process)
+               (lambda (program _infile destination _display &rest args)
+                 (setq seen (cons program args))
+                 (when destination (insert "192.168.1.20 YWJj\r\n"))
+                 0)))
+      ;; "abc" is not a DNS reply, so no server is listed.
+      (should-not (w-emacs-remote-discovery--sweep-windows '(192 168 1))))
+    (should (string-match-p "powershell" (car seen)))
+    (should (member "-EncodedCommand" seen))
+    (let ((script (decode-coding-string
+                   (base64-decode-string (car (last seen))) 'utf-16le)))
+      (should (string-match-p "'192\\.168\\.1\\.' +" script)))))
+
 (ert-deftest w-emacs-remote-discovery-no-socket-message-names-the-error-and-the-way-out ()
   (let ((system-type 'gnu/linux))
     (should (string-prefix-p "w_emacs_remote: could not open UDP sockets for the search"

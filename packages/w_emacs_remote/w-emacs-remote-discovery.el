@@ -217,7 +217,96 @@ datagram sockets (architecture D14), so on Windows the message says what to do."
               ". Use SPC o t r c with the server's address, or search from WSL"
             "")))
 
+(defun w-emacs-remote-discovery--windows-script (query prefix timeout)
+  "Return the PowerShell script that asks each host of PREFIX.
+QUERY is base64. PREFIX is text such as 192.168.1. TIMEOUT is in seconds.
+The script sends the query again halfway through, then prints a line per reply:
+the address, a space, and the reply in base64. It uses only single quotes, so it
+can be passed as an encoded command."
+  (format "
+$ErrorActionPreference = 'SilentlyContinue'
+$query = [Convert]::FromBase64String('%s')
+$client = New-Object System.Net.Sockets.UdpClient
+$client.Client.ReceiveTimeout = 200
+$targets = 1..254 | ForEach-Object { '%s' + $_ }
+function Send-Query {
+  foreach ($target in $targets) {
+    try { [void]$client.Send($query, $query.Length, $target, 5353) } catch { }
+  }
+}
+Send-Query
+$start = Get-Date
+$resendAt = $start.AddSeconds(%s / 2.0)
+$deadline = $start.AddSeconds(%s)
+$resent = $false
+$remote = New-Object -TypeName System.Net.IPEndPoint -ArgumentList ([System.Net.IPAddress]::Any), 0
+while ((Get-Date) -lt $deadline) {
+  if (-not $resent -and (Get-Date) -ge $resendAt) { Send-Query; $resent = $true }
+  try {
+    $data = $client.Receive([ref]$remote)
+    [Console]::Out.WriteLine($remote.Address.ToString() + ' ' + [Convert]::ToBase64String($data))
+  } catch { }
+}
+$client.Close()
+" query prefix (format "%s" timeout) (format "%s" timeout)))
+
+(defun w-emacs-remote-discovery--parse-windows-output (text)
+  "Return (ADDRESS . REPLY) for each line of TEXT from the PowerShell script.
+REPLY is the raw reply bytes. Lines that do not match are skipped."
+  (let (replies)
+    (dolist (raw (split-string text "[\r\n]+" t))
+      (let ((line (string-trim raw)))
+        (when (string-match
+               "\\`\\([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+\\) \\([A-Za-z0-9+/=]+\\)\\'"
+               line)
+          ;; Read the groups before any other search: base64 and split may search.
+          (let ((address (match-string 1 line))
+                (encoded (match-string 2 line)))
+            (let ((data (condition-case nil (base64-decode-string encoded)
+                          (error nil))))
+              (when data
+                (push (cons address data) replies)))))))
+    (nreverse replies)))
+
+(defun w-emacs-remote-discovery--sweep-windows (prefix)
+  "Search the /24 PREFIX from PowerShell, and return the servers found.
+Windows Emacs has no UDP datagram sockets, but PowerShell can send UDP. Emacs
+waits for the script, which takes about the timeout plus PowerShell's start."
+  (unless (and (= (length prefix) 3) (seq-every-p #'integerp prefix))
+    (error "w_emacs_remote: bad subnet for the search"))
+  (let* ((query (base64-encode-string (w-emacs-remote-discovery--query) t))
+         (script (w-emacs-remote-discovery--windows-script
+                  query
+                  (concat (mapconcat #'number-to-string prefix ".") ".")
+                  w-emacs-remote-discovery-timeout))
+         (encoded (base64-encode-string
+                   (encode-coding-string script 'utf-16le) t))
+         (status nil)
+         (output nil))
+    (with-temp-buffer
+      (setq status
+            (condition-case nil
+                (call-process (or (executable-find "powershell.exe")
+                                  "powershell.exe")
+                              nil t nil "-NoProfile" "-NonInteractive"
+                              "-EncodedCommand" encoded)
+              (error -1)))
+      (setq output (buffer-string)))
+    (unless (eql status 0)
+      (user-error "w_emacs_remote: PowerShell could not run the search (status %s)"
+                  status))
+    (w-emacs-remote-discovery--collect
+     (w-emacs-remote-discovery--parse-windows-output output))))
+
 (defun w-emacs-remote-discovery--sweep (prefix)
+  "Search the /24 PREFIX for servers, and return them.
+On Windows the search runs in PowerShell, because Windows Emacs has no datagram
+sockets. Elsewhere it uses datagram sockets."
+  (if (eq system-type 'windows-nt)
+      (w-emacs-remote-discovery--sweep-windows prefix)
+    (w-emacs-remote-discovery--sweep-datagram prefix)))
+
+(defun w-emacs-remote-discovery--sweep-datagram (prefix)
   "Ask every host of the /24 PREFIX for the service, and return the servers found.
 Each host gets its own datagram socket, since one socket cannot send to many
 addresses (A18). The sockets close when the timeout ends."

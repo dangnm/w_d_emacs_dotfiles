@@ -492,11 +492,9 @@ Data flow:
   about 90 us per reply (254 replies, about 23 ms); a self-pointing name
   errors in about 7 ms and is caught.
 
-  UDP: the sweep needs datagram sockets. dns.el's own comment says they are
-  missing on MS-Windows, so this is checked on Windows first (A14). Windows
-  must also hold 254 sockets at once (A18). If datagram sockets are missing,
-  discovery is off on Windows with one message. If the limit is lower, the
-  sweep runs in batches (D14).
+  UDP: on macOS and WSL2 the sweep uses one datagram socket per host. Windows
+  Emacs has no datagram sockets (A14, confirmed 2026-11-29), so Windows uses a
+  PowerShell helper (D14).
 
   Limits (v1):
     - Only /24 subnets are swept (254 queries). A larger subnet shows a
@@ -751,11 +749,11 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
       user: it is a Windows-side change that restarts WSL. NAT mode still works
       with the sweep and a typed IP address.
   D14 Windows without UDP datagram sockets (A14), or with a socket limit below
-      254 (A18). Default proposed: if datagram sockets are missing, turn
-      discovery off on Windows with one message and keep the typed address. If
-      the limit is lower, run the sweep in batches of that size, which is
-      slower. The alternative is a helper process for the sweep, which this
-      design does not have yet.
+      254 (A18). Decided 2026-11-29: Windows Emacs reports "Unsupported
+      connection type" for datagram sockets, so on Windows the sweep runs in a
+      PowerShell helper, which sends the same queries and prints the replies.
+      Emacs parses the replies as before. The helper is untested on Windows
+      until the user checks it. The batching is not built.
   D15 C-g while a server command is busy (A17). Default proposed: document the
       limit. C-g works between commands and during minibuffer reads. The
       alternative is to deliver SIGINT to the server, which Emacs treats as a
