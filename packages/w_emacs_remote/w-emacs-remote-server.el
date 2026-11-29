@@ -17,6 +17,7 @@
 (require 'cl-lib)
 (require 'w-emacs-remote-protocol)
 (require 'w-emacs-remote-snapshot)
+(require 'w-emacs-remote-client)
 
 (defcustom w-emacs-remote-server-port 17853
   "Loopback port the server listens on (architecture D7)."
@@ -58,6 +59,9 @@ The first size is put back when the client leaves (architecture 5.6, D2)."
 (defvar w-emacs-remote-server--timer nil
   "The pending snapshot timer, or nil.")
 
+(defvar w-emacs-remote-server--heartbeat-timer nil
+  "The repeating timer that writes a heartbeat to the trace, or nil.")
+
 (defconst w-emacs-remote-server--echo-interval 0.1
   "Seconds between checks of the echo area while the server listens.")
 
@@ -92,6 +96,7 @@ schedule another one.")
 (defun w-emacs-remote-server--fit (columns rows)
   "Resize the selected frame to COLUMNS by ROWS, remembering its first size.
 Does nothing when `w-emacs-remote-resize-server' is nil."
+  (w-emacs-remote-trace "fit frame to %s x %s" columns rows)
   (when w-emacs-remote-resize-server
     (let ((frame (selected-frame)))
       (unless w-emacs-remote-server--saved-size
@@ -161,6 +166,8 @@ wait until the next key or timer. The pipe's data is ignored."
   (process-send-string w-emacs-remote-server--wake-pipe "w"))
 
 (defun w-emacs-remote-server--inject (wire)
+  "Queue WIRE, and trace only how many events there were (never which keys)."
+  (w-emacs-remote-trace "inject %d events" (length wire))
   "Queue the key events in WIRE, a vector, after the ones already queued.
 Strings name symbol events such as \"f5\". Each event is queued as a pair
 of t and the event, so the command loop records it as part of the current
@@ -275,6 +282,7 @@ Calls are coalesced, so a burst of commands makes one snapshot."
 (defun w-emacs-remote-server--tick ()
   "Take one snapshot and send each mirroring client what changed."
   (setq w-emacs-remote-server--timer nil)
+  (w-emacs-remote-trace "tick")
   (let ((clients (w-emacs-remote-server--mirrored-clients)))
     (when clients
       (let ((w-emacs-remote-server--in-tick t))
@@ -308,6 +316,9 @@ the minibuffer is in use are compared, so face changes do not count."
   (when w-emacs-remote-server--timer
     (cancel-timer w-emacs-remote-server--timer)
     (setq w-emacs-remote-server--timer nil))
+  (when w-emacs-remote-server--heartbeat-timer
+    (cancel-timer w-emacs-remote-server--heartbeat-timer)
+    (setq w-emacs-remote-server--heartbeat-timer nil))
   (when w-emacs-remote-server--echo-timer
     (cancel-timer w-emacs-remote-server--echo-timer)
     (setq w-emacs-remote-server--echo-timer nil
@@ -338,6 +349,11 @@ read it back with (process-contact LISTENER :service)."
          :log #'w-emacs-remote-server--accept))
   (dolist (hook w-emacs-remote-server--hooks)
     (add-hook (car hook) (cdr hook)))
+  (setq w-emacs-remote-server--heartbeat-timer
+        (run-at-time 5 5
+                     (lambda ()
+                       (w-emacs-remote-trace "heartbeat, %d clients"
+                                             (length w-emacs-remote-server--clients)))))
   (setq w-emacs-remote-server--echo-timer
         (run-at-time w-emacs-remote-server--echo-interval
                      w-emacs-remote-server--echo-interval
