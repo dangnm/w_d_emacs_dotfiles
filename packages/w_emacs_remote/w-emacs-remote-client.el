@@ -159,7 +159,14 @@ Its stderr goes to a buffer that `w-emacs-remote-client-stderr' reads."
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
 
-(defvar w-emacs-remote-ssh-log-file (locate-user-emacs-file "w-emacs-remote-ssh.log")
+(defun w-emacs-remote-client-ssh-log-path ()
+  "Return the ssh log file as a full path with Windows slashes.
+ssh does not expand a leading ~ in the -E option on Windows, so the path must
+be full before it is given to ssh or PowerShell."
+  (convert-standard-filename
+   (expand-file-name (locate-user-emacs-file "w-emacs-remote-ssh.log"))))
+
+(defvar w-emacs-remote-ssh-log-file (w-emacs-remote-client-ssh-log-path)
   "Log that a detached ssh tunnel writes (ssh -E). Its last lines say why ssh
 stopped.")
 

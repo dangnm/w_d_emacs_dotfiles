@@ -1891,6 +1891,14 @@ hung in the write, because it never reads a pipe while it waits to write it."
     (should (string-match-p "-RedirectStandardError 'C:\\\\Temp\\\\ssh.log'" command))
     (should (string-match-p "-RedirectStandardOutput 'C:\\\\Temp\\\\ssh.log.out'" command))))
 
+(ert-deftest w-emacs-remote-client-ssh-log-is-a-full-path ()
+  "ssh cannot expand a ~ in its -E log path on Windows, so the path is full."
+  (let ((user-emacs-directory "~/.config/emacs/"))
+    (let ((path (w-emacs-remote-client-ssh-log-path)))
+      (should (file-name-absolute-p path))
+      (should-not (string-prefix-p "~" path))
+      (should (string-suffix-p "w-emacs-remote-ssh.log" path)))))
+
 (ert-deftest w-emacs-remote-client-starts-the-tunnel-through-powershell-on-windows ()
   (let ((system-type 'windows-nt))
     (should (w-emacs-remote-client-detached-p)))
