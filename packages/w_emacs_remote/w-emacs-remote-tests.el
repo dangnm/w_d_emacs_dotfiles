@@ -1236,6 +1236,22 @@ answer change the frame again, and Emacs froze on Windows."
     (should (equal (w-emacs-remote-mirror--identity '(:identity "/k/a"))
                    "/k/a"))))
 
+(ert-deftest w-emacs-remote-mirror-layout-sizes-the-frame-once ()
+  ;; After the first layout the window size belongs to the user. A later layout
+  ;; must not resize it: WSL2 resized the window on cursor moves.
+  (save-window-excursion
+    (let* ((session (make-w-emacs-remote-mirror-session
+                     :port 17853 :frame (selected-frame)))
+           (tree (list :split "stacked"
+                       :children (vector (list :window 1 :lines 36 :cells 150)
+                                         (list :window 2 :lines 1 :cells 150))))
+           (calls nil))
+      (cl-letf (((symbol-function 'set-frame-size)
+                 (lambda (_frame cols rows) (push (cons cols rows) calls))))
+        (w-emacs-remote-mirror--apply-layout session (list :cells 150 :lines 40) tree)
+        (w-emacs-remote-mirror--apply-layout session (list :cells 200 :lines 60) tree))
+      (should (equal calls '((150 . 40)))))))
+
 (ert-deftest w-emacs-remote-status-describes-each-state ()
   (let ((session (make-w-emacs-remote-mirror-session
                   :port 17853 :label "mac.local:17853" :profile "macos")))

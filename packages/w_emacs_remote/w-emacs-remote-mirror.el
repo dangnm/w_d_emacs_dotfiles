@@ -231,10 +231,15 @@ FRAME-SIZE is (:cells C :lines L). Mirror buffers are reset to the new lines."
     (setf (w-emacs-remote-mirror-session-layout session)
           (list frame-size tree))
     (when frame
-      (set-frame-size frame (plist-get frame-size :cells)
-                      (plist-get frame-size :lines))
-      (setf (w-emacs-remote-mirror-session-size session)
-            (cons (plist-get frame-size :cells) (plist-get frame-size :lines)))
+      ;; The window size is the user's. Only the first layout of a session sizes
+      ;; the frame to the server. Later layouts are fitted to the current size,
+      ;; so a layout change cannot resize the window (WSL2 resized it on cursor
+      ;; moves).
+      (unless (w-emacs-remote-mirror-session-built session)
+        (set-frame-size frame (plist-get frame-size :cells)
+                        (plist-get frame-size :lines))
+        (setf (w-emacs-remote-mirror-session-size session)
+              (cons (plist-get frame-size :cells) (plist-get frame-size :lines))))
       (w-emacs-remote-mirror--show-layout session))))
 
 (defun w-emacs-remote-mirror--show-layout (session)
@@ -261,8 +266,6 @@ when the sizes differ, or when the windows were built at this size already."
          (frame (w-emacs-remote-mirror-session-frame session))
          (size (car layout)))
     (when (and layout frame (frame-live-p frame)
-               (= (frame-width frame) (plist-get size :cells))
-               (= (frame-height frame) (plist-get size :lines))
                (not (equal (w-emacs-remote-mirror-session-built session)
                            (cons (frame-width frame) (frame-height frame)))))
       (w-emacs-remote-mirror--show-layout session))))
