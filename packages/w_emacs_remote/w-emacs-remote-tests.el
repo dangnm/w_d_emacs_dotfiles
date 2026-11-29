@@ -1430,5 +1430,35 @@ and the wake pipe is written so a waiting Emacs reads them."
       (w-emacs-remote-server--watch-echo)
       (should (equal (car w-emacs-remote-server--echo-seen) "watch two")))))
 
+(defun w-emacs-remote-tests--drop-wake-pipe ()
+  "Delete the wake pipe a test made, and forget its state."
+  (when (process-live-p w-emacs-remote-server--wake-pipe)
+    (delete-process w-emacs-remote-server--wake-pipe))
+  (setq w-emacs-remote-server--wake-pipe nil
+        w-emacs-remote-server--wake-pending nil))
+
+(ert-deftest w-emacs-remote-server-wake-survives-a-burst ()
+  "Thousands of wakes with no read between them must all return.
+The pipe holds only 512 bytes. Before the fix, a burst filled it, and Emacs
+hung in the write, because it never reads a pipe while it waits to write it."
+  (unwind-protect
+      (progn
+        (dotimes (_ 5000)
+          (w-emacs-remote-server--wake))
+        (should (eq w-emacs-remote-server--wake-pending t)))
+    (w-emacs-remote-tests--drop-wake-pipe)))
+
+(ert-deftest w-emacs-remote-server-wake-rearms-after-the-byte-is-read ()
+  "Once Emacs reads the wake byte, the next wake writes another one."
+  (unwind-protect
+      (progn
+        (w-emacs-remote-server--wake)
+        (should (eq w-emacs-remote-server--wake-pending t))
+        (accept-process-output w-emacs-remote-server--wake-pipe 1)
+        (should-not w-emacs-remote-server--wake-pending)
+        (w-emacs-remote-server--wake)
+        (should (eq w-emacs-remote-server--wake-pending t)))
+    (w-emacs-remote-tests--drop-wake-pipe)))
+
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here

@@ -153,17 +153,35 @@ A client that is closed is told why, and it stops instead of reconnecting."
   (cl-every (lambda (event) (or (integerp event) (stringp event)))
             (append wire nil)))
 
+(defvar w-emacs-remote-server--wake-pending nil
+  "Non-nil while a wake byte has been sent and its echo has not arrived yet.")
+
+(defun w-emacs-remote-server--wake-read (_proc _chunk)
+  "Filter of the wake process. The echo of a wake byte has arrived, so the
+next wake may send another."
+  (setq w-emacs-remote-server--wake-pending nil))
+
 (defun w-emacs-remote-server--wake ()
-  "Write one byte to a pipe that Emacs is waiting on, so it looks at the queue.
-Emacs checks `unread-command-events' only after its wait for input returns.
-A process filter runs after that check, so without this the queued keys
-wait until the next key or timer. The pipe's data is ignored."
+  "Send one byte to a child that echoes it, so Emacs's wait for input returns.
+Emacs checks `unread-command-events' only after that wait returns, and a process
+filter runs after that check. Without this, the queued keys wait until the next
+key or timer. The echo is ignored apart from clearing the pending flag.
+Only one byte is sent at a time. A pipe that nothing reads fills after 512
+bytes, and then a write hangs Emacs. The child is `cat' over a pipe, not a
+pty, so the echo comes back at once and the pipe never fills."
   (unless (and w-emacs-remote-server--wake-pipe
                (process-live-p w-emacs-remote-server--wake-pipe))
-    (setq w-emacs-remote-server--wake-pipe
-          (make-pipe-process :name "w-emacs-remote-wake" :noquery t
-                             :filter #'ignore :coding 'no-conversion)))
-  (process-send-string w-emacs-remote-server--wake-pipe "w"))
+    (let ((process-connection-type nil))
+      (setq w-emacs-remote-server--wake-pipe
+            (start-process "w-emacs-remote-wake" nil "/bin/cat")))
+    (let ((proc w-emacs-remote-server--wake-pipe))
+      (set-process-coding-system proc 'no-conversion 'no-conversion)
+      (set-process-query-on-exit-flag proc nil)
+      (set-process-filter proc #'w-emacs-remote-server--wake-read))
+    (setq w-emacs-remote-server--wake-pending nil))
+  (unless w-emacs-remote-server--wake-pending
+    (setq w-emacs-remote-server--wake-pending t)
+    (process-send-string w-emacs-remote-server--wake-pipe "w")))
 
 (defun w-emacs-remote-server--inject (wire)
   "Queue WIRE, and trace only how many events there were (never which keys)."
