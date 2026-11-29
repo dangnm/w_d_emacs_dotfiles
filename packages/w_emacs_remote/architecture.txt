@@ -657,7 +657,7 @@ Client:
   w-emacs-remote-debug                opt-in debug log file
   w-emacs-remote-history-file         path of the saved connections file
   w-emacs-remote-history-max          maximum saved connections (default 20)
-  w-emacs-remote-discovery-subnet     LAN subnet to sweep, e.g. 192.168.150.0/24 (default: auto)
+  w-emacs-remote-discovery-subnet     LAN subnet to sweep, e.g. 192.168.x.0/24 (default: auto)
   w-emacs-remote-discovery-timeout    seconds to wait for discovery replies (default 2)
   w-emacs-remote-advertise            advertise on the LAN while server mode is on (D10)
   w-emacs-remote-name                 name shown in discovery (default: computer name)
