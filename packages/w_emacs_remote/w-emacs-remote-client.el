@@ -185,9 +185,11 @@ the shell cannot start ssh."
                                    (list "-E" w-emacs-remote-ssh-log-file))
                            " ")))
     (w-emacs-remote-trace "start detached ssh tunnel")
-    (unless (w32-shell-execute "open" (car args) params 0)
-      (signal 'w-emacs-remote-fatal
-              (list "could not start ssh through the Windows shell")))))
+    (let ((started (w32-shell-execute "open" (car args) params 0)))
+      (w-emacs-remote-trace "shell execute returned %S" started)
+      (unless started
+        (signal 'w-emacs-remote-fatal
+                (list "could not start ssh through the Windows shell"))))))
 
 (defun w-emacs-remote-client-log-tail (file)
   "Return the last three non-empty lines of FILE joined by \"; \", or \"\"."
@@ -203,8 +205,13 @@ the shell cannot start ssh."
 Signal `w-emacs-remote-fatal' when ssh's log shows a login, host key, or name
 problem, and a user-error when TIMEOUT seconds pass first."
   (let ((deadline (+ (float-time) timeout))
+        (attempts 0)
         conn)
     (while (and (not conn) (< (float-time) deadline))
+      (setq attempts (1+ attempts))
+      (when (= 1 (mod attempts 10))
+        (w-emacs-remote-trace "wait for tunnel on %d, attempt %d"
+                              local-port attempts))
       (setq conn (w-emacs-remote-client-try-open local-port))
       (unless conn
         (let ((tail (w-emacs-remote-client-log-tail
@@ -213,11 +220,15 @@ problem, and a user-error when TIMEOUT seconds pass first."
             (signal 'w-emacs-remote-fatal
                     (list (format "ssh stopped: %s" tail)))))
         (sit-for 0.1)))
-    (or conn
-        (user-error "w_emacs_remote: ssh did not open the tunnel within %s s: %s"
-                    timeout
-                    (w-emacs-remote-client-log-tail
-                     w-emacs-remote-ssh-log-file)))))
+    (if conn
+        (progn
+          (w-emacs-remote-trace "tunnel accepted after %d attempts" attempts)
+          conn)
+      (w-emacs-remote-trace "tunnel not accepted after %d attempts" attempts)
+      (user-error "w_emacs_remote: ssh did not open the tunnel within %s s: %s"
+                  timeout
+                  (w-emacs-remote-client-log-tail
+                   w-emacs-remote-ssh-log-file)))))
 
 (defun w-emacs-remote-client-ssh-pids-on-port (port netstat-output)
   "Return the IDs of the processes listening on 127.0.0.1 PORT in NETSTAT-OUTPUT."
