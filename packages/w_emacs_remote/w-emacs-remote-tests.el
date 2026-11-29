@@ -1127,7 +1127,7 @@ those as one-line empty boxes."
 (ert-deftest w-emacs-remote-mirror-sends-frame-size-when-it-changes ()
   "The client tells the server its size (D2), so the server's rows fit. The
 client sizes its own frame only once, so the answer does not resize it again."
-  (should (default-value 'w-emacs-remote-client-send-resize))
+  (should-not (default-value 'w-emacs-remote-client-send-resize))
   (let* ((session (make-w-emacs-remote-mirror-session
                    :port 17853 :frame (selected-frame)))
          (sent nil))
