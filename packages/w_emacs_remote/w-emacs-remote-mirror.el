@@ -608,6 +608,15 @@ second call must do nothing."
                (w-emacs-remote-mirror--in-use-p session))
       (w-emacs-remote-mirror--stop session))))
 
+(defcustom w-emacs-remote-client-send-resize nil
+  "Send this frame's size to the server when the frame changes (D2).
+Off by default. The server then fits its own frame to this one, and its layout
+comes back, which can change this frame again. On Windows each round grew the
+frame until Emacs froze. With this off, the server keeps its own size and this
+frame shows that layout."
+  :type 'boolean
+  :group 'w-emacs-remote)
+
 (defun w-emacs-remote-mirror--frame-resized (frame)
   "Send the mirror FRAME's size to the server when it changes (D2).
 Also rebuild the windows when the frame reaches its layout's size. The rebuild
@@ -618,7 +627,8 @@ resize."
          (known (and session (w-emacs-remote-mirror-session-size session))))
     (when (and session (eq frame (w-emacs-remote-mirror-session-frame session)))
       (run-at-time 0 nil #'w-emacs-remote-mirror--fit-layout session))
-    (when (and (w-emacs-remote-mirror--connected-p session)
+    (when (and w-emacs-remote-client-send-resize
+               (w-emacs-remote-mirror--connected-p session)
                (eq frame (w-emacs-remote-mirror-session-frame session))
                (not (equal size known)))
       (w-emacs-remote-trace "send resize %dx%d" (car size) (cdr size))

@@ -1119,6 +1119,27 @@ those as one-line empty boxes."
     (delete-process listener)
     (should-not (w-emacs-remote-platform-port-open-p "127.0.0.1" port 3))))
 
+(ert-deftest w-emacs-remote-mirror-does-not-echo-frame-size-by-default ()
+  "The client sends its size only when asked to. Echoing it made the Mac's
+answer change the frame again, and Emacs froze on Windows."
+  (let* ((session (make-w-emacs-remote-mirror-session
+                   :port 17853 :frame (selected-frame)))
+         (sent nil))
+    (setf (w-emacs-remote-mirror-session-size session) (cons 1 1))
+    (let ((w-emacs-remote-mirror--active session))
+      (cl-letf (((symbol-function 'w-emacs-remote-mirror--connected-p)
+                 (lambda (_session) t))
+                ((symbol-function 'process-live-p) (lambda (_proc) t))
+                ((symbol-function 'process-send-string)
+                 (lambda (_proc string) (push string sent))))
+        (setf (w-emacs-remote-mirror-session-proc session) 'fake)
+        (let ((w-emacs-remote-client-send-resize nil))
+          (w-emacs-remote-mirror--frame-resized (selected-frame)))
+        (should-not sent)
+        (let ((w-emacs-remote-client-send-resize t))
+          (w-emacs-remote-mirror--frame-resized (selected-frame)))
+        (should sent)))))
+
 (ert-deftest w-emacs-remote-status-describes-each-state ()
   (let ((session (make-w-emacs-remote-mirror-session
                   :port 17853 :label "mac.local:17853" :profile "macos")))
