@@ -1099,6 +1099,25 @@ those as one-line empty boxes."
                     'empty-box))
       (kill-buffer buffer))))
 
+(ert-deftest w-emacs-remote-platform-port-probe-sees-open-port ()
+  ;; The probe must report an open port. delete-process calls the sentinel
+  ;; again with "deleted", which used to hide the result.
+  (let* ((listener (make-network-process :name "w-emacs-remote-test-listener"
+                                         :server t :host "127.0.0.1"
+                                         :service t :noquery t))
+         (port (process-contact listener :service)))
+    (unwind-protect
+        (should (w-emacs-remote-platform-port-open-p "127.0.0.1" port 3))
+      (delete-process listener))))
+
+(ert-deftest w-emacs-remote-platform-port-probe-sees-closed-port ()
+  (let* ((listener (make-network-process :name "w-emacs-remote-test-listener"
+                                         :server t :host "127.0.0.1"
+                                         :service t :noquery t))
+         (port (process-contact listener :service)))
+    (delete-process listener)
+    (should-not (w-emacs-remote-platform-port-open-p "127.0.0.1" port 3))))
+
 (ert-deftest w-emacs-remote-status-describes-each-state ()
   (let ((session (make-w-emacs-remote-mirror-session
                   :port 17853 :label "mac.local:17853" :profile "macos")))

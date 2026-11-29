@@ -116,9 +116,12 @@ The connect uses :nowait, so Emacs keeps running while it waits (6.1 step 3)."
          (deadline (+ (float-time) timeout)))
     (while (and (eq state 'pending) (< (float-time) deadline))
       (accept-process-output proc 0.05))
-    (when (process-live-p proc)
-      (delete-process proc))
-    (eq state 'open)))
+    ;; Read the result before deleting the process: delete-process calls the
+    ;; sentinel again with "deleted", which would turn an open port into closed.
+    (let ((open (eq state 'open)))
+      (when (process-live-p proc)
+        (delete-process proc))
+      open)))
 
 (defun w-emacs-remote-platform-preflight (host ssh-port platform)
   "Run the preflight checks for HOST and SSH-PORT on PLATFORM (6.1).
