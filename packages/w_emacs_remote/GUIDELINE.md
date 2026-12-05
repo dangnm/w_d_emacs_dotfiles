@@ -178,7 +178,8 @@ it fails. Use `SPC o t r c` for another computer.
 - One client at a time.
 - The server must be a Mac. Connecting from WSL2 is not supported yet.
 - Mouse input is not sent to the server.
-- Magit's collapse arrows and right-margin dates are not shown in the client.
+- Line numbers and diff bars in the fringe are shown in the client. Magit's
+  collapse arrows and right-margin dates are not shown.
 - On Windows, `SPC o t r c` starts the tunnel through PowerShell. The manual
   tunnel steps in "Connect (Windows)" still work.
 - A client that stops reading its screen updates is dropped after 15 seconds,

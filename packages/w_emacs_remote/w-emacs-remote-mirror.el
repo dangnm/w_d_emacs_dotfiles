@@ -232,7 +232,11 @@ its share and the last child gets the rest."
         (append result
                 (w-emacs-remote-mirror--build window (car children)
                                               buffer-for)))
-    (set-window-buffer window (funcall buffer-for (plist-get node :window)))
+    (let ((buffer (funcall buffer-for (plist-get node :window))))
+      (set-window-buffer window buffer)
+      (set-window-margins window
+                          (buffer-local-value 'w-emacs-remote-mirror--margin buffer)
+                          0))
     (list (cons (plist-get node :window) window))))
 
 (defun w-emacs-remote-mirror--apply-layout (session frame-size tree)
@@ -408,6 +412,60 @@ the cursor spot, since replacing a row moves point."
                      index (plist-get line :text)
                      (append (plist-get line :runs) nil)))))
     (w-emacs-remote-mirror--place-spot buffer)))
+
+(defvar-local w-emacs-remote-mirror--margin 0
+  "The margin width, in characters, that the server's line numbers need.")
+
+(defun w-emacs-remote-mirror--fringe-bitmap (name)
+  "Return the fringe bitmap called NAME, or a full bar if this Emacs lacks it."
+  (let ((symbol (intern name)))
+    (if (fringe-bitmap-p symbol) symbol 'filled-rectangle)))
+
+(defun w-emacs-remote-mirror--mark (bol string)
+  "Show STRING before the text at BOL, as an overlay that the gutter can remove."
+  (let ((overlay (make-overlay bol bol)))
+    (overlay-put overlay 'before-string string)
+    (overlay-put overlay 'w-emacs-remote-gutter t)))
+
+(defun w-emacs-remote-mirror--mark-row (bol entry)
+  "Show the margin text and fringe bitmap of ENTRY, a row's gutter, at BOL.
+ENTRY is (NUMBER SIDE BITMAP FACE-ID), as the protocol sends it."
+  (let ((number (nth 0 entry))
+        (side (nth 1 entry))
+        (bitmap (nth 2 entry))
+        (face (nth 3 entry)))
+    (unless (string-empty-p number)
+      (w-emacs-remote-mirror--mark
+       bol (propertize " " 'display
+                       (list (list 'margin 'left-margin)
+                             (propertize number 'face 'line-number)))))
+    (unless (string-empty-p side)
+      (w-emacs-remote-mirror--mark
+       bol (propertize " " 'display
+                       (list (list (intern (concat side "-fringe"))
+                                   (w-emacs-remote-mirror--fringe-bitmap bitmap)
+                                   (and (>= face 0)
+                                        (w-emacs-remote-mirror--face-symbol
+                                         face)))))))))
+
+(defun w-emacs-remote-mirror--apply-gutter (session window width lines)
+  "Draw the line numbers and fringe bitmaps of WINDOW's mirror, one per row.
+LINES is a list of plists (:number :side :bitmap :face), one for each row, as the
+protocol sends them. WIDTH is the margin width the numbers need."
+  (let ((buffer (w-emacs-remote-mirror--buffer session window)))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (remove-overlays (point-min) (point-max) 'w-emacs-remote-gutter t)
+        (setq w-emacs-remote-mirror--margin width)
+        (goto-char (point-min))
+        (dolist (item lines)
+          (w-emacs-remote-mirror--mark-row
+           (line-beginning-position)
+           (list (plist-get item :number) (plist-get item :side)
+                 (plist-get item :bitmap) (plist-get item :face)))
+          (forward-line 1))))
+    (dolist (win (get-buffer-window-list buffer nil t))
+      (set-window-margins win (if (> width 0) width 0) 0))))
 
 (defun w-emacs-remote-mirror--cursor-type (name)
   "Return the `cursor-type' value for the wire cursor NAME."
@@ -847,6 +905,10 @@ Used by `kill-emacs-query-functions'."
          ((equal type "lines")
           (w-emacs-remote-mirror--apply-lines
            session (plist-get message :window) (plist-get message :start)
+           (append (plist-get message :lines) nil)))
+         ((equal type "gutter")
+          (w-emacs-remote-mirror--apply-gutter
+           session (plist-get message :window) (plist-get message :width)
            (append (plist-get message :lines) nil)))
          ((equal type "cursor")
           (w-emacs-remote-mirror--apply-cursor

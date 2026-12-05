@@ -22,9 +22,10 @@
 ;; program, a host key or login failure. Reconnect gives up on these (6.2).
 (define-error 'w-emacs-remote-fatal "w_emacs_remote" 'user-error)
 
-(defconst w-emacs-remote-protocol-version 2
+(defconst w-emacs-remote-protocol-version 3
   "Protocol version sent in hello and welcome (architecture 7.2).
-Version 2 adds the client's ack messages, which the server's flow control needs.")
+Version 2 adds the client's ack messages, which the server's flow control needs.
+Version 3 adds the gutter message: line numbers and fringe bitmaps.")
 
 (defconst w-emacs-remote-protocol-max-line-bytes (* 4 1024 1024)
   "Largest line accepted from a peer, in bytes. A longer line is an error.")
@@ -115,6 +116,19 @@ chunk. Signal `w-emacs-remote-protocol-error' if a line is too long."
 (defun w-emacs-remote-protocol-ack (received)
   "Return an ack: the client has read RECEIVED characters of the server's messages."
   (list :type "ack" :received received))
+
+(defun w-emacs-remote-protocol-gutter (window width lines)
+  "Return a gutter message for WINDOW: the margin and fringe marks of its rows.
+WIDTH is the margin width in characters. LINES has one (NUMBER SIDE BITMAP
+FACE-ID) for each row. NUMBER is the margin text, \"\" for none. SIDE is \"left\"
+or \"right\" for a fringe bitmap, \"\" for none. BITMAP is its name, \"\" for none.
+FACE-ID is the bitmap's face, -1 for none."
+  (list :type "gutter" :window window :width width
+        :lines (vconcat
+                (mapcar (lambda (entry)
+                          (list :number (nth 0 entry) :side (nth 1 entry)
+                                :bitmap (nth 2 entry) :face (nth 3 entry)))
+                        lines))))
 
 (defun w-emacs-remote-protocol--attribute-name (name)
   "Return NAME, a keyword such as :foreground or a string, as a string."

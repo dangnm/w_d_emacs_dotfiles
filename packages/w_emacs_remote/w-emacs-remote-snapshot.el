@@ -417,6 +417,93 @@ FROM and TO bound the visible text, so off-screen images do not count."
 
 ;;; Window rows
 
+(defvar display-line-numbers)
+
+(defun w-emacs-remote-snapshot--fringe-of-string (string)
+  "Return (SIDE BITMAP FACE) if STRING draws a fringe bitmap, or nil.
+SIDE is `left' or `right'. The spec may be bare or inside a list."
+  (let* ((display (and (> (length string) 0)
+                       (get-text-property 0 'display string)))
+         (spec (and (consp display)
+                    (cond ((memq (car display) '(left-fringe right-fringe))
+                           display)
+                          ((and (consp (car display))
+                                (memq (car (car display))
+                                      '(left-fringe right-fringe)))
+                           (car display))))))
+    (and spec
+         (list (if (eq (car spec) 'left-fringe) 'left 'right)
+               (nth 1 spec)
+               (nth 2 spec)))))
+
+(defun w-emacs-remote-snapshot--fringe-at (from)
+  "Return (SIDE BITMAP FACE) for a fringe bitmap drawn at FROM, or nil."
+  (cl-loop for overlay in (overlays-in from (1+ from))
+           when (and (= (overlay-start overlay) from)
+                     (overlay-get overlay 'before-string))
+           do (let ((fringe (w-emacs-remote-snapshot--fringe-of-string
+                             (overlay-get overlay 'before-string))))
+                (when fringe
+                  (cl-return fringe)))))
+
+(defun w-emacs-remote-snapshot--number-text (from window digits)
+  "Return the margin text Emacs shows for the row at FROM, or nil.
+Emacs shows a number only at the start of a buffer line, right-aligned in DIGITS
+digits. A relative setting counts from the line of WINDOW's point."
+  (when (and display-line-numbers
+             (save-excursion (goto-char from) (bolp)))
+    (let* ((line (line-number-at-pos from))
+           (current (line-number-at-pos (window-point window)))
+           (number (if (and (eq display-line-numbers 'relative)
+                            (/= line current))
+                       (abs (- line current))
+                     line)))
+      (format (format "%%%dd " digits) number))))
+
+(defun w-emacs-remote-snapshot--gutter (spans window)
+  "Return (WIDTH . ENTRIES) for the rows in SPANS of WINDOW.
+Each entry is (NUMBER SIDE BITMAP ATTRIBUTES): the margin text, the fringe side,
+the bitmap name, and the attributes of the bitmap's face, each nil when absent.
+WIDTH is the margin width in characters, or 0 when no row has a number."
+  (let* ((digits (length (number-to-string (line-number-at-pos (point-max)))))
+         (entries
+          (mapcar (lambda (span)
+                    (let* ((from (car span))
+                           (number (w-emacs-remote-snapshot--number-text
+                                    from window digits))
+                           (fringe (w-emacs-remote-snapshot--fringe-at from)))
+                      (list number
+                            (nth 0 fringe)
+                            (and (nth 1 fringe) (format "%s" (nth 1 fringe)))
+                            (and (nth 2 fringe)
+                                 (w-emacs-remote-snapshot--face-attributes
+                                  (list (nth 2 fringe)))))))
+                  spans)))
+    (cons (if (seq-some #'car entries) (1+ digits) 0)
+          entries)))
+
+(defun w-emacs-remote-snapshot--fit-list (items total)
+  "Return ITEMS made exactly TOTAL long, with nil added or dropped."
+  (let ((count (length items)))
+    (cond ((> count total) (seq-take items total))
+          ((< count total) (append items (make-list (- total count) nil)))
+          (t items))))
+
+(defun w-emacs-remote-snapshot--gutter-for-rows (spans window spliced header mode total)
+  "Return (WIDTH . ENTRIES) with one entry for each of WINDOW's TOTAL rows.
+The header and mode line rows have none. Body rows go where SPLICED put them."
+  (let* ((gutter (w-emacs-remote-snapshot--gutter spans window))
+         (body (car spliced))
+         (placed (make-list (length body) nil)))
+    (cl-loop for entry in (cdr gutter)
+             for (index . _shift) in (cdr spliced)
+             when (< index (length body))
+             do (setcar (nthcdr index placed) entry))
+    (cons (car gutter)
+          (w-emacs-remote-snapshot--fit-list
+           (append (and header (list nil)) placed (and mode (list nil)))
+           total))))
+
 (defun w-emacs-remote-snapshot--window-rows (window)
   "Return (ROWS CURSOR REASON) for WINDOW.
 ROWS has one (TEXT . RUNS) for each line of the window, from the header line
@@ -485,7 +572,9 @@ error panel instead of the buffer text, or nil."
                                            (car (nth cursor-index spans))
                                            point most-positive-fixnum))))
                                  (+ (car cursor-entry) offset)))
-                      nil)))))))))
+                      nil
+                      (w-emacs-remote-snapshot--gutter-for-rows
+                       spans window spliced header mode total))))))))))
 
 ;;; Tree and snapshot
 
@@ -501,6 +590,7 @@ A text window that shows an unsupported buffer becomes kind \"unsupported\"."
           :lines (window-total-height window)
           :cells (window-total-width window)
           :rows (nth 0 described)
+          :gutter (or (nth 3 described) (cons 0 nil))
           :cursor cursor
           :cursor-type (and cursor
                             (w-emacs-remote-snapshot--cursor-type-name
@@ -593,6 +683,9 @@ A changed layout resends every row."
          (new-faces nil)
          (new-rows nil)
          (lines-messages nil)
+         (gutter-messages nil)
+         (new-gutters nil)
+         (old-gutters (if layout-changed nil (plist-get sent :gutter)))
          (cursor-message nil)
          (new-cursor (plist-get sent :cursor)))
     (cl-flet ((face-id (attributes)
@@ -623,7 +716,24 @@ A changed layout resends every row."
                   (end (car (last changed))))
               (push (w-emacs-remote-protocol-lines
                      id start (cl-subseq wire start (1+ end)))
-                    lines-messages)))))
+                    lines-messages)))
+          (let* ((gutter (plist-get window :gutter))
+                 (old-gutter (cdr (assq id old-gutters))))
+            (push (cons id gutter) new-gutters)
+            (when (and gutter (not (equal gutter old-gutter)))
+              (push (w-emacs-remote-protocol-gutter
+                     id (car gutter)
+                     (mapcar (lambda (entry)
+                               (list (or (nth 0 entry) "")
+                                     (if (nth 1 entry)
+                                         (symbol-name (nth 1 entry))
+                                       "")
+                                     (or (nth 2 entry) "")
+                                     (if (nth 3 entry)
+                                         (face-id (nth 3 entry))
+                                       -1)))
+                             (cdr gutter)))
+                    gutter-messages)))))
       (let ((cursor-window (cl-find-if (lambda (window)
                                          (plist-get window :cursor))
                                        windows)))
@@ -643,12 +753,14 @@ A changed layout resends every row."
                   (when layout-changed
                     (list (w-emacs-remote-protocol-layout frame tree)))
                   (reverse lines-messages)
+                  (reverse gutter-messages)
                   (when cursor-message (list cursor-message)))
           (list :layout layout
                 :faces faces
                 :next-face next-face
                 :rows (reverse new-rows)
-                :cursor new-cursor))))
+                :cursor new-cursor
+                :gutter (reverse new-gutters)))))
 
 (provide 'w-emacs-remote-snapshot)
 ;;; w-emacs-remote-snapshot.el ends here

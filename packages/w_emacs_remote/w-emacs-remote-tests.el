@@ -1724,8 +1724,9 @@ hung in the write, because it never reads a pipe while it waits to write it."
 
 (ert-deftest w-emacs-remote-server-advertises-the-service-name-and-port ()
   (should (equal (w-emacs-remote-server--advertise-args "office-mac" 22)
-                 '("-R" "office-mac" "_w-emacs-remote._tcp" "local" "22"
-                   "version=2" "name=office-mac")))
+                 (list "-R" "office-mac" "_w-emacs-remote._tcp" "local" "22"
+                       (format "version=%d" w-emacs-remote-protocol-version)
+                       "name=office-mac")))
   (let ((w-emacs-remote-advertised-name "example-host"))
     (should (equal (w-emacs-remote-server--advertise-name) "example-host")))
   ;; The default must not be the computer name, which can hold a person's name.
@@ -1942,6 +1943,74 @@ hung in the write, because it never reads a pipe while it waits to write it."
     (should (w-emacs-remote-client-detached-p)))
   (let ((system-type 'darwin))
     (should-not (w-emacs-remote-client-detached-p))))
+
+(ert-deftest w-emacs-remote-snapshot-gutter-numbers-the-rows ()
+  (save-window-excursion
+    (let ((buffer (w-emacs-remote-test--show "one\ntwo\nthree")))
+      (with-current-buffer buffer
+        (setq display-line-numbers t))
+      (let* ((gutter (nth 3 (w-emacs-remote-snapshot--window-rows (selected-window))))
+             (entries (cdr gutter)))
+        (should (= (car gutter) 2))
+        (should (equal (nth 0 (nth 0 entries)) "1 "))
+        (should (equal (nth 0 (nth 1 entries)) "2 "))
+        (should (equal (nth 0 (nth 2 entries)) "3 "))))))
+
+(ert-deftest w-emacs-remote-snapshot-gutter-carries-fringe-bitmaps ()
+  (save-window-excursion
+    (let ((buffer (w-emacs-remote-test--show "one\ntwo")))
+      (with-current-buffer buffer
+        (let ((overlay (make-overlay (point-min) (point-min))))
+          (overlay-put overlay 'before-string
+                       (propertize " " 'display '((left-fringe filled-rectangle default))))))
+      (let* ((entries (cdr (nth 3 (w-emacs-remote-snapshot--window-rows (selected-window))))))
+        (should (eq (nth 1 (nth 0 entries)) 'left))
+        (should (equal (nth 2 (nth 0 entries)) "filled-rectangle"))
+        (should (nth 3 (nth 0 entries)))
+        (should-not (nth 1 (nth 1 entries)))))))
+
+(ert-deftest w-emacs-remote-snapshot-sends-the-gutter-until-it-changes ()
+  (save-window-excursion
+    (let ((buffer (w-emacs-remote-test--show "one\ntwo")))
+      (with-current-buffer buffer
+        (setq display-line-numbers t))
+      (let* ((first (w-emacs-remote-snapshot-messages (w-emacs-remote-snapshot-take) nil))
+             (types (mapcar (lambda (message) (plist-get message :type)) (car first)))
+             (again (w-emacs-remote-snapshot-messages
+                     (w-emacs-remote-snapshot-take) (cdr first)))
+             (again-types (mapcar (lambda (message) (plist-get message :type))
+                                  (car again))))
+        (should (member "gutter" types))
+        (should-not (member "gutter" again-types))))))
+
+(ert-deftest w-emacs-remote-mirror-draws-the-gutter-in-the-margin ()
+  (save-window-excursion
+    (let* ((session (make-w-emacs-remote-mirror-session :port 17853 :frame (selected-frame)))
+           (buffer (w-emacs-remote-mirror--buffer session 7)))
+      (w-emacs-remote-mirror--reset buffer 2)
+      (with-current-buffer buffer
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert "one\ntwo")))
+      (w-emacs-remote-mirror--apply-gutter
+       session 7 2
+       (list (list :number "1 " :side "" :bitmap "" :face -1)
+             (list :number "" :side "left" :bitmap "filled-rectangle" :face -1)))
+      (with-current-buffer buffer
+        (let ((marks (seq-filter (lambda (overlay)
+                                   (overlay-get overlay 'w-emacs-remote-gutter))
+                                 (overlays-in (point-min) (point-max)))))
+          (should (= (length marks) 2))
+          (should (cl-some (lambda (overlay)
+                             (equal (get-text-property 0 'display
+                                                       (overlay-get overlay 'before-string))
+                                    '((margin left-margin) "1 ")))
+                           marks))
+          (should (cl-some (lambda (overlay)
+                             (equal (get-text-property 0 'display
+                                                       (overlay-get overlay 'before-string))
+                                    '((left-fringe filled-rectangle nil))))
+                           marks)))))))
 
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here
