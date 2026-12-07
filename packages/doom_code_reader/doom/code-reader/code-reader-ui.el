@@ -134,6 +134,7 @@ about it are nested under it.  RET or mouse-1 on a section jumps to its source
 lines.  g refreshes the explanation, r refreshes the highlighted section, D explains
 the whole file in detail (after a yes or no), s explains the highlighted section in
 detail, C collapses every section, a asks about the highlighted line or section,
+v shows the diagram that the answer on this line links to, q goes back from it,
 c cancels a running request,
 t toggles the panel and q closes the view.
 Evil users get the same keys in motion state."

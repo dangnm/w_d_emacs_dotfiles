@@ -69,9 +69,11 @@ Asks one question about one section of a file, and keeps the answer with that se
 - `explanation_key`: required. The `explanation_key` of the `explain` result that the section belongs to. The answer is added to that explanation.
 - `use_cache` is ignored. Each question is a new model call.
 
-The engine runs the question in the same Claude session as the explanation for the same language, so the answer can build on it. The answer comes back as a `result` event with `task: "follow_up"`, carrying `question`, `answer` (non-empty, at most 6000 characters), `target`, `created_at`, `explanation_key`, `cache_path`, `document`, `sections`, `session_id`, `session_resumed`, `cost_usd` and `duration_ms`. `document` is the whole explanation, with the answer nested under its section (see [Explanation documents](#explanation-documents)).
+The engine runs the question in the same Claude session as the explanation for the same language, so the answer can build on it. The answer comes back as a `result` event with `task: "follow_up"`, carrying `question`, `answer` (non-empty, at most 6000 characters), `target`, `created_at`, `explanation_key`, `cache_path`, `diagrams`, `document`, `sections`, `session_id`, `session_resumed`, `cost_usd` and `duration_ms`. `document` is the whole explanation, with the answer nested under its section (see [Explanation documents](#explanation-documents)).
 
 Answers are kept in the explanation's document, under the section they are about. A full explanation (`use_cache` false) keeps the answers for the same lines. If the explanation is no longer cached, or has no section for `target`, the request fails with `explanation_missing`, and no model call is made.
+
+A question can ask for a diagram. The answer then comes with `diagrams`, which is empty for an answer without one (see [Diagrams in answers](#diagrams-in-answers)).
 
 ### `explain` with task `follow_up_line`
 
@@ -82,7 +84,7 @@ Asks one question about one line of a section, and keeps the answer under that l
 - `target`: `{start_line, end_line}` of the section the line belongs to, as the explanation has it.
 - `explanation_key` and `view` are as for `follow_up`. `use_cache` is ignored.
 
-The prompt gives the model the line, its code, and the line's detail explanation if there is one, so the answer adds to it. The result is a `result` event with `task: "follow_up_line"` and `line`, with the same fields as `follow_up`. `document` holds the answer as plain indented text under the line's item (not a heading, so it never folds away the items after it). Where the line has no item, the question is written at the top level of the detail explanation. If the line is blank or outside the section, the request fails with `bad_request` before any model call.
+The prompt gives the model the line, its code, and the line's detail explanation if there is one, so the answer adds to it. The result is a `result` event with `task: "follow_up_line"` and `line`, with the same fields as `follow_up`, including `diagrams`. `document` holds the answer as plain indented text under the line's item (not a heading, so it never folds away the items after it). Where the line has no item, the question is written at the top level of the detail explanation. If the line is blank or outside the section, the request fails with `bad_request` before any model call.
 
 ### `explain` with task `explain_section`
 
@@ -93,7 +95,7 @@ Explains one section again, on its own lines, and makes that the section's expla
 - `view`: use an id of its own, for example `"<file>#refresh-<id>"`, so the request does not supersede the explanation.
 - `use_cache` is ignored. The call is always made.
 
-The result is a `result` event with `task: "explain_section"`, carrying `explanation` (non-empty, at most 3000 characters), `target`, `created_at`, `explanation_key`, `document`, `sections` and the usual session and cost fields. The engine rewrites the explanation: the section's text is replaced, the questions asked about the section are removed, and the section carries `refreshed_at`. A full explanation (`use_cache` false) replaces that text again.
+The result is a `result` event with `task: "explain_section"`, carrying `explanation` (non-empty, at most 3000 characters), `target`, `created_at`, `explanation_key`, `document`, `sections` and the usual session and cost fields. The engine rewrites the explanation: the section's text is replaced, the questions asked about the section are removed (and their diagram files with them, unless the explanation still links to them), and the section carries `refreshed_at`. A full explanation (`use_cache` false) replaces that text again.
 
 ### `explain` with task `delete_question`
 
@@ -106,7 +108,7 @@ call is made.
 - `view`: use an id of its own, for example `"<file>#delete-<id>"`.
 
 The result is a `result` event with `task: "delete_question"`, carrying `explanation_key`,
-`question_at`, `cache_path`, `document` and `sections`. If the explanation is not cached,
+`question_at`, `cache_path`, `document` and `sections`. The diagram files of the question are removed too, unless the explanation still links to them. If the explanation is not cached,
 or the question is no longer in the section, the request fails with `explanation_missing`,
 and nothing is written.
 
@@ -134,6 +136,30 @@ Adds a line-by-line explanation to one lines group only: the highlighted section
 
 Only that group's pieces are explained, so one request is one model call for a section of up to 40 lines. The other sections keep their details. The result is a `result` event with `task: "explain_detail_section"`, with the same fields as `explain_detail`. If the explanation has no section with exactly that target, the request fails with `explanation_missing` and no model call is made.
 
+### `explain` with task `modify_diagram`
+
+Changes one diagram of an explanation, as the reader asks, and records the question in the
+explanation.
+
+- `task`: `"modify_diagram"`. `question` (required, at most 2000 characters) is the change asked for.
+  `diagram` (required) is the diagram's file name, such as `checkout-url.mmd`. It must match
+  `[A-Za-z0-9][A-Za-z0-9-]*\.mmd`, so it names a file in the explanation's folder and nothing else.
+- `explanation_key`: required. `target` may be any lines of the file: the engine uses the section
+  whose question or answer links to the diagram. `view`: use an id of its own, for example
+  `"<file>#change-<id>"`, so the request does not supersede the explanation.
+- The request fails with `explanation_missing` when the explanation is not cached, when no section
+  links to the diagram, or when the diagram file is missing. Nothing is written in those cases.
+- Claude is asked with the current diagram (its jump lines are taken out), its code links, and the
+  question. It answers with `answer` and `diagrams`, as for a follow-up question.
+- If the answer gives one valid diagram, its links are checked as for any diagram, and the file is
+  rewritten in place under the same name. The file it replaces is kept beside it as
+  `<name>.previous.mmd`. If the answer gives no valid diagram, the file is left as it was.
+- Either way, the question and its answer are added under the section. A changed diagram is linked
+  from the answer as `Diagram: [[file:NAME.mmd][TITLE]]`, like a new diagram.
+- The result is a `result` event with `task: "modify_diagram"`, carrying `question`, `answer`,
+  `target` (the section), `document`, `sections`, `diagrams` (as `{file, title}`, empty when the
+  file was not changed), `cache_path`, and the usual session and cost fields.
+
 ### `cancel`
 ```json
 {"type": "cancel", "id": "r-42"}
@@ -151,7 +177,7 @@ Reply: `session_reset`. Forgets the Claude session for that project.
 ```json
 {"type": "clear_cache"}
 ```
-Reply: `cache_cleared` with `removed` (count of deleted entries).
+Reply: `cache_cleared` with `removed`, the number of files deleted: explanations, diagram files and entries of earlier layouts.
 
 ### `status`
 ```json
@@ -318,6 +344,51 @@ Files are stored under `cache/<project folder>/<file path in the project>/`, as
 `<scope>-<language>-<8 key chars>.org`, where the scope is `whole-file` or `lines-A-B`.
 A lookup finds the file by its name, then checks the `#+KEY:` line. Entries written in
 earlier layouts (JSON, or hash-named folders) are never read. `clear_cache` removes them.
+
+### Diagrams in answers
+
+A follow-up answer may come with Mermaid diagrams. Each one is stored as a file in the same
+folder as the explanation, and the answer links to it. The document holds the link, never the
+diagram:
+
+- The answer's body ends with one line per diagram:
+  `Diagram: [[file:NAME.mmd][TITLE]]`. Square brackets are removed from TITLE, which is at most
+  120 characters.
+- `NAME` is made of letters, digits and hyphens, at most 40 characters, with a `.mmd` suffix.
+  A name that is already in the folder gets `-2`, `-3` and so on, after its first 40 characters.
+- The result's `diagrams` lists the answer's files as `{file, title}`, at most three.
+- A diagram is kept only when its source starts with a known Mermaid type (`sequenceDiagram`,
+  `flowchart`, `graph`, `classDiagram`, `stateDiagram`, `erDiagram` and so on, after any `%%`
+  lines). A code fence around the source is removed. Anything else is dropped, and the answer
+  is kept without a link to it.
+- A diagram may have `links`, at most 30. Each link is `{element, file, line, symbol, number}`: an element
+  of the diagram (a participant's display name or alias, a message's text, or a flowchart node id),
+  the file relative to the project root, the line counted from 1, and an identifier that must be
+  written on that line. The engine keeps a link only when the element is in the Mermaid source (as
+  a whole word, for an identifier), the file is inside the project root after `realpath`, and the
+  line holds the symbol. A file over 2 MB is not read, so its links are dropped.
+- The kept links are written after the Mermaid source, one comment line each, for example
+  `%% jump {"element":"Caller","file":"lisp/sample.el","line":1}`. Mermaid ignores comment lines,
+  so the diagram is drawn as it was. The symbol is checked but not written. The number is written.
+- The `number` is the number that the diagram shows in the element's label, as `[number]`, on the
+  same line as the element. It is from 1 to 99, and each number is used by one link in a diagram.
+  The reader types it to open the link's code. Links that share a number share their file and
+  line, because a number names one place in the code. The element is stored without its number.
+- Every arrow into a linked participant gets a link. When the answer gave the arrow none of its
+  own, the engine links it to the line of the participant it goes into, with that participant's
+  number, and marks the jump line `"approximate":true`. The arrow's label in the Mermaid source
+  takes that number. The engine checks links before this step, so only checked links are used.
+- A number in a label that no link uses is taken off the label, so the diagram shows only numbers
+  that open something.
+- If the answer cannot be stored, the diagram files written for it are removed.
+- A diagram file is removed when the explanation no longer links to it: when its question is
+  deleted, when its section is refreshed, or when the explanation is regenerated. Other diagram
+  files are kept.
+
+The Emacs client renders a diagram from its file when the reader asks, with the Mermaid CLI, and
+renders it again as SVG for the positions of its parts. A click on a part opens its linked file
+at the linked line, which may be another file of the project. The engine does not render a
+diagram, and it does not check its syntax.
 
 ## Lifecycle notes for the frontend
 

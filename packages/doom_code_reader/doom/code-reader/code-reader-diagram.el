@@ -1,0 +1,1098 @@
+;;; code-reader-diagram.el --- Show the Mermaid diagram an answer links to -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; An answer to a question can come with a Mermaid diagram.  The engine stores the
+;; diagram as a file beside the explanation, and the explanation keeps an Org link:
+;;
+;;   Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]
+;;
+;; v on that line renders the file with mmdc (@mermaid-js/mermaid-cli) and shows the
+;; picture in the explanation pane, with a key table under it.  + and - zoom, and
+;; h, j, k and l move the picture when it is larger than the pane.  q goes back to
+;; the explanation.  The explanation buffer is not rebuilt, so its folds and cursor
+;; stay.  e opens the Mermaid source, for example after a render error.
+;;
+;; Clicking a part of the picture opens the code behind it.  The engine writes code
+;; links into the .mmd file as `%% jump' comment lines, which Mermaid ignores.  Emacs
+;; renders the diagram as SVG as well, and reads the positions of its participants,
+;; messages and flowchart nodes from that SVG.  A click is matched with the nearest
+;; element, and the window left of the picture shows the file at the linked line,
+;; which may be another project file.
+;;
+;; The picture goes to the render folder under the state directory, never beside the
+;; explanation: the engine is the only writer there.  The render runs in a process, so
+;; Emacs does not wait for it.  A picture is named by a hash of its source, so it is
+;; rendered once and reused.
+
+;;; Code:
+
+(require 'seq)
+(require 'subr-x)
+(require 'json)
+(require 'code-reader-session)
+(require 'code-reader-ui)
+(require 'code-reader-guide)
+
+;; Defined by code-reader.el, which loads this file after its own settings.
+(defvar code-reader-state-directory)
+
+(declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
+(declare-function evil-set-initial-state "evil-core" (mode state))
+(declare-function evil-motion-state "evil-states" ())
+
+(defcustom code-reader-mermaid-command "mmdc"
+  "The Mermaid CLI that renders a diagram, from @mermaid-js/mermaid-cli.
+A bare name is looked up in `exec-path'.  A full path works too."
+  :type 'string
+  :group 'code-reader)
+
+(defcustom code-reader-mermaid-args '("-b" "white")
+  "Extra arguments for the Mermaid CLI, after its input and output options.
+The default gives a white background.  The scale is set by
+`code-reader-diagram-scale'."
+  :type '(repeat string)
+  :group 'code-reader)
+
+(defcustom code-reader-diagram-scale 2
+  "Scale of a rendered picture at zoom 1, passed to the Mermaid CLI as -s.
+A zoomed picture is drawn again at a higher scale, so that it stays sharp."
+  :type 'integer
+  :group 'code-reader)
+
+(defcustom code-reader-diagram-max-pixels 16000000
+  "Most pixels that a picture may have when it is drawn sharper for zoom.
+It keeps a large diagram from using too much memory when it is zoomed in."
+  :type 'integer
+  :group 'code-reader)
+
+(defconst code-reader-diagram--link-regexp
+  "\\[\\[file:\\([^]\n]+\\)\\]\\(?:\\[\\([^]\n]*\\)\\]\\)?\\]"
+  "Match an Org file link.
+Group 1 is the file, and group 2 the description when there is one.")
+
+(defconst code-reader-diagram--file-regexp
+  "\\`[A-Za-z0-9][A-Za-z0-9-]*\\.mmd\\'"
+  "A diagram file name as the engine makes it.
+It has no folder part, so it stays in the explanation's folder.")
+
+(defconst code-reader-diagram-zoom-step 1.25
+  "Each + or - multiplies the zoom by this factor.")
+
+(defconst code-reader-diagram-zoom-min 0.2
+  "The smallest zoom: a fifth of the size that fits the pane.")
+
+(defconst code-reader-diagram-zoom-max 8.0
+  "The largest zoom, eight times the size that fits the pane.")
+
+(defconst code-reader-diagram-pan-columns 8
+  "Columns that h and l move the picture by.")
+
+(defconst code-reader-diagram-pan-pixels 40
+  "Pixels that j and k move the picture by.")
+
+(defconst code-reader-diagram-hit-tolerance 6
+  "How far, in pixels, a click may be from a diagram element and still hit it.")
+
+(defconst code-reader-diagram-guide-rows
+  '((("q" . "quit the diagram") . ("+" . "zoom in"))
+    (("-" . "zoom out") . ("h j k l" . "move the picture"))
+    (("click" . "open the code behind it") . ("e" . "open the Mermaid source"))
+    (("0-9" . "type the number of a part") . ("RET" . "open the code of that number"))
+    (("a" . "ask to change the diagram") . ("DEL" . "take back a digit")))
+  "Rows of the key table under a diagram.  Each cell is (KEY . TEXT), or nil.")
+
+(defvar-local code-reader-diagram--view nil
+  "The view whose explanation the diagram belongs to.")
+
+(defvar-local code-reader-diagram--source nil
+  "The Mermaid source file that the diagram in this buffer was made from.")
+
+(defvar-local code-reader-diagram--return nil
+  "What `q' restores: the explanation buffer, its point and its window start.")
+
+(defvar-local code-reader-diagram--title nil
+  "The title of the diagram, from the answer's link.")
+
+(defvar-local code-reader-diagram--picture nil
+  "The rendered picture file, or nil when the render failed.")
+
+(defvar-local code-reader-diagram--zoom 1.0
+  "Zoom of the picture: 1.0 fits its width to the pane, larger is bigger.")
+
+(defvar-local code-reader-diagram--size nil
+  "Pixel size (WIDTH . HEIGHT) of the picture as it is drawn, or nil when unknown.")
+
+(defvar-local code-reader-diagram--scale nil
+  "The render scale of the picture on screen.")
+
+(defvar-local code-reader-diagram--logical nil
+  "Size (WIDTH . HEIGHT) of the diagram at scale 1, in pixels, or nil when unknown.")
+
+(defvar-local code-reader-diagram--pending nil
+  "The render scale of a sharper picture that is being drawn, or nil.")
+
+(defvar-local code-reader-diagram--keys-window nil
+  "The window under the picture that shows the key table, when it is shown.")
+
+(defvar-local code-reader-diagram--map nil
+  "The click map of this diagram: its viewBox, and the shapes of each code link.")
+
+(defvar-local code-reader-diagram--map-error nil
+  "Why this diagram has no click map, or nil.")
+
+(defvar-local code-reader-diagram--links nil
+  "The code links of this diagram, as plists with their :number.")
+
+(defvar-local code-reader-diagram--typed ""
+  "The digits typed so far, for the number of the link to open.")
+
+(defun code-reader-diagram-link-on-line ()
+  "Return (FILE . TITLE) for the first diagram link on the current line, or nil.
+TITLE is the link's description, or FILE when the link has none."
+  (save-excursion
+    (let ((line-end (line-end-position))
+          found)
+      (beginning-of-line)
+      (while (and (not found)
+                  (re-search-forward code-reader-diagram--link-regexp line-end t))
+        (let ((file (match-string-no-properties 1))
+              (title (match-string-no-properties 2)))
+          (when (string-match-p code-reader-diagram--file-regexp file)
+            (setq found (cons file (or title file))))))
+      found)))
+
+(defun code-reader-diagram--source-file (view file)
+  "Return the full name of the diagram FILE stored beside VIEW's explanation.
+Signal a user error when the explanation is not saved or the file is gone."
+  (let ((cache (code-reader-view-cache-path view)))
+    (unless cache
+      (user-error "Code Reader: this explanation is not saved, so its diagrams are not either"))
+    (let ((path (expand-file-name file (file-name-directory cache))))
+      (unless (file-exists-p path)
+        (user-error "Code Reader: the diagram file %s is missing" file))
+      path)))
+
+(defun code-reader-diagram--render-directory ()
+  "Return the folder where rendered pictures are kept."
+  (expand-file-name "render" (expand-file-name code-reader-state-directory)))
+
+(defun code-reader-diagram--render-file (source scale)
+  "Return the picture file that the Mermaid file SOURCE renders to at SCALE.
+The name is a hash of the source, the scale and the render arguments, so an
+edited diagram, a new scale or new arguments get a new picture."
+  (let* ((content (with-temp-buffer
+                    (set-buffer-multibyte nil)
+                    (insert-file-contents-literally source)
+                    (buffer-string)))
+         (digest (secure-hash 'sha256 (concat (format "%S" (list code-reader-mermaid-args scale))
+                                              "\n" content))))
+    (expand-file-name (concat (substring digest 0 32) ".png")
+                      (code-reader-diagram--render-directory))))
+
+(defun code-reader-diagram--svg-file (source)
+  "Return the SVG file that the Mermaid file SOURCE renders to.
+The name is a hash of the source, so an edited diagram gets a new file."
+  (let* ((content (with-temp-buffer
+                    (set-buffer-multibyte nil)
+                    (insert-file-contents-literally source)
+                    (buffer-string)))
+         (digest (secure-hash 'sha256 (concat "svg\n" content))))
+    (expand-file-name (concat (substring digest 0 32) ".svg")
+                      (code-reader-diagram--render-directory))))
+
+(defun code-reader-diagram--finish (process partial picture output callback)
+  "Handle the end of the render PROCESS.
+On success PARTIAL, the file the CLI wrote, becomes PICTURE.
+On failure CALLBACK gets the CLI's message from OUTPUT."
+  (when (memq (process-status process) '(exit signal))
+    (let ((ok (and (eq (process-status process) 'exit)
+                   (zerop (process-exit-status process))
+                   (file-exists-p partial)))
+          (text (with-current-buffer output (string-trim (buffer-string)))))
+      (kill-buffer output)
+      (if ok
+          (progn
+            (rename-file partial picture t)
+            (funcall callback picture nil))
+        (when (file-exists-p partial)
+          (delete-file partial))
+        (funcall callback nil (if (string-empty-p text)
+                                  "The Mermaid CLI failed without a message."
+                                text))))))
+
+(defun code-reader-diagram--run (source picture extra-args callback)
+  "Run the Mermaid CLI on SOURCE to make PICTURE, then call CALLBACK.
+The extension of PICTURE, .png or .svg, tells the CLI what to write.  EXTRA-ARGS
+go after the input and output options.  CALLBACK gets PICTURE and ERROR-TEXT, as
+for `code-reader-diagram--render'.  A file made before is reused."
+  (if (file-exists-p picture)
+      (funcall callback picture nil)
+    (let ((command (executable-find code-reader-mermaid-command)))
+      (unless command
+        (user-error "Code Reader: %s was not found; install @mermaid-js/mermaid-cli (see the guide)"
+                    code-reader-mermaid-command))
+      (make-directory (file-name-directory picture) t)
+      (let* ((partial (concat (make-temp-name (expand-file-name "tmp-" (file-name-directory picture)))
+                              (file-name-extension picture t)))
+             (output (generate-new-buffer " *code-reader-mermaid*")))
+        (make-process
+         :name "code-reader-mermaid"
+         :buffer output
+         :connection-type 'pipe
+         :noquery t
+         :command (append (list command "-i" source "-o" partial) extra-args)
+         :sentinel (lambda (process _event)
+                     (code-reader-diagram--finish process partial picture output callback)))))))
+
+(defun code-reader-diagram--render (source scale callback)
+  "Render the Mermaid file SOURCE at SCALE, then call CALLBACK.
+CALLBACK gets PICTURE and ERROR-TEXT.  On success PICTURE is the file and
+ERROR-TEXT is nil.  On failure PICTURE is nil and ERROR-TEXT says what the
+Mermaid CLI printed.  A picture rendered before is reused without a process."
+  (code-reader-diagram--run source (code-reader-diagram--render-file source scale)
+                            (append (list "-s" (number-to-string scale)) code-reader-mermaid-args)
+                            callback))
+
+(defun code-reader-diagram--render-svg (source callback)
+  "Render the Mermaid file SOURCE as SVG.  CALLBACK gets SVG and ERROR-TEXT.
+The SVG gives the positions of the diagram's parts, for clicks."
+  (code-reader-diagram--run source (code-reader-diagram--svg-file source) nil callback))
+
+(defun code-reader-diagram--buffer (view)
+  "Return VIEW's diagram buffer, made in `code-reader-diagram-mode' when needed."
+  (let ((buffer (get-buffer-create
+                 (format "*code-reader diagram: %s*"
+                         (file-name-nondirectory (code-reader-view-file view))))))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'code-reader-diagram-mode)
+        (code-reader-diagram-mode))
+      (setq code-reader-diagram--view view))
+    buffer))
+
+;;; Picture: drawing, zoom and pan
+
+(defun code-reader-diagram--picture-size (picture)
+  "Return the pixel size (WIDTH . HEIGHT) of PICTURE.
+Return nil when Emacs cannot read the picture."
+  (condition-case nil
+      (let ((size (image-size (create-image picture 'png nil) t)))
+        (when (and (> (car size) 0) (> (cdr size) 0))
+          (cons (round (car size)) (round (cdr size)))))
+    (error nil)))
+
+(defun code-reader-diagram--logical-size (picture scale)
+  "Return the size (WIDTH . HEIGHT) that PICTURE shows at scale 1, or nil.
+PICTURE was rendered at SCALE, so its pixel size is divided by SCALE."
+  (let ((native (code-reader-diagram--picture-size picture)))
+    (when native
+      (cons (/ (float (car native)) scale) (/ (float (cdr native)) scale)))))
+
+(defun code-reader-diagram--redraw (buffer window)
+  "Draw BUFFER's picture at its zoom, for WINDOW's width, from the top left.
+The drawn size is kept in `code-reader-diagram--size', for panning.  It does
+not depend on the scale of the picture, so a sharper picture keeps the view."
+  (with-current-buffer buffer
+    (let* ((inhibit-read-only t)
+           (logical code-reader-diagram--logical)
+           (fit (if (window-live-p window) (window-body-width window t) 800)))
+      (erase-buffer)
+      (if logical
+          (let* ((base (min (car logical) fit))
+                 (width (max 1 (round (* base code-reader-diagram--zoom))))
+                 (height (max 1 (round (* (cdr logical) (/ (float width) (car logical)))))))
+            (insert-image (create-image code-reader-diagram--picture 'png nil
+                                        :width width :height height)
+                          code-reader-diagram--title)
+            (setq code-reader-diagram--size (cons width height)))
+        ;; Emacs cannot read the size, so the picture is fitted and cannot be panned.
+        (insert-image (create-image code-reader-diagram--picture 'png nil :max-width fit)
+                      code-reader-diagram--title)
+        (setq code-reader-diagram--size nil))
+      (goto-char (point-min)))))
+
+(defun code-reader-diagram--wanted-scale ()
+  "Return the render scale that the current zoom needs, within the pixel limit.
+The scale grows with the zoom, so that a zoomed picture is not enlarged on
+screen.  A large diagram gets a smaller scale, so that its picture stays within
+`code-reader-diagram-max-pixels'.  The scale is never below the base scale."
+  (let* ((wanted (max code-reader-diagram-scale
+                      (ceiling (* code-reader-diagram-scale code-reader-diagram--zoom))))
+         (logical code-reader-diagram--logical)
+         (limit (if logical
+                    (floor (sqrt (/ (float code-reader-diagram-max-pixels)
+                                    (max 1.0 (* (car logical) (cdr logical))))))
+                  wanted)))
+    (max code-reader-diagram-scale (min wanted limit))))
+
+(defun code-reader-diagram--sharpen ()
+  "Render this diagram at the scale the zoom needs, when that is sharper than now.
+The render runs in the background.  The current picture stays on screen until
+the sharper one is ready, and the view keeps its place when it is swapped in."
+  (let* ((buffer (current-buffer))
+         (source code-reader-diagram--source)
+         (scale (code-reader-diagram--wanted-scale)))
+    (when (and code-reader-diagram--picture
+               code-reader-diagram--logical
+               source
+               (file-exists-p source)
+               (> scale code-reader-diagram--scale)
+               (not (eql scale code-reader-diagram--pending)))
+      (setq code-reader-diagram--pending scale)
+      (code-reader-diagram--render
+       source scale
+       (lambda (picture _error-text)
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (when (eql code-reader-diagram--pending scale)
+               (setq code-reader-diagram--pending nil))
+             ;; Only the diagram that asked may replace the picture on screen.
+             (when (and picture
+                        (equal source code-reader-diagram--source)
+                        (> scale code-reader-diagram--scale))
+               (setq code-reader-diagram--picture picture
+                     code-reader-diagram--scale scale)
+               (let ((window (get-buffer-window buffer)))
+                 (when window
+                   (code-reader-diagram--redraw buffer window)))))))))))
+
+(defun code-reader-diagram--reset-scroll (window)
+  "Put WINDOW's picture back at its top left."
+  (when (window-live-p window)
+    (set-window-hscroll window 0)
+    (set-window-vscroll window 0 t)))
+
+(defun code-reader-diagram--update-header ()
+  "Show the title, the zoom, and any number being typed, in the header line."
+  (setq header-line-format
+        (concat " " (replace-regexp-in-string "%" "%%" (or code-reader-diagram--title ""))
+                (if code-reader-diagram--picture
+                    (format "    zoom %d%%" (round (* 100 code-reader-diagram--zoom)))
+                  "")
+                (if (string-empty-p code-reader-diagram--typed)
+                    ""
+                  (format "    go to link %s_" code-reader-diagram--typed)))))
+
+(defun code-reader-diagram--zoom-by (factor)
+  "Multiply the zoom of this diagram by FACTOR, within the zoom limits."
+  (unless code-reader-diagram--picture
+    (user-error "Code Reader: there is no picture to zoom"))
+  (let ((window (or (get-buffer-window (current-buffer)) (selected-window))))
+    (setq code-reader-diagram--zoom
+          (min code-reader-diagram-zoom-max
+               (max code-reader-diagram-zoom-min (* code-reader-diagram--zoom factor))))
+    (code-reader-diagram--redraw (current-buffer) window)
+    (code-reader-diagram--reset-scroll window)
+    (code-reader-diagram--update-header)
+    (code-reader-diagram--sharpen)))
+
+(defun code-reader-diagram-zoom-in ()
+  "Make the picture larger."
+  (interactive)
+  (code-reader-diagram--zoom-by code-reader-diagram-zoom-step))
+
+(defun code-reader-diagram-zoom-out ()
+  "Make the picture smaller."
+  (interactive)
+  (code-reader-diagram--zoom-by (/ 1.0 code-reader-diagram-zoom-step)))
+
+(defun code-reader-diagram--pan (columns pixels)
+  "Move the view of the picture by COLUMNS to the right and PIXELS down.
+The view stops at the picture's edges, and a picture that fits does not move."
+  (let ((window (selected-window))
+        (size code-reader-diagram--size))
+    (when (and size (eq (window-buffer window) (current-buffer)))
+      (let ((max-hscroll (ceiling (max 0 (- (car size) (window-body-width window t)))
+                                  (frame-char-width (window-frame window))))
+            (max-vscroll (max 0 (- (cdr size) (window-body-height window t)))))
+        (set-window-hscroll window (min max-hscroll (max 0 (+ (window-hscroll window) columns))))
+        (set-window-vscroll window (min max-vscroll (max 0 (+ (window-vscroll window t) pixels))) t)))))
+
+(defun code-reader-diagram-pan-left ()
+  "Move the view of the picture to the left."
+  (interactive)
+  (code-reader-diagram--pan (- code-reader-diagram-pan-columns) 0))
+
+(defun code-reader-diagram-pan-right ()
+  "Move the view of the picture to the right."
+  (interactive)
+  (code-reader-diagram--pan code-reader-diagram-pan-columns 0))
+
+(defun code-reader-diagram-pan-up ()
+  "Move the view of the picture up, so the top of the picture comes into view."
+  (interactive)
+  (code-reader-diagram--pan 0 (- code-reader-diagram-pan-pixels)))
+
+(defun code-reader-diagram-pan-down ()
+  "Move the view of the picture down, so the bottom of the picture comes into view."
+  (interactive)
+  (code-reader-diagram--pan 0 code-reader-diagram-pan-pixels))
+
+;;; Code links: the jump lines in the Mermaid file
+
+(defun code-reader-diagram--normal (text)
+  "Return TEXT with each run of whitespace made one space, for comparing labels."
+  (string-trim (replace-regexp-in-string "[ \t\n\r]+" " " (or text ""))))
+
+(defun code-reader-diagram--label (text)
+  "Return the label TEXT without the number in front of it.
+The label \"[3] Caller\" becomes \"Caller\".  The number is what the reader types."
+  (replace-regexp-in-string "\\`\\[[0-9]+\\] *" "" (code-reader-diagram--normal text)))
+
+(defun code-reader-diagram--links (source)
+  "Return the code links of the Mermaid file SOURCE, as plists.
+Each link is (:element TEXT :file FILE :line LINE :number NUMBER).
+The links are the `%% jump' comment lines that the engine wrote.  A malformed
+line is ignored."
+  (let (links)
+    (with-temp-buffer
+      (insert-file-contents source)
+      (goto-char (point-min))
+      (while (re-search-forward "^%% jump \\({.*}\\)$" nil t)
+        (let ((link (condition-case nil
+                        (json-parse-string (match-string 1) :object-type 'plist
+                                           :null-object nil :false-object nil)
+                      (error nil))))
+          (when (and (stringp (plist-get link :element))
+                     (stringp (plist-get link :file))
+                     (integerp (plist-get link :line)))
+            (push (list :element (code-reader-diagram--normal (plist-get link :element))
+                        :file (plist-get link :file)
+                        :line (plist-get link :line)
+                        :number (let ((number (plist-get link :number)))
+                                  (and (integerp number) number))
+                        :approximate (eq (plist-get link :approximate) t))
+                  links)))))
+    (nreverse links)))
+
+;;; Code links: positions of the parts, from the SVG
+
+(defun code-reader-diagram--svg-root (svg-file)
+  "Return the root element of the SVG file SVG-FILE, as libxml parses it."
+  (unless (libxml-available-p)
+    (error "this Emacs cannot read SVG, because it was built without libxml"))
+  (let ((text (with-temp-buffer
+                (insert-file-contents svg-file)
+                (buffer-string))))
+    ;; Mermaid's labels are HTML, so they can hold &nbsp; and void tags such as <br>,
+    ;; which XML does not know.  Both are made into XML here.
+    (setq text (replace-regexp-in-string "&nbsp;" "&#160;" text t t))
+    (setq text (replace-regexp-in-string "<\\(br\\|hr\\|wbr\\)\\([^>/]*\\)>" "<\\1\\2/>" text t))
+    (with-temp-buffer
+      (insert text)
+      (let ((parsed (libxml-parse-xml-region (point-min) (point-max))))
+        (if (and (consp parsed) (symbolp (car parsed)))
+            parsed
+          (car parsed))))))
+
+(defun code-reader-diagram--attr (node name)
+  "Return the value of attribute NAME (a symbol) of the SVG element NODE, or nil."
+  (cdr (assq name (nth 1 node))))
+
+(defun code-reader-diagram--number (value)
+  "Return VALUE, an SVG attribute, as a number; a missing value is 0."
+  (if (stringp value) (string-to-number value) 0))
+
+(defun code-reader-diagram--numbers (text)
+  "Return the numbers in TEXT, in order."
+  (let (numbers (start 0))
+    (while (and (stringp text)
+                (string-match "[-+]?[0-9]*\\.?[0-9]+\\(?:[eE][-+]?[0-9]+\\)?" text start))
+      (push (string-to-number (match-string 0 text)) numbers)
+      (setq start (match-end 0)))
+    (nreverse numbers)))
+
+(defun code-reader-diagram--translate (node)
+  "Return (DX . DY) from NODE's translate(), or (0 . 0) when it has none."
+  (let ((transform (code-reader-diagram--attr node 'transform)))
+    (if (and (stringp transform)
+             (string-match "translate(\\s-*\\([-+0-9.eE]+\\)\\(?:[ ,]+\\([-+0-9.eE]+\\)\\)?" transform))
+        (let ((dx (string-to-number (match-string 1 transform)))
+              (dy (if (match-string 2 transform) (string-to-number (match-string 2 transform)) 0)))
+          (cons dx dy))
+      (cons 0 0))))
+
+(defun code-reader-diagram--text-of (node)
+  "Return the text inside NODE, its strings joined in order."
+  (mapconcat (lambda (child)
+               (cond ((stringp child) child)
+                     ((consp child) (code-reader-diagram--text-of child))
+                     (t "")))
+             (cddr node) ""))
+
+(defun code-reader-diagram--pairs (dx dy numbers)
+  "Return the points (X . Y) made by NUMBERS taken in pairs, moved by (DX, DY)."
+  (let (points)
+    (while (cdr numbers)
+      (push (cons (+ dx (car numbers)) (+ dy (cadr numbers))) points)
+      (setq numbers (cddr numbers)))
+    (nreverse points)))
+
+(defun code-reader-diagram--points (node dx dy)
+  "Return the points (X . Y) that the drawing NODE covers, moved by (DX, DY).
+Shapes are measured from their attributes.  A path is read as its numbers in
+pairs.  That is exact for straight-edged shapes, and close for rounded ones."
+  (when (consp node)
+    (let* ((offset (code-reader-diagram--translate node))
+           (ox (+ dx (car offset)))
+           (oy (+ dy (cdr offset)))
+           (num (lambda (name) (code-reader-diagram--number (code-reader-diagram--attr node name))))
+           (own
+            (pcase (car node)
+              ('rect (let ((x (+ ox (funcall num 'x))) (y (+ oy (funcall num 'y)))
+                           (w (funcall num 'width)) (h (funcall num 'height)))
+                       (list (cons x y) (cons (+ x w) y) (cons x (+ y h)) (cons (+ x w) (+ y h)))))
+              ('foreignObject
+               (let ((x (+ ox (funcall num 'x))) (y (+ oy (funcall num 'y)))
+                     (w (funcall num 'width)) (h (funcall num 'height)))
+                 (list (cons x y) (cons (+ x w) (+ y h)))))
+              ('circle (let ((cx (+ ox (funcall num 'cx))) (cy (+ oy (funcall num 'cy)))
+                             (r (funcall num 'r)))
+                         (list (cons (- cx r) (- cy r)) (cons (+ cx r) (+ cy r)))))
+              ('ellipse (let ((cx (+ ox (funcall num 'cx))) (cy (+ oy (funcall num 'cy)))
+                              (rx (funcall num 'rx)) (ry (funcall num 'ry)))
+                          (list (cons (- cx rx) (- cy ry)) (cons (+ cx rx) (+ cy ry)))))
+              ('line (list (cons (+ ox (funcall num 'x1)) (+ oy (funcall num 'y1)))
+                           (cons (+ ox (funcall num 'x2)) (+ oy (funcall num 'y2)))))
+              ('polygon (code-reader-diagram--pairs
+                         ox oy (code-reader-diagram--numbers (code-reader-diagram--attr node 'points))))
+              ('path (code-reader-diagram--pairs
+                      ox oy (code-reader-diagram--numbers (code-reader-diagram--attr node 'd))))
+              (_ nil))))
+      (apply #'append own
+             (mapcar (lambda (child) (code-reader-diagram--points child ox oy))
+                     (cddr node))))))
+
+(defun code-reader-diagram--box (points)
+  "Return the box (X0 Y0 X1 Y1) that holds POINTS, or nil when there are none."
+  (when points
+    (let ((xs (mapcar #'car points))
+          (ys (mapcar #'cdr points)))
+      (list (apply #'min xs) (apply #'min ys) (apply #'max xs) (apply #'max ys)))))
+
+(defun code-reader-diagram--entries (node dx dy)
+  "Return the entries that the SVG element NODE holds, moved by (DX, DY).
+An entry is (rect X0 Y0 X1 Y1) for a rectangle, (line X1 Y1 X2 Y2) for a message
+line, (text X Y CLASS STRING) for text, or (node ID X0 Y0 X1 Y1) for a
+flowchart node."
+  (when (consp node)
+    ;; The id is read before any other match, because later matches replace the match data.
+    (let* ((id (code-reader-diagram--attr node 'id))
+           (node-id (and (stringp id)
+                         (string-match "flowchart-\\(.+\\)-[0-9]+\\'" id)
+                         (match-string 1 id)))
+           (offset (code-reader-diagram--translate node))
+           (ox (+ dx (car offset)))
+           (oy (+ dy (cdr offset)))
+           (num (lambda (name) (code-reader-diagram--number (code-reader-diagram--attr node name))))
+           (own
+            (pcase (car node)
+              ('rect (let ((x (+ ox (funcall num 'x))) (y (+ oy (funcall num 'y))))
+                       (list (list 'rect x y
+                                   (+ x (funcall num 'width)) (+ y (funcall num 'height))))))
+              ('line (let ((class (or (code-reader-diagram--attr node 'class) "")))
+                       (when (string-match-p "messageLine" class)
+                         (list (list 'line
+                                     (+ ox (funcall num 'x1)) (+ oy (funcall num 'y1))
+                                     (+ ox (funcall num 'x2)) (+ oy (funcall num 'y2)))))))
+              ('text (list (list 'text (+ ox (funcall num 'x)) (+ oy (funcall num 'y))
+                                 (or (code-reader-diagram--attr node 'class) "")
+                                 (code-reader-diagram--text-of node))))
+              ('g (when node-id
+                    (let ((box (code-reader-diagram--box (code-reader-diagram--points node dx dy))))
+                      (when box
+                        (list (cons 'node (cons node-id box)))))))
+              (_ nil))))
+      (apply #'append own
+             (mapcar (lambda (child) (code-reader-diagram--entries child ox oy))
+                     (cddr node))))))
+
+(defun code-reader-diagram--box-distance (x0 y0 x1 y1 x y)
+  "Return the distance from (X, Y) to the box X0 Y0 X1 Y1, or 0 inside it."
+  (let ((dx (max 0 (- x0 x) (- x x1)))
+        (dy (max 0 (- y0 y) (- y y1))))
+    (sqrt (+ (* dx dx) (* dy dy)))))
+
+(defun code-reader-diagram--actor-shapes (x y rects)
+  "Return the boxes of the participant rectangles that hold the label at (X, Y).
+When no rectangle holds the label, the nearest one within 40 units is used."
+  (let* ((scored (mapcar (lambda (rect)
+                           (cons (apply #'code-reader-diagram--box-distance
+                                        (append (cdr rect) (list x y)))
+                                 rect))
+                         rects))
+         (inside (seq-filter (lambda (entry) (zerop (car entry))) scored)))
+    (if inside
+        (mapcar (lambda (entry) (cons 'box (cddr entry))) inside)
+      (let ((nearest (car (sort (copy-sequence scored) (lambda (a b) (< (car a) (car b)))))))
+        (when (and nearest (<= (car nearest) 40))
+          (list (cons 'box (cddr nearest))))))))
+
+(defun code-reader-diagram--message-shape (x y text lines)
+  "Return the box of the message whose label is at (X, Y), or nil.
+The box holds the label and the arrow nearest to it, among LINES, which are
+message lines (line X1 Y1 X2 Y2).  TEXT is the label, to size the box."
+  (let (best)
+    (dolist (line lines)
+      (let ((distance (abs (- (/ (+ (nth 2 line) (nth 4 line)) 2.0) y))))
+        (when (and (<= distance 40) (or (null best) (< distance (car best))))
+          (setq best (cons distance line)))))
+    (when best
+      (let* ((line (cdr best))
+             (ly (/ (+ (nth 2 line) (nth 4 line)) 2.0))
+             (x0 (min (nth 1 line) (nth 3 line) x))
+             (x1 (max (nth 1 line) (nth 3 line) (+ x (* 7 (length text)))))
+             (y0 (- (min y ly) 14))
+             (y1 (+ (max y ly) 6)))
+        (list 'box x0 y0 x1 y1)))))
+
+(defun code-reader-diagram--link-shapes (entries element)
+  "Return the shapes, as (box X0 Y0 X1 Y1), of the part ELEMENT in ENTRIES."
+  (let ((rects (seq-filter (lambda (entry) (eq (car entry) 'rect)) entries))
+        (lines (seq-filter (lambda (entry) (eq (car entry) 'line)) entries))
+        shapes)
+    (dolist (entry entries)
+      (pcase (car entry)
+        ('node (when (equal (nth 1 entry) element)
+                 (push (cons 'box (nthcdr 2 entry)) shapes)))
+        ('text (when (equal (code-reader-diagram--label (nth 4 entry)) element)
+                 (let ((x (nth 1 entry)) (y (nth 2 entry)) (class (nth 3 entry)))
+                   (cond ((string-match-p "\\bactor\\b" class)
+                          (setq shapes (append (reverse (code-reader-diagram--actor-shapes x y rects))
+                                               shapes)))
+                         ((string-match-p "messageText" class)
+                          (let ((shape (code-reader-diagram--message-shape x y element lines)))
+                            (when shape
+                              (push shape shapes))))))))))
+    (nreverse shapes)))
+
+(defun code-reader-diagram--viewbox (root)
+  "Return (X Y WIDTH HEIGHT) from the viewBox of the SVG ROOT."
+  (let ((numbers (code-reader-diagram--numbers (code-reader-diagram--attr root 'viewBox))))
+    (unless (and (= (length numbers) 4) (> (nth 2 numbers) 0) (> (nth 3 numbers) 0))
+      (error "the diagram's SVG has no usable viewBox"))
+    numbers))
+
+(defun code-reader-diagram--build-map (svg-file links)
+  "Return the click map of the SVG file SVG-FILE for the code LINKS.
+The map is (:viewbox (X Y WIDTH HEIGHT) :hits ((LINK . SHAPES) ...)).
+A link whose element is not in the picture has no hit, and is left out."
+  (let* ((root (or (code-reader-diagram--svg-root svg-file)
+                   (error "the diagram's SVG could not be read")))
+         (viewbox (code-reader-diagram--viewbox root))
+         (entries (code-reader-diagram--entries root 0 0))
+         (hits (delq nil
+                     (mapcar (lambda (link)
+                               (let ((shapes (code-reader-diagram--link-shapes
+                                              entries (plist-get link :element))))
+                                 (and shapes (cons link shapes))))
+                             links))))
+    (list :viewbox viewbox :hits hits)))
+
+(defun code-reader-diagram--link-at (map x y width height)
+  "Return the code link whose part of the picture is under (X, Y), or nil.
+X and Y are pixels in the picture as it is drawn, which is WIDTH by HEIGHT.
+MAP is a click map from `code-reader-diagram--build-map'."
+  (let* ((viewbox (plist-get map :viewbox))
+         (vx (nth 0 viewbox))
+         (vy (nth 1 viewbox))
+         (sx (/ (float width) (nth 2 viewbox)))
+         (sy (/ (float height) (nth 3 viewbox)))
+         best best-distance)
+    (dolist (hit (plist-get map :hits))
+      (dolist (shape (cdr hit))
+        (let* ((distance (code-reader-diagram--box-distance
+                          (* (- (nth 1 shape) vx) sx) (* (- (nth 2 shape) vy) sy)
+                          (* (- (nth 3 shape) vx) sx) (* (- (nth 4 shape) vy) sy)
+                          x y)))
+          (when (and (<= distance code-reader-diagram-hit-tolerance)
+                     (or (null best-distance) (< distance best-distance)))
+            (setq best (car hit)
+                  best-distance distance)))))
+    best))
+
+(defun code-reader-diagram--load-map (view source)
+  "Keep the code links of the diagram in SOURCE for VIEW's diagram buffer, and make
+its click map in the background.  The map goes in only when that buffer still
+shows this diagram.  The links are kept at once, so their numbers work before
+the picture is measured."
+  (let ((buffer (code-reader-diagram--buffer view))
+        (links (code-reader-diagram--links source)))
+    (with-current-buffer buffer
+      (setq code-reader-diagram--links links
+            code-reader-diagram--map nil
+            code-reader-diagram--map-error nil))
+    (when links
+      (code-reader-diagram--render-svg
+       source
+       (lambda (svg error-text)
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (when (equal source code-reader-diagram--source)
+               (if svg
+                   (condition-case err
+                       (setq code-reader-diagram--map (code-reader-diagram--build-map svg links))
+                     (error (setq code-reader-diagram--map-error (error-message-string err))))
+                 (setq code-reader-diagram--map-error error-text))))))))))
+
+(defun code-reader-diagram--jump (view diagram-window file line element &optional approximate)
+  "Show FILE, a project file, at LINE in the window left of DIAGRAM-WINDOW.
+FILE is relative to VIEW's project root, or an absolute path.  The line is pulsed
+so that it can be seen.  ELEMENT names the part of the diagram that was clicked,
+for the message.
+The diagram keeps the focus, so the next click works without a key."
+  (let* ((path (expand-file-name file (code-reader-view-project-root view)))
+         (buffer (if (file-readable-p path)
+                     (find-file-noselect path)
+                   (user-error "Code Reader: %s is not readable" file)))
+         (target (or (window-in-direction 'left diagram-window)
+                     (split-window diagram-window nil 'left)))
+         (position (with-current-buffer buffer
+                     (save-excursion
+                       (goto-char (point-min))
+                       (forward-line (1- line))
+                       (point)))))
+    (set-window-buffer target buffer)
+    (set-window-point target position)
+    (with-selected-window target
+      (goto-char position)
+      (recenter)
+      (when (fboundp 'pulse-momentary-highlight-one-line)
+        (pulse-momentary-highlight-one-line position)))
+    (message "Code Reader: %s, line %d%s%s" file line
+             (if element (format " (%s)" element) "")
+             (if approximate " - approximate, the line of the class it goes into" ""))))
+
+(defun code-reader-diagram-jump-at (x y)
+  "Open the code behind the part of the picture at pixel (X, Y)."
+  (let ((map code-reader-diagram--map)
+        (size code-reader-diagram--size)
+        (view code-reader-diagram--view)
+        (window (or (get-buffer-window (current-buffer)) (selected-window))))
+    (cond ((null map)
+           (message "Code Reader: %s"
+                    (or code-reader-diagram--map-error
+                        "no code links yet, or this diagram has none")))
+          ((null size)
+           (message "Code Reader: the picture cannot be measured, so its code links are not available"))
+          (t
+           (let ((link (code-reader-diagram--link-at map x y (car size) (cdr size))))
+             (if link
+                 (code-reader-diagram--jump view window (plist-get link :file)
+                                            (plist-get link :line) (plist-get link :element)
+                                            (plist-get link :approximate))
+               (message "Code Reader: no code is linked to this part of the diagram")))))))
+
+(defun code-reader-diagram-click (event)
+  "Open the code behind the part of the picture that was clicked."
+  (interactive "e")
+  (let* ((position (event-start event))
+         (image (posn-image position))
+         (offset (posn-object-x-y position)))
+    (if (and image offset)
+        (code-reader-diagram-jump-at (car offset) (cdr offset))
+      (message "Code Reader: click on the picture to open its code"))))
+
+;;; Numbers: open a link by typing its number
+
+(defun code-reader-diagram--link-numbers ()
+  "Return the numbers of the code links of this diagram."
+  (delq nil (mapcar (lambda (link) (plist-get link :number)) code-reader-diagram--links)))
+
+(defun code-reader-diagram--link-numbered (number)
+  "Return the code link of this diagram that is numbered NUMBER, or nil."
+  (seq-find (lambda (link) (eql (plist-get link :number) number)) code-reader-diagram--links))
+
+(defun code-reader-diagram--open-link (link)
+  "Open the code of LINK, a code link of this diagram, from the diagram's window."
+  (code-reader-diagram--jump code-reader-diagram--view
+                             (or (get-buffer-window (current-buffer)) (selected-window))
+                             (plist-get link :file) (plist-get link :line)
+                             (plist-get link :element) (plist-get link :approximate)))
+
+(defun code-reader-diagram-type-digit ()
+  "Add the digit just typed to the number of the link to open.
+A link opens at once when no longer number starts with what is typed, so that 3
+opens straight away when there is no 30 to 39.  Otherwise RET opens the number
+typed.  A number that no link has starts the typing again."
+  (interactive)
+  (let* ((digit (number-to-string (- last-command-event ?0)))
+         (typed (if (>= (length code-reader-diagram--typed) 2)
+                    digit
+                  (concat code-reader-diagram--typed digit)))
+         (numbers (code-reader-diagram--link-numbers))
+         (number (string-to-number typed))
+         (exact (code-reader-diagram--link-numbered number))
+         (longer (seq-some (lambda (other)
+                             (and (> other number) (string-prefix-p typed (number-to-string other))))
+                           numbers)))
+    (cond ((and exact (not longer))
+           (setq code-reader-diagram--typed typed)
+           (code-reader-diagram-open-typed))
+          ((seq-some (lambda (other) (string-prefix-p typed (number-to-string other))) numbers)
+           (setq code-reader-diagram--typed typed)
+           (code-reader-diagram--update-header))
+          (t
+           (setq code-reader-diagram--typed "")
+           (code-reader-diagram--update-header)
+           (message "Code Reader: no link is numbered %s" typed)))))
+
+(defun code-reader-diagram-open-typed ()
+  "Open the code of the link whose number was typed, then clear the number."
+  (interactive)
+  (let* ((typed code-reader-diagram--typed)
+         (link (and (not (string-empty-p typed))
+                    (code-reader-diagram--link-numbered (string-to-number typed)))))
+    (setq code-reader-diagram--typed "")
+    (code-reader-diagram--update-header)
+    (cond (link (code-reader-diagram--open-link link))
+          ((string-empty-p typed)
+           (message "Code Reader: type the number of a part of the diagram, then RET"))
+          (t (message "Code Reader: no link is numbered %s" typed)))))
+
+(defun code-reader-diagram-delete-digit ()
+  "Remove the last digit typed for a link number."
+  (interactive)
+  (when (> (length code-reader-diagram--typed) 0)
+    (setq code-reader-diagram--typed (substring code-reader-diagram--typed 0 -1)))
+  (code-reader-diagram--update-header))
+
+;;; Key table under the picture
+
+(defun code-reader-diagram--key-lines ()
+  "Return the key table under a diagram, as lines styled like the key guide."
+  (let ((width (+ 2 (apply #'max
+                           (mapcar (lambda (row) (length (code-reader-guide--cell-text (car row))))
+                                   code-reader-diagram-guide-rows)))))
+    (mapcar (lambda (row)
+              (concat " " (code-reader-guide--pad (code-reader-guide--cell (car row)) width)
+                      "| " (code-reader-guide--cell (cdr row))))
+            code-reader-diagram-guide-rows)))
+
+(defun code-reader-diagram--keys-buffer ()
+  "Return the buffer that holds the key table of a diagram."
+  (let ((buffer (get-buffer-create "*code-reader diagram keys*")))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (mapconcat #'identity (code-reader-diagram--key-lines) "\n") "\n"))
+      (setq-local mode-line-format nil
+                  header-line-format nil
+                  truncate-lines t
+                  buffer-read-only t)
+      (goto-char (point-min)))
+    buffer))
+
+(defun code-reader-diagram--show-keys (buffer window)
+  "Show the key table in a strip under WINDOW, for the diagram in BUFFER.
+A strip that is there already shows the key table again, so a question box in
+it goes away.  When the window is too short for the strip, no table is shown."
+  (with-current-buffer buffer
+    (when (window-live-p code-reader-diagram--keys-window)
+      (set-window-buffer code-reader-diagram--keys-window (code-reader-diagram--keys-buffer)))
+    (unless (window-live-p code-reader-diagram--keys-window)
+      (setq code-reader-diagram--keys-window
+            (ignore-errors
+              ;; One line more than the rows, so the last row never sits on the edge.
+              (let ((strip (split-window window (- (1+ (length code-reader-diagram-guide-rows)))
+                                         'below))
+                    (keys (code-reader-diagram--keys-buffer)))
+                (set-window-buffer strip keys)
+                ;; Show the top of the table: the window must start at its first line.
+                (set-window-start strip (with-current-buffer keys (point-min)) t)
+                strip))))))
+
+;;; Showing a diagram
+
+(defun code-reader-diagram--show (view title source return window picture error-text)
+  "Show a diagram in WINDOW, or in the selected window when WINDOW is gone.
+RETURN is what `q' restores.  PICTURE is the rendered file, or nil with
+ERROR-TEXT."
+  (let* ((buffer (code-reader-diagram--buffer view))
+         (target (if (window-live-p window) window (selected-window))))
+    (set-window-buffer target buffer)
+    (select-window target)
+    (with-current-buffer buffer
+      (setq code-reader-diagram--source source
+            code-reader-diagram--return return
+            code-reader-diagram--title title
+            code-reader-diagram--picture picture
+            code-reader-diagram--scale (and picture code-reader-diagram-scale)
+            code-reader-diagram--logical (and picture
+                                              (code-reader-diagram--logical-size
+                                               picture code-reader-diagram-scale))
+            code-reader-diagram--pending nil
+            code-reader-diagram--zoom 1.0
+            code-reader-diagram--size nil
+            code-reader-diagram--map nil
+            code-reader-diagram--map-error nil
+            code-reader-diagram--links nil
+            code-reader-diagram--typed "")
+      (if picture
+          (code-reader-diagram--redraw buffer target)
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert (format "Could not render %s with %s.\n\n%s\n\n"
+                          (file-name-nondirectory source) code-reader-mermaid-command error-text)
+                  "Press e to open the Mermaid source, or q to go back.\n")
+          (goto-char (point-min))))
+      (code-reader-diagram--reset-scroll target)
+      (code-reader-diagram--update-header))
+    (code-reader-diagram--show-keys buffer target)))
+
+;;;###autoload
+(defun code-reader-diagram-show-at-point ()
+  "Show the diagram that the answer on this line links to, in the explanation pane."
+  (interactive)
+  (let* ((view (or (code-reader-session-view-of (current-buffer))
+                   (user-error "Code Reader: no explanation here")))
+         (link (or (code-reader-diagram-link-on-line)
+                   (user-error "Code Reader: no diagram on this line")))
+         (file (car link))
+         (title (cdr link))
+         (source (code-reader-diagram--source-file view file))
+         (window (or (get-buffer-window (current-buffer)) (selected-window)))
+         (return (list (current-buffer) (window-point window) (window-start window))))
+    (message "Code Reader: rendering %s..." file)
+    (code-reader-diagram--render
+     source
+     code-reader-diagram-scale
+     (lambda (picture error-text)
+       (when (buffer-live-p (code-reader-view-explanation-buffer view))
+         (code-reader-diagram--show view title source return window picture error-text)
+         (when picture
+           (code-reader-diagram--load-map view source)))))))
+
+(defun code-reader-diagram-back ()
+  "Show the explanation again, where it was before the diagram."
+  (interactive)
+  (let ((return code-reader-diagram--return)
+        (view code-reader-diagram--view)
+        (strip code-reader-diagram--keys-window)
+        (window (selected-window)))
+    (when (window-live-p strip)
+      (delete-window strip))
+    (setq code-reader-diagram--keys-window nil)
+    (if (and return (buffer-live-p (car return)))
+        (pcase-let ((`(,explanation ,point ,start) return))
+          (set-window-buffer window explanation)
+          (with-current-buffer explanation
+            (set-window-point window (min point (point-max)))
+            (set-window-start window (min start (point-max)) t))
+          (when (and view (eq (code-reader-view-explanation-buffer view) explanation))
+            (code-reader-session-note-explanation view window)))
+      (quit-window))))
+
+(defun code-reader-diagram-ask ()
+  "Ask the agent to change this diagram.  The question box replaces the key table."
+  (interactive)
+  (let* ((view code-reader-diagram--view)
+         (buffer (current-buffer))
+         (source code-reader-diagram--source))
+    (unless (and view source)
+      (user-error "Code Reader: there is no diagram to change here"))
+    (unless (code-reader-view-explanation-key view)
+      (user-error "Code Reader: there is no explanation to change the diagram in"))
+    ;; Leave visual or operator state, so no region stays highlighted behind the question box.
+    (when (bound-and-true-p evil-local-mode)
+      (evil-motion-state))
+    (code-reader-diagram--show-keys buffer (or (get-buffer-window buffer) (selected-window)))
+    (unless (window-live-p code-reader-diagram--keys-window)
+      (user-error "Code Reader: the window is too short for the question box"))
+    (code-reader-chat-ask-diagram
+     view code-reader-diagram--keys-window
+     (list :diagram (file-name-nondirectory source)
+           :after (lambda (event) (code-reader-diagram--after-change buffer event))))))
+
+(defun code-reader-diagram--after-change (buffer event)
+  "Draw the diagram in BUFFER again after the agent answered, and bring keys back.
+EVENT is the engine's answer.  A change that gave no valid diagram leaves the
+picture as it was."
+  (when (buffer-live-p buffer)
+    (let ((answer (car (split-string (or (plist-get event :answer) "") "\n" t)))
+          (changed (plist-get event :diagrams)))
+      (code-reader-diagram--reopen buffer)
+      (message "Code Reader: %s%s" (if changed "" "no change to the diagram. ") (or answer "")))))
+
+(defun code-reader-diagram--reopen (buffer)
+  "Render the diagram of BUFFER again from its file, in the window that shows it."
+  (with-current-buffer buffer
+    (let ((window (get-buffer-window buffer))
+          (view code-reader-diagram--view)
+          (source code-reader-diagram--source)
+          (title code-reader-diagram--title)
+          (return code-reader-diagram--return))
+      (when (and window source)
+        (code-reader-diagram--render
+         source code-reader-diagram-scale
+         (lambda (picture error-text)
+           (when (buffer-live-p buffer)
+             (code-reader-diagram--show view title source return window picture error-text)
+             (when picture
+               (code-reader-diagram--load-map view source)))))))))
+
+(defun code-reader-diagram-open-source ()
+  "Open the Mermaid source of the diagram here, for example to fix a render error."
+  (interactive)
+  (if code-reader-diagram--source
+      (find-file-other-window code-reader-diagram--source)
+    (user-error "Code Reader: no diagram source here")))
+
+(defvar code-reader-diagram-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    map)
+  "Keymap for `code-reader-diagram-mode'.")
+
+(define-derived-mode code-reader-diagram-mode special-mode "Code-Reader-Diagram"
+  "Major mode for a Mermaid diagram shown in the explanation pane.
+Click a part of the picture to open its code.  + and - zoom the picture, h, j,
+k and l move it, q goes back to the explanation, and e opens the Mermaid source."
+  (setq-local truncate-lines t)
+  (setq-local cursor-type nil))
+
+(define-key code-reader-diagram-mode-map "q" #'code-reader-diagram-back)
+(define-key code-reader-diagram-mode-map "e" #'code-reader-diagram-open-source)
+(define-key code-reader-diagram-mode-map "+" #'code-reader-diagram-zoom-in)
+(define-key code-reader-diagram-mode-map "-" #'code-reader-diagram-zoom-out)
+(define-key code-reader-diagram-mode-map "h" #'code-reader-diagram-pan-left)
+(define-key code-reader-diagram-mode-map "j" #'code-reader-diagram-pan-down)
+(define-key code-reader-diagram-mode-map "k" #'code-reader-diagram-pan-up)
+(define-key code-reader-diagram-mode-map "l" #'code-reader-diagram-pan-right)
+(define-key code-reader-diagram-mode-map [mouse-1] #'code-reader-diagram-click)
+(dolist (digit '("0" "1" "2" "3" "4" "5" "6" "7" "8" "9"))
+  (define-key code-reader-diagram-mode-map digit #'code-reader-diagram-type-digit))
+(define-key code-reader-diagram-mode-map (kbd "RET") #'code-reader-diagram-open-typed)
+(define-key code-reader-diagram-mode-map (kbd "DEL") #'code-reader-diagram-delete-digit)
+(define-key code-reader-diagram-mode-map "a" #'code-reader-diagram-ask)
+(define-key code-reader-explanation-mode-map "v" #'code-reader-diagram-show-at-point)
+
+(with-eval-after-load 'evil
+  (when (fboundp 'evil-set-initial-state)
+    (evil-set-initial-state 'code-reader-diagram-mode 'motion))
+  (when (fboundp 'evil-define-key*)
+    (evil-define-key* 'motion code-reader-explanation-mode-map
+      "v" #'code-reader-diagram-show-at-point)
+    (evil-define-key* 'motion code-reader-diagram-mode-map
+      "q" #'code-reader-diagram-back
+      "e" #'code-reader-diagram-open-source
+      "+" #'code-reader-diagram-zoom-in
+      "-" #'code-reader-diagram-zoom-out
+      "h" #'code-reader-diagram-pan-left
+      "j" #'code-reader-diagram-pan-down
+      "k" #'code-reader-diagram-pan-up
+      "l" #'code-reader-diagram-pan-right
+      [mouse-1] #'code-reader-diagram-click)
+    (dolist (digit '("0" "1" "2" "3" "4" "5" "6" "7" "8" "9"))
+      (evil-define-key* 'motion code-reader-diagram-mode-map digit #'code-reader-diagram-type-digit))
+    (evil-define-key* 'motion code-reader-diagram-mode-map
+      (kbd "RET") #'code-reader-diagram-open-typed
+      (kbd "DEL") #'code-reader-diagram-delete-digit
+      "a" #'code-reader-diagram-ask)
+    ;; In visual and operator state evil reads a as the start of a text object,
+    ;; so the diagram binds a there too.  The picture has no text to select.
+    (evil-define-key* '(visual operator) code-reader-diagram-mode-map
+      "a" #'code-reader-diagram-ask)))
+
+(provide 'code-reader-diagram)
+;;; code-reader-diagram.el ends here

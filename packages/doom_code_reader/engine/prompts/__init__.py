@@ -23,9 +23,11 @@ TASK_TEMPLATES: dict[str, str] = {
     "follow_up_line": "follow_up_line.md",
     "explain_section": "explain_section.md",
     "explain_detail": "explain_detail.md",
+    "modify_diagram": "modify_diagram.md",
 }
 
 TASK_TITLES: dict[str, str] = {
+    "modify_diagram": "Change a diagram",
     "explain_file": "Explain file",
     "explain_block": "Explain block",
     "explain_function": "Explain function",

@@ -69,6 +69,18 @@ RET sends the question about the highlighted section."
 (defvar-local code-reader-chat--status nil
   "Cons of (TARGET-KEY . TEXT).  TEXT is shown only while TARGET-KEY is the target.")
 
+(defvar-local code-reader-chat--subject nil
+  "The diagram this box asks the agent to change, or nil for a question about the text.
+A plist: :diagram is the diagram's file name, and :after is called with the answer.")
+
+(defvar code-reader-chat--subjects nil
+  "Alist of (REQUEST-ID . SUBJECT) for the diagram changes not yet answered.")
+
+(defun code-reader-chat--subject (view)
+  "Return the diagram that VIEW's question box asks about, or nil."
+  (let ((buffer (code-reader-chat--buffer-of view)))
+    (and buffer (buffer-local-value 'code-reader-chat--subject buffer))))
+
 ;;; Buffer and window
 
 (defun code-reader-chat--buffer-of (view)
@@ -169,6 +181,9 @@ takes the whole column the rest of the time.  The question box's text is kept."
   (let* ((view (or (code-reader-session-view-of (current-buffer))
                    (user-error "Code Reader: no explanation here")))
          (explanation (code-reader-ui-explanation-window view)))
+    ;; A question from the explanation asks about the section again, not about a diagram.
+    (with-current-buffer (code-reader-chat--ensure-buffer view)
+      (setq code-reader-chat--subject nil))
     (code-reader-chat-show view explanation)
     (let ((window (code-reader-chat-panel-window)))
       (unless window
@@ -178,6 +193,21 @@ takes the whole column the rest of the time.  The question box's text is kept."
       (goto-char (point-max))
       (when (fboundp 'evil-insert-state)
         (evil-insert-state)))))
+
+(defun code-reader-chat-ask-diagram (view window subject)
+  "Show VIEW's question box in WINDOW, to ask the agent to change the diagram in SUBJECT.
+SUBJECT is a plist with :diagram, the diagram's file name, and :after, a function that is
+called with the engine's answer.  RET sends the question, and the box takes the focus."
+  (let ((buffer (code-reader-chat--ensure-buffer view)))
+    (with-current-buffer buffer
+      (setq code-reader-chat--subject subject
+            code-reader-chat--status nil))
+    (set-window-buffer window buffer)
+    (select-window window)
+    (code-reader-chat-refresh view)
+    (goto-char (point-max))
+    (when (fboundp 'evil-insert-state)
+      (evil-insert-state))))
 
 ;;; Drawing
 
@@ -197,10 +227,14 @@ detail entry, the question is about the section, as before."
          line)))
 
 (defun code-reader-chat--target-key (view)
-  "Return the question box's target as a key: (START END LINE), or nil when there is no section."
-  (let ((section (code-reader-chat--target view)))
-    (and section (list (plist-get section :start-line) (plist-get section :end-line)
-                       (code-reader-chat--line-target view)))))
+  "Return the question box's target as a key: (START END LINE) for a section, (diagram NAME)
+for a diagram, or nil when there is neither."
+  (let ((subject (code-reader-chat--subject view)))
+    (if subject
+        (list 'diagram (plist-get subject :diagram))
+      (let ((section (code-reader-chat--target view)))
+        (and section (list (plist-get section :start-line) (plist-get section :end-line)
+                           (code-reader-chat--line-target view)))))))
 
 (defun code-reader-chat--range-text (start end)
   "Return START..END as text for a header."
@@ -209,7 +243,24 @@ detail entry, the question is about the section, as before."
     (format "lines %d–%d" start end)))
 
 (defun code-reader-chat--header (view)
-  "Return the header line of VIEW's question box."
+  "Return the header line of VIEW's question box: the diagram it asks about, or the section."
+  (let ((subject (code-reader-chat--subject view)))
+    (if subject
+        (code-reader-chat--subject-header subject)
+      (code-reader-chat--section-header view))))
+
+(defun code-reader-chat--subject-header (subject)
+  "Return the header line of a question box that asks the agent to change a diagram."
+  (let* ((key (list 'diagram (plist-get subject :diagram)))
+         (status (and code-reader-chat--status
+                      (equal (car code-reader-chat--status) key)
+                      (cdr code-reader-chat--status))))
+    (concat " " (propertize (format "Change the diagram %s" (plist-get subject :diagram)) 'face 'bold)
+            (if status (concat "  —  " status) "")
+            "   RET sends")))
+
+(defun code-reader-chat--section-header (view)
+  "Return the header line of VIEW's question box for the section it is about."
   (let* ((section (code-reader-chat--target view))
          (key (code-reader-chat--target-key view))
          (line (code-reader-chat--line-target view))
@@ -274,8 +325,20 @@ It names the explanation that the answer is added to."
     (if line (plist-put request :line line) request)))
 
 (defun code-reader-chat-send ()
-  "Send the question typed in the box, about the highlighted line, or else the highlighted section."
+  "Send the question typed in the box.
+In the box of a diagram, the question asks the agent to change that diagram.  Otherwise
+it asks about the highlighted line, or else the highlighted section."
   (interactive)
+  (let ((view (or code-reader-chat--view (user-error "Code Reader: this is not a question box"))))
+    (if (code-reader-chat--subject view)
+        (let ((question (string-trim (code-reader-chat--input-text))))
+          (when (string-empty-p question)
+            (user-error "Code Reader: type a question first"))
+          (code-reader-chat--send-change view (code-reader-chat--subject view) question))
+      (code-reader-chat--send-section))))
+
+(defun code-reader-chat--send-section ()
+  "Send the question typed in the box about the highlighted line, or else the highlighted section."
   (let* ((view (or code-reader-chat--view (user-error "Code Reader: this is not a question box")))
          (question (string-trim (code-reader-chat--input-text)))
          (section (code-reader-chat--target view)))
@@ -297,9 +360,11 @@ It names the explanation that the answer is added to."
              (error (code-reader-chat--failed id (error-message-string err))))))))))
 
 (defun code-reader-chat--forget (id)
-  "Stop waiting for the question ID."
+  "Stop waiting for the question ID, and for the diagram change it may be."
   (setq code-reader-chat--pending
-        (cl-remove id code-reader-chat--pending :key #'car :test #'equal)))
+        (cl-remove id code-reader-chat--pending :key #'car :test #'equal))
+  (setq code-reader-chat--subjects
+        (cl-remove id code-reader-chat--subjects :key #'car :test #'equal)))
 
 (defun code-reader-chat--failed (id message)
   "Report that the question ID could not be sent, because of MESSAGE."
@@ -307,6 +372,39 @@ It names the explanation that the answer is added to."
     (when entry
       (code-reader-chat--forget id)
       (code-reader-chat--set-status (cdr entry) (format "not sent: %s" message)))))
+
+(defun code-reader-chat--modify-request (view subject question id)
+  "Return the request that asks the agent to change the diagram in SUBJECT.
+The request names the explanation that the change belongs to, and the diagram's file.  It
+has a view id of its own, so that it never supersedes the explanation."
+  (unless (code-reader-view-explanation-key view)
+    (user-error "Code Reader: there is no explanation to change the diagram in"))
+  (let* ((source (code-reader-view-source-buffer view))
+         (lines (code-reader-session-whole-file-lines source))
+         (request (with-current-buffer source
+                    (code-reader-session-build-request :id id :task "modify_diagram"
+                                                       :start-line (car lines)
+                                                       :end-line (cdr lines)))))
+    (setq request (plist-put request :view (format "%s#change-%s" (code-reader-view-file view) id)))
+    (setq request (plist-put request :explanation_key (code-reader-view-explanation-key view)))
+    (setq request (plist-put request :question question))
+    (plist-put request :diagram (plist-get subject :diagram))))
+
+(defun code-reader-chat--send-change (view subject question)
+  "Send QUESTION to the engine, asking it to change the diagram in SUBJECT."
+  (let* ((id (code-reader-session--new-id))
+         (request (code-reader-chat--modify-request view subject question id)))
+    (push (cons id view) code-reader-chat--pending)
+    (push (cons id subject) code-reader-chat--subjects)
+    (erase-buffer)
+    (code-reader-chat--set-status view "asking Claude to change the diagram…")
+    (code-reader-transport-connect
+     (lambda (error-message)
+       (if error-message
+           (code-reader-chat--failed id error-message)
+         (condition-case err
+             (code-reader--send request)
+           (error (code-reader-chat--failed id (error-message-string err)))))))))
 
 ;;; Answers
 
@@ -329,11 +427,14 @@ Return non-nil when the event was for such a question, so the caller skips it."
          (entry (and (stringp id) (assoc id code-reader-chat--pending))))
     (when entry
       (let ((view (cdr entry))
-            (type (plist-get event :type)))
+            (type (plist-get event :type))
+            (subject (cdr (assoc id code-reader-chat--subjects))))
         (cond
          ((equal type "result")
           (code-reader-chat--forget id)
-          (code-reader-chat--on-answer view event))
+          (code-reader-chat--on-answer view event)
+          (when subject
+            (funcall (plist-get subject :after) event)))
          ((equal type "error")
           (code-reader-chat--forget id)
           (code-reader-chat--set-status

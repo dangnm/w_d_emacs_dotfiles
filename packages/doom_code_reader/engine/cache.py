@@ -4,8 +4,10 @@ Layout::
 
     <cache>/<project name>-<6 hex of the project root>/<file path in the project>/
         <scope>-<language>-<8 key chars>.org
+        <name>.mmd                  (a Mermaid diagram that an answer links to)
 
-The scope is ``whole-file`` or ``lines-A-B``. The file name is short enough to
+The scope is ``whole-file`` or ``lines-A-B``. Diagrams sit beside the documents in
+the same folder (see :mod:`engine.diagrams`). The file name is short enough to
 read, but a lookup checks the full key, which is the ``#+KEY:`` line of the
 document (see :mod:`engine.org`). A name collision therefore cannot return the
 wrong explanation.
@@ -28,6 +30,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from engine.diagrams import DIAGRAM_SUFFIX
+
 log = logging.getLogger(__name__)
 
 SUFFIX = ".org"
@@ -37,6 +41,7 @@ _LEGACY_SUFFIX = ".json"
 _KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 _KEY_LINE_LIMIT = 10
+_DIAGRAM_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\.mmd")
 
 
 def make_key(parts: dict[str, Any]) -> str:
@@ -94,9 +99,9 @@ class ExplanationCache:
         return None
 
     def put(self, path: Path, text: str) -> None:
-        """Write the document to PATH atomically, creating its folders."""
+        """Write the text to PATH atomically, creating its folders."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=SUFFIX)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=path.suffix)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
@@ -108,17 +113,39 @@ class ExplanationCache:
                 pass
             raise
 
+    def diagram_folder(self, project_root: str, file_relpath: str) -> Path:
+        """Return the folder that holds the explanations, and the diagrams, of one file."""
+        return self._folder(project_root, file_relpath)
+
+    def free_diagram_name(self, project_root: str, file_relpath: str, name: str) -> str:
+        """Return NAME, or NAME-2, NAME-3 and so on, whichever no diagram in the folder uses."""
+        folder = self._folder(project_root, file_relpath)
+        candidate, number = name, 2
+        while (folder / f"{candidate}{DIAGRAM_SUFFIX}").exists():
+            candidate = f"{name}-{number}"
+            number += 1
+        return candidate
+
+    def remove_diagram(self, project_root: str, file_relpath: str, file_name: str) -> None:
+        """Delete one diagram file of the folder. A name that is not a diagram name is ignored."""
+        if not _DIAGRAM_FILE.fullmatch(file_name):
+            return
+        try:
+            (self._folder(project_root, file_relpath) / file_name).unlink(missing_ok=True)
+        except OSError:
+            log.warning("could not remove diagram %s", file_name)
+
     def count(self) -> int:
         if not self._root.exists():
             return 0
         return sum(1 for _ in self._root.rglob(f"*{SUFFIX}"))
 
     def clear(self) -> int:
-        """Remove every explanation (and old-layout entry), then the folders left empty."""
+        """Remove every explanation, diagram and old-layout entry, then the folders left empty."""
         if not self._root.exists():
             return 0
         removed = 0
-        for pattern in (f"*{SUFFIX}", f"*{_LEGACY_SUFFIX}"):
+        for pattern in (f"*{SUFFIX}", f"*{_LEGACY_SUFFIX}", f"*{DIAGRAM_SUFFIX}"):
             for entry in self._root.rglob(pattern):
                 try:
                     entry.unlink()

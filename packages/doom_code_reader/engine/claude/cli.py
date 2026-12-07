@@ -12,6 +12,10 @@ is enough on its own:
 5. ``--permission-mode dontAsk`` plus ``--permission-prompts none`` turns every
    non-approved request into a denial instead of a prompt.
 
+Folders outside the project are readable only when the engine passes them with
+``--add-dir`` (the folder the project sits in, see the orchestrator), and ``--restricted``
+keeps the file tools inside those.
+
 ``--dangerously-skip-permissions`` is never used.
 """
 
@@ -142,8 +146,12 @@ def build_argv(
     max_budget_usd: float,
     model: str | None,
     effort: str | None = None,
+    extra_dirs: tuple[str, ...] = (),
 ) -> list[str]:
-    """Assemble the argument array. The prompt itself is sent on stdin."""
+    """Assemble the argument array. The prompt itself is sent on stdin.
+
+    EXTRA_DIRS are absolute folders outside the project that the file tools may read.
+    """
     if resume:
         session_args = ["--resume", session_id]
     else:
@@ -180,6 +188,10 @@ def build_argv(
         if effort not in EFFORT_LEVELS:
             raise ValueError(f"unknown effort level: {effort}")
         argv.extend(["--effort", effort])
+    if extra_dirs:
+        # --add-dir takes several values, so it comes last; nothing positional follows it.
+        argv.append("--add-dir")
+        argv.extend(extra_dirs)
     return argv
 
 

@@ -15,12 +15,15 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from engine import protocol
 from engine.cache import ExplanationCache, project_folder
 from engine.claude.cli import build_env, run_claude
 from engine.claude.session import SessionStore
-from engine.orchestrator import Orchestrator
+from engine.diagrams import Link
+from engine.orchestrator import EngineError, Orchestrator, _reading_folders
+from engine.models.request import BadRequest, parse_explain
 from engine.models.response import NO_DETAIL_TEXT
 from engine.org import Section
 from engine.org import parse as parse_document
@@ -956,6 +959,297 @@ class DetailPipelineTests(PipelineCase):
         self.assertEqual(len(result["sections"][0]["detail"]), 5)
         self.assertEqual([entry["question"] for entry in result["sections"][0]["followups"]],
                          ["Kept with the detail?"])
+
+
+SEQUENCE_SOURCE = (
+    "sequenceDiagram\n"
+    "    participant Caller\n"
+    "    participant Service\n"
+    "    Caller->>Service: checkoutUrl()\n"
+    "    Service-->>Caller: url\n"
+)
+
+
+class DiagramPipelineTests(PipelineCase):
+    async def _explain(self, orchestrator) -> dict:
+        emit = Collector()
+        await orchestrator.handle_explain(explain_message(self.project, self.source, request_id="d-0"), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        return emit.of_type("result")[0]
+
+    async def _ask(self, orchestrator, explained: dict, question: str, request_id: str) -> Collector:
+        section = explained["sections"][0]
+        asked = explain_message(self.project, self.source, task="follow_up",
+                                target=(section["source_start"], section["source_end"]), question=question,
+                                view="view-diagram-chat", request_id=request_id,
+                                explanation_key=explained["explanation_key"])
+        emit = Collector()
+        await orchestrator.handle_explain(asked, emit, "o")
+        return emit
+
+    def _folder(self, explained: dict) -> Path:
+        return Path(explained["cache_path"]).parent
+
+    def _diagram_files(self, explained: dict) -> list[str]:
+        return sorted(path.name for path in self._folder(explained).glob("*.mmd"))
+
+    async def test_a_diagram_is_stored_beside_the_explanation_and_linked_from_the_answer(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            emit = await self._ask(orchestrator, explained, "Please draw a diagram of checkoutUrl?", "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        answer = emit.of_type("result")[0]
+        self.assertEqual(answer["diagrams"], [{"file": "checkout-url.mmd", "title": "Sequence diagram of checkoutUrl"}])
+        self.assertIn("Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]", answer["answer"])
+        stored = self._folder(explained) / "checkout-url.mmd"
+        self.assertEqual(stored.read_text(encoding="utf-8"), SEQUENCE_SOURCE)
+        document = Path(explained["cache_path"]).read_text(encoding="utf-8")
+        self.assertIn("[[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]", document)
+        self.assertIn("[[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]", answer["document"])
+        self.assertNotIn("participant Caller", document, "the explanation holds the link, not the diagram")
+
+    async def test_a_second_diagram_with_the_same_name_gets_its_own_file(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._ask(orchestrator, explained, "Diagram once?", "d-1")
+            emit = await self._ask(orchestrator, explained, "Diagram again?", "d-2")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(emit.of_type("result")[0]["diagrams"][0]["file"], "checkout-url-2.mmd")
+        self.assertEqual(self._diagram_files(explained), ["checkout-url-2.mmd", "checkout-url.mmd"])
+
+    async def test_an_answer_whose_diagram_is_not_mermaid_is_kept_without_a_file(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram_bad")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            emit = await self._ask(orchestrator, explained, "Draw it?", "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        answer = emit.of_type("result")[0]
+        self.assertEqual(answer["diagrams"], [])
+        self.assertIn("giả lập", answer["answer"])
+        self.assertNotIn("[[file:", answer["answer"])
+        self.assertEqual(self._diagram_files(explained), [])
+
+    async def test_at_most_three_diagrams_are_stored(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram_many")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            emit = await self._ask(orchestrator, explained, "Draw the parts?", "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual([item["file"] for item in emit.of_type("result")[0]["diagrams"]],
+                         ["part-1.mmd", "part-2.mmd", "part-3.mmd"])
+        self.assertEqual(self._diagram_files(explained), ["part-1.mmd", "part-2.mmd", "part-3.mmd"])
+
+    async def test_deleting_the_question_removes_its_diagram(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            answer = (await self._ask(orchestrator, explained, "Draw checkoutUrl?", "d-1")).of_type("result")[0]
+            section = explained["sections"][0]
+            delete = explain_message(self.project, self.source, task="delete_question",
+                                     target=(section["source_start"], section["source_end"]),
+                                     view="view-diagram-delete", request_id="d-2",
+                                     explanation_key=explained["explanation_key"],
+                                     question_at=answer["created_at"])
+            emit = Collector()
+            await orchestrator.handle_explain(delete, emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(self._diagram_files(explained), [])
+        self.assertNotIn("[[file:", Path(explained["cache_path"]).read_text(encoding="utf-8"))
+
+    async def test_refreshing_the_section_removes_the_diagrams_of_its_questions(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._ask(orchestrator, explained, "Draw checkoutUrl?", "d-1")
+            section = explained["sections"][0]
+            refresh = explain_message(self.project, self.source, task="explain_section",
+                                      target=(section["source_start"], section["source_end"]),
+                                      view="view-diagram-refresh", request_id="d-2", use_cache=False,
+                                      explanation_key=explained["explanation_key"])
+            emit = Collector()
+            await orchestrator.handle_explain(refresh, emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(self._diagram_files(explained), [])
+
+    async def test_a_full_refresh_keeps_the_diagrams_of_the_questions_it_keeps(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._ask(orchestrator, explained, "Draw checkoutUrl?", "d-1")
+            regenerate = explain_message(self.project, self.source, request_id="d-2", use_cache=False)
+            emit = Collector()
+            await orchestrator.handle_explain(regenerate, emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(self._diagram_files(explained), ["checkout-url.mmd"])
+        self.assertIn("[[file:checkout-url.mmd]", Path(explained["cache_path"]).read_text(encoding="utf-8"))
+
+    async def test_clearing_the_cache_removes_the_diagrams(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._ask(orchestrator, explained, "Draw checkoutUrl?", "d-1")
+            removed = orchestrator.handle_clear_cache()["removed"]
+        self.assertEqual(removed, 2, "one explanation and one diagram")
+        self.assertEqual(self._diagram_files(explained), [])
+
+    async def test_a_diagram_is_removed_when_its_answer_cannot_be_stored(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            gone = EngineError("explanation_missing", "this explanation is no longer cached")
+            with mock.patch.object(Orchestrator, "_edit_section", side_effect=gone):
+                emit = await self._ask(orchestrator, explained, "Draw checkoutUrl?", "d-1")
+        self.assertEqual([error["code"] for error in emit.of_type("error")], ["explanation_missing"])
+        self.assertEqual(self._diagram_files(explained), [], "no file is left without a stored answer")
+
+    async def test_code_links_are_checked_against_the_project_before_they_are_stored(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="links")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            emit = await self._ask(orchestrator, explained, "Draw the calls?", "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(emit.of_type("result")[0]["diagrams"],
+                         [{"file": "checkout-flow.mmd", "title": "Calls from Caller to Service"}])
+        text = (self._folder(explained) / "checkout-flow.mmd").read_text(encoding="utf-8")
+        jumps = [json.loads(line[len("%% jump "):]) for line in text.splitlines() if line.startswith("%% jump ")]
+        # The arrow from Service into Caller had no link that checked out, so it points at Caller's line.
+        self.assertEqual(jumps, [
+            {"element": "Caller", "file": "lisp/sample.el", "line": 1, "number": 1},
+            {"element": "url", "file": "lisp/sample.el", "line": 1, "number": 1, "approximate": True},
+        ])
+        self.assertIn("participant Caller as [1] Caller", text)
+        self.assertIn("Service-->>Caller: [1] url", text)
+        self.assertNotIn("[2]", text, "the number of the link that failed is taken off its label")
+
+
+class ModifyDiagramPipelineTests(PipelineCase):
+    async def _diagram(self, orchestrator) -> dict:
+        """Explain the file and ask for a diagram; return the explanation."""
+        emit = Collector()
+        await orchestrator.handle_explain(explain_message(self.project, self.source, request_id="m-0"), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        explained = emit.of_type("result")[0]
+        section = explained["sections"][0]
+        asked = explain_message(self.project, self.source, task="follow_up",
+                                target=(section["source_start"], section["source_end"]),
+                                question="Draw checkoutUrl?", view="view-modify-chat", request_id="m-1",
+                                explanation_key=explained["explanation_key"])
+        answer = Collector()
+        await orchestrator.handle_explain(asked, answer, "o")
+        self.assertEqual(answer.of_type("error"), [], answer.messages)
+        return explained
+
+    def _change(self, explained: dict, diagram: str, question: str, request_id: str) -> dict:
+        section = explained["sections"][0]
+        return explain_message(self.project, self.source, task="modify_diagram",
+                               target=(section["source_start"], section["source_end"]),
+                               view="view-modify", request_id=request_id,
+                               explanation_key=explained["explanation_key"], question=question, diagram=diagram)
+
+    async def test_a_change_rewrites_the_diagram_and_records_the_question(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._diagram(orchestrator)
+        folder = Path(explained["cache_path"]).parent
+        original = (folder / "checkout-url.mmd").read_text(encoding="utf-8")
+        # The orchestrator copies the environment when it is made, so it is made under the change's mode.
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="modify")):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(self._change(explained, "checkout-url.mmd", "Add a retry", "m-2"),
+                                              emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "modify_diagram")
+        self.assertEqual(result["diagrams"], [{"file": "checkout-url.mmd", "title": "Flow with a retry"}])
+        changed = (folder / "checkout-url.mmd").read_text(encoding="utf-8")
+        self.assertIn("[4] retry()", changed)
+        self.assertIn('%% jump {"element":"retry()","file":"lisp/sample.el","line":1,"number":4}', changed)
+        self.assertNotEqual(changed, original)
+        self.assertEqual((folder / "checkout-url.previous.mmd").read_text(encoding="utf-8"), original)
+        self.assertIn("Add a retry", result["document"])
+        self.assertIn("[[file:checkout-url.mmd][Flow with a retry]]", result["document"])
+        self.assertNotIn("participant Caller", result["document"], "the document keeps the link, not the diagram")
+
+    async def test_a_diagram_the_explanation_does_not_link_to_is_refused(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._diagram(orchestrator)
+        folder = Path(explained["cache_path"]).parent
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="modify")):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(self._change(explained, "other.mmd", "Change it", "m-2"), emit, "o")
+        self.assertEqual([error["code"] for error in emit.of_type("error")], ["explanation_missing"])
+        self.assertFalse((folder / "other.mmd").exists())
+
+    async def test_an_answer_without_a_valid_diagram_leaves_the_file_as_it_was(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._diagram(orchestrator)
+        folder = Path(explained["cache_path"]).parent
+        original = (folder / "checkout-url.mmd").read_text(encoding="utf-8")
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="modify_none")):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(self._change(explained, "checkout-url.mmd", "Change it", "m-2"),
+                                              emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["diagrams"], [])
+        self.assertEqual((folder / "checkout-url.mmd").read_text(encoding="utf-8"), original)
+        self.assertFalse((folder / "checkout-url.previous.mmd").exists())
+        self.assertIn("Nothing in the code calls for a change.", result["document"])
+
+    def test_a_diagram_name_must_be_a_diagram_file_name(self) -> None:
+        explained = {"explanation_key": "a" * 64, "sections": [{"source_start": 1, "source_end": 7}]}
+        for name in ("../checkout-url.mmd", "checkout-url.org", "folder/x.mmd"):
+            with self.assertRaises(BadRequest):
+                parse_explain(self._change(explained, name, "Change it", "m-9"))
+
+
+class SiblingFolderPipelineTests(PipelineCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # self.project is base/project, so its sibling folder is base, and base/frontend is a sibling project.
+        self.base = Path(self._tmp.name).resolve()
+        self.submit = self.base / "frontend" / "src" / "checkout.ts"
+        self.submit.parent.mkdir(parents=True)
+        self.submit.write_text("export const x = 1;\nexport function submit() {}\n", encoding="utf-8")
+        self._elsewhere = tempfile.TemporaryDirectory()
+        self.addCleanup(self._elsewhere.cleanup)
+        self.elsewhere = Path(self._elsewhere.name).resolve() / "other.ts"
+        self.elsewhere.write_text("export const x = 1;\nexport function submit() {}\n", encoding="utf-8")
+
+    async def test_claude_gets_the_sibling_folder_with_add_dir_and_is_told_about_it(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(explain_message(self.project, self.source), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        argv = self._calls()[-1]
+        self.assertEqual(argv[argv.index("--add-dir") + 1:], [str(self.base)])
+        self.assertIn(str(self.base), argv[argv.index("--append-system-prompt") + 1])
+
+    async def test_a_link_into_a_sibling_project_holds_and_one_elsewhere_does_not(self) -> None:
+        orchestrator, _ = self._orchestrator()
+        request = parse_explain(explain_message(self.project, self.source))
+
+        def link(path: str) -> Link:
+            return Link(element="Front end", file=path, line=2, symbol="submit", number=1)
+
+        self.assertTrue(orchestrator._link_holds(request, link(str(self.submit))))
+        self.assertTrue(orchestrator._link_holds(request, link("../frontend/src/checkout.ts")))
+        relative_elsewhere = os.path.relpath(self.elsewhere, self.project)
+        self.assertFalse(orchestrator._link_holds(request, link(relative_elsewhere)))
+
+    def test_nothing_is_readable_beyond_the_project_when_it_sits_in_the_home_folder(self) -> None:
+        with mock.patch("pathlib.Path.home", return_value=self.base):
+            self.assertEqual(_reading_folders(self.project), ())
+        with mock.patch("pathlib.Path.home", return_value=self.base.parent):
+            self.assertEqual(_reading_folders(self.project), (self.base,))
 
 
 class SubprocessEngineTests(unittest.TestCase):
