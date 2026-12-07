@@ -21,11 +21,15 @@ from engine.config import (
 )
 
 ALLOWED_TASKS = ("explain_file", "explain_block", "explain_function", "follow_up", "explain_section",
-                 "delete_question", "explain_detail", "explain_detail_section", "follow_up_line")
+                 "delete_question", "explain_detail", "explain_detail_section", "follow_up_line",
+                 "modify_diagram")
 DELETE_QUESTION_TASK = "delete_question"  # remove one question from an explanation; no model call
 FOLLOW_UP_TASK = "follow_up"
 # A question about one line of the target section, written under that line's detail entry.
 FOLLOW_UP_LINE_TASK = "follow_up_line"
+# Change one diagram of an explanation, as the reader asks. The diagram is named by its file.
+MODIFY_DIAGRAM_TASK = "modify_diagram"
+_DIAGRAM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\.mmd$")
 SECTION_TASK = "explain_section"  # explain one section again, on its own lines
 DETAIL_TASK = "explain_detail"  # explain every lines group line by line, in its existing explanation
 # The same, for one lines group only: the target must be the group's lines, as the explanation has them.
@@ -39,7 +43,7 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,127}$")
 _EXPLANATION_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 # Tasks that change an explanation that already exists, so they need its key.
 _KEY_TASKS = (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK, SECTION_TASK, DELETE_QUESTION_TASK, DETAIL_TASK,
-              DETAIL_SECTION_TASK)
+              DETAIL_SECTION_TASK, MODIFY_DIAGRAM_TASK)
 
 
 class BadRequest(Exception):
@@ -82,6 +86,8 @@ class ExplainRequest:
     explanation_key: str | None = None
     # The CREATED time of the question to delete (only for DELETE_QUESTION_TASK).
     question_at: str | None = None
+    # The diagram file that a modify_diagram request changes, such as checkout-url.mmd.
+    diagram: str | None = None
 
 
 def _require_str(msg: dict, key: str, *, max_len: int, allow_empty: bool = False) -> str:
@@ -166,8 +172,14 @@ def parse_explain(msg: dict) -> ExplainRequest:
             target = parse_target(msg.get("target"), total_lines)
 
         question = None
-        if task in (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK):
+        if task in (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK, MODIFY_DIAGRAM_TASK):
             question = _require_str(msg, "question", max_len=MAX_QUESTION_CHARS).strip()
+
+        diagram = None
+        if task == MODIFY_DIAGRAM_TASK:
+            diagram = _require_str(msg, "diagram", max_len=64).strip()
+            if not _DIAGRAM_NAME_RE.match(diagram):
+                raise BadRequest("'diagram' is not the file name of a diagram")
 
         line = None
         if task == FOLLOW_UP_LINE_TASK:
@@ -231,6 +243,7 @@ def parse_explain(msg: dict) -> ExplainRequest:
             line=line,
             explanation_key=explanation_key,
             question_at=question_at,
+            diagram=diagram,
         )
     except BadRequest as exc:
         if exc.request_id is None:

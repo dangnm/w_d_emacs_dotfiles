@@ -1,0 +1,25 @@
+Task: change a diagram of an explanation, as the reader asks. The diagram is about lines {{target_start}}-{{target_end}} of a source file. The reader has already seen the explanation and the diagram, so change only what the reader asks for, and keep the rest.
+
+File: {{file}}
+Language: {{language}}
+Project root: {{project_root}}
+Target lines: {{target_start}}-{{target_end}}
+Snapshot shows lines {{window_start}}-{{window_end}} of {{total_lines}}.{{truncated_note}}
+
+The reader asks:
+{{question}}
+
+The diagram now (Mermaid source, where the labels in square brackets are numbers that open code):
+{{diagram_source}}
+
+Its code links now (number, element, file and line):
+{{diagram_links}}
+
+Produce:
+- diagrams: exactly one diagram, the whole changed diagram as Mermaid source, starting with its diagram type and with no code fences. Keep the diagram's type, and keep the participants, nodes, messages and numbers that the reader did not ask to change. A new arrow or node gets a new number, after the highest number in use.
+- links: one link for each part of the new diagram that has code behind it. For an arrow that calls a method, the line is where the method is called, and the symbol is the method's name. For a return arrow, the line is where the call that returns it is made, and the symbol is that call's method name. Keep a link from the list above when its code has not changed. Give a link only for a line you have read, and never guess a line number. A file in one of the extra folders named in your instructions is given by its absolute path. Arrows that point to the same line share that line's number. An arrow with no line of its own gets no link.
+- answer: one or two sentences saying what you changed in the diagram.
+
+<source file="{{file}}">
+{{snippet}}
+</source>

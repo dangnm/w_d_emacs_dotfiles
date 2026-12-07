@@ -10,7 +10,10 @@ from pathlib import Path
 from engine.cache import ExplanationCache, make_key, project_folder
 from engine.diagrams import (
     MAX_DIAGRAM_CHARS,
+    MAX_LINKS,
     Diagram,
+    Link,
+    complete_links,
     linked_files,
     link_line,
     normalize_diagrams,
@@ -181,6 +184,8 @@ class RequestValidationTests(unittest.TestCase):
     def test_point_line_out_of_range_is_dropped_not_fatal(self) -> None:
         req = parse_explain(explain_message(self.root, self.source, point_line=10_000))
         self.assertIsNone(req.point_line)
+
+
 
 
 class ResponseValidationTests(unittest.TestCase):
@@ -450,6 +455,15 @@ class CliArgvTests(unittest.TestCase):
         env = build_env({"ANTHROPIC_API_KEY": "k", "PATH": "/bin"}, ("ANTHROPIC_API_KEY",))
         self.assertNotIn("ANTHROPIC_API_KEY", env)
         self.assertEqual(env["PATH"], "/bin")
+
+
+    def test_extra_folders_are_passed_with_add_dir_last(self) -> None:
+        argv = self._argv(extra_dirs=("/abs/frontend", "/abs/other"))
+        self.assertEqual(argv[-3:], ["--add-dir", "/abs/frontend", "/abs/other"])
+        self.assertIn("--restricted", argv)
+
+    def test_without_extra_folders_there_is_no_add_dir(self) -> None:
+        self.assertNotIn("--add-dir", self._argv())
 
 
 class SessionStoreTests(unittest.TestCase):
@@ -1092,6 +1106,141 @@ class DiagramTests(unittest.TestCase):
 
     def test_the_follow_up_schema_asks_for_answer_and_diagrams(self) -> None:
         self.assertEqual(FOLLOW_UP_SCHEMA["required"], ["answer", "diagrams"])
+
+    def _link_item(self, **fields):
+        item = {"element": "Caller", "file": "lisp/sample.el", "line": 1, "symbol": "greet", "number": 1}
+        item.update(fields)
+        return item
+
+    def _linked(self, links, source=None):
+        source = source or "sequenceDiagram\n    participant Caller as [1] Caller\n    Caller->>Service: checkoutUrl()\n"
+        item = {"name": "flow", "title": "Flow", "mermaid": source, "links": links}
+        return normalize_diagrams({"diagrams": [item]})
+
+    def test_a_code_link_is_kept_and_written_as_a_jump_comment(self) -> None:
+        (diagram,) = self._linked([self._link_item()])
+        self.assertEqual(diagram.links,
+                         (Link(element="Caller", file="lisp/sample.el", line=1, symbol="greet", number=1),))
+        self.assertEqual(diagram.file_text,
+                         diagram.mermaid
+                         + '%% jump {"element":"Caller","file":"lisp/sample.el","line":1,"number":1}\n')
+
+    def test_a_link_is_numbered_on_the_line_of_its_element(self) -> None:
+        source = "sequenceDiagram\n    participant Caller\n    Caller->>Service: [2] checkoutUrl()\n"
+        kept = self._linked([self._link_item(number=1),
+                             self._link_item(element="checkoutUrl()", number=2)], source=source)[0].links
+        self.assertEqual([link.element for link in kept], ["checkoutUrl()"])
+
+    def test_a_number_belongs_to_one_link_in_a_diagram(self) -> None:
+        source = "sequenceDiagram\n    A->>B: [1] first\n    B->>A: [1] second\n"
+        kept = self._linked([self._link_item(element="first", number=1),
+                             self._link_item(element="second", number=1, line=2)], source=source)[0].links
+        self.assertEqual([link.element for link in kept], ["first"])
+
+    def test_a_number_is_between_one_and_ninety_nine(self) -> None:
+        source = "sequenceDiagram\n    A->>B: [99] x\n"
+        for number in (0, 100, True, "1"):
+            (diagram,) = self._linked([self._link_item(element="x", number=number)], source=source)
+            self.assertEqual(diagram.links, (), number)
+        (diagram,) = self._linked([self._link_item(element="x", number=99)], source=source)
+        self.assertEqual(len(diagram.links), 1)
+
+    def test_a_link_to_an_element_the_diagram_does_not_have_is_dropped(self) -> None:
+        (diagram,) = self._linked([self._link_item(element="Gateway")])
+        self.assertEqual(diagram.links, ())
+
+    def test_an_identifier_element_must_be_a_whole_word_in_the_diagram(self) -> None:
+        source = 'flowchart TD\n    Apple["[1] Apple"] --> B["[2] B"]\n'
+        (diagram,) = self._linked([self._link_item(element="A", number=1)], source=source)
+        self.assertEqual(diagram.links, ())
+        (diagram,) = self._linked([self._link_item(element="B", number=2)], source=source)
+        self.assertEqual(len(diagram.links), 1)
+
+    def test_a_link_needs_a_file_a_line_and_a_symbol(self) -> None:
+        bad = [
+            self._link_item(line=0),
+            self._link_item(line="3"),
+            self._link_item(line=True),
+            self._link_item(file=""),
+            self._link_item(symbol=""),
+            self._link_item(symbol="x" * 81),
+            "not a link",
+        ]
+        (diagram,) = self._linked(bad)
+        self.assertEqual(diagram.links, ())
+
+    def test_at_most_thirty_code_links_are_kept(self) -> None:
+        lines = "".join(f"    A->>B: [{number}] Caller\n" for number in range(1, 41))
+        items = [self._link_item(number=number) for number in range(1, 41)]
+        (diagram,) = self._linked(items, source="sequenceDiagram\n" + lines)
+        self.assertEqual(len(diagram.links), MAX_LINKS)
+
+    def test_a_diagram_without_links_is_written_as_its_mermaid_text(self) -> None:
+        (diagram,) = self._linked([])
+        self.assertEqual(diagram.file_text, diagram.mermaid)
+        self.assertNotIn("%% jump", diagram.file_text)
+
+
+    def _controller_diagram(self, return_label, extra_links=()):
+        source = (
+            "sequenceDiagram\n"
+            "    participant Front as Front end\n"
+            "    participant Ctrl as [1] UkPayRunAutomatedPaymentsController\n"
+            "    participant Svc as [2] UkAutomatedPaymentsService\n"
+            "    Front->>Ctrl: POST automated-payments/submit\n"
+            "    Ctrl->>Svc: [4] SubmitAsync(payRunId)\n"
+            f"    Svc-->>Ctrl: {return_label}\n"
+        )
+        links = [
+            {"element": "UkPayRunAutomatedPaymentsController", "file": "Ctrl.cs", "line": 26,
+             "symbol": "UkPayRunAutomatedPaymentsController", "number": 1},
+            {"element": "UkAutomatedPaymentsService", "file": "Svc.cs", "line": 24,
+             "symbol": "UkAutomatedPaymentsService", "number": 2},
+            {"element": "SubmitAsync(payRunId)", "file": "Ctrl.cs", "line": 121,
+             "symbol": "SubmitAsync", "number": 4},
+            *extra_links,
+        ]
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "submit", "title": "Submit",
+                                                       "mermaid": source, "links": links}]})
+        return diagram
+
+    def test_a_return_arrow_with_its_own_link_shares_the_number_of_the_call_line(self) -> None:
+        return_link = {"element": "CheckoutUrl", "file": "Ctrl.cs", "line": 121,
+                       "symbol": "SubmitAsync", "number": 4}
+        diagram = complete_links(self._controller_diagram("[4] CheckoutUrl", [return_link]))
+        self.assertEqual([link for link in diagram.links if link.element == "CheckoutUrl"],
+                         [Link(element="CheckoutUrl", file="Ctrl.cs", line=121, symbol="SubmitAsync", number=4)])
+        self.assertIn("Svc-->>Ctrl: [4] CheckoutUrl", diagram.mermaid)
+
+    def test_an_arrow_without_a_link_points_at_the_line_of_the_class_it_goes_into(self) -> None:
+        diagram = complete_links(self._controller_diagram("CheckoutUrl"))
+        self.assertEqual([link for link in diagram.links if link.element == "CheckoutUrl"],
+                         [Link(element="CheckoutUrl", file="Ctrl.cs", line=26,
+                               symbol="UkPayRunAutomatedPaymentsController", number=1, approximate=True)])
+        self.assertIn("Svc-->>Ctrl: [1] CheckoutUrl", diagram.mermaid)
+        self.assertIn("Front->>Ctrl: [1] POST automated-payments/submit", diagram.mermaid)
+        self.assertIn('"approximate":true', diagram.file_text)
+
+    def test_a_number_that_no_link_uses_is_taken_off_its_label(self) -> None:
+        source = "sequenceDiagram\n    participant Caller as [7] Caller\n    Caller->>Service: [8] checkoutUrl()\n"
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source,
+                                                       "links": []}]})
+        self.assertEqual(complete_links(diagram).mermaid,
+                         "sequenceDiagram\n    participant Caller as Caller\n    Caller->>Service: checkoutUrl()\n")
+
+    def test_a_number_names_one_place_in_the_code(self) -> None:
+        source = "sequenceDiagram\n    A->>B: [4] first\n    B->>A: [4] second\n"
+        kept = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source, "links": [
+            {"element": "first", "file": "a.cs", "line": 10, "symbol": "first", "number": 4},
+            {"element": "second", "file": "b.cs", "line": 20, "symbol": "second", "number": 4},
+        ]}]})[0].links
+        self.assertEqual([link.element for link in kept], ["first"])
+
+    def test_an_element_is_stored_without_its_number(self) -> None:
+        source = "sequenceDiagram\n    A->>B: [4] SubmitAsync(x)\n"
+        (diagram,) = self._linked([self._link_item(element="[4] SubmitAsync(x)", number=4, symbol="SubmitAsync")],
+                                  source=source)
+        self.assertEqual(diagram.links[0].element, "SubmitAsync(x)")
 
 
 class DiagramCacheTests(unittest.TestCase):

@@ -21,7 +21,9 @@ from engine import protocol
 from engine.cache import ExplanationCache, project_folder
 from engine.claude.cli import build_env, run_claude
 from engine.claude.session import SessionStore
-from engine.orchestrator import EngineError, Orchestrator
+from engine.diagrams import Link
+from engine.orchestrator import EngineError, Orchestrator, _reading_folders
+from engine.models.request import BadRequest, parse_explain
 from engine.models.response import NO_DETAIL_TEXT
 from engine.org import Section
 from engine.org import parse as parse_document
@@ -1101,6 +1103,153 @@ class DiagramPipelineTests(PipelineCase):
                 emit = await self._ask(orchestrator, explained, "Draw checkoutUrl?", "d-1")
         self.assertEqual([error["code"] for error in emit.of_type("error")], ["explanation_missing"])
         self.assertEqual(self._diagram_files(explained), [], "no file is left without a stored answer")
+
+    async def test_code_links_are_checked_against_the_project_before_they_are_stored(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="links")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            emit = await self._ask(orchestrator, explained, "Draw the calls?", "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(emit.of_type("result")[0]["diagrams"],
+                         [{"file": "checkout-flow.mmd", "title": "Calls from Caller to Service"}])
+        text = (self._folder(explained) / "checkout-flow.mmd").read_text(encoding="utf-8")
+        jumps = [json.loads(line[len("%% jump "):]) for line in text.splitlines() if line.startswith("%% jump ")]
+        # The arrow from Service into Caller had no link that checked out, so it points at Caller's line.
+        self.assertEqual(jumps, [
+            {"element": "Caller", "file": "lisp/sample.el", "line": 1, "number": 1},
+            {"element": "url", "file": "lisp/sample.el", "line": 1, "number": 1, "approximate": True},
+        ])
+        self.assertIn("participant Caller as [1] Caller", text)
+        self.assertIn("Service-->>Caller: [1] url", text)
+        self.assertNotIn("[2]", text, "the number of the link that failed is taken off its label")
+
+
+class ModifyDiagramPipelineTests(PipelineCase):
+    async def _diagram(self, orchestrator) -> dict:
+        """Explain the file and ask for a diagram; return the explanation."""
+        emit = Collector()
+        await orchestrator.handle_explain(explain_message(self.project, self.source, request_id="m-0"), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        explained = emit.of_type("result")[0]
+        section = explained["sections"][0]
+        asked = explain_message(self.project, self.source, task="follow_up",
+                                target=(section["source_start"], section["source_end"]),
+                                question="Draw checkoutUrl?", view="view-modify-chat", request_id="m-1",
+                                explanation_key=explained["explanation_key"])
+        answer = Collector()
+        await orchestrator.handle_explain(asked, answer, "o")
+        self.assertEqual(answer.of_type("error"), [], answer.messages)
+        return explained
+
+    def _change(self, explained: dict, diagram: str, question: str, request_id: str) -> dict:
+        section = explained["sections"][0]
+        return explain_message(self.project, self.source, task="modify_diagram",
+                               target=(section["source_start"], section["source_end"]),
+                               view="view-modify", request_id=request_id,
+                               explanation_key=explained["explanation_key"], question=question, diagram=diagram)
+
+    async def test_a_change_rewrites_the_diagram_and_records_the_question(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._diagram(orchestrator)
+        folder = Path(explained["cache_path"]).parent
+        original = (folder / "checkout-url.mmd").read_text(encoding="utf-8")
+        # The orchestrator copies the environment when it is made, so it is made under the change's mode.
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="modify")):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(self._change(explained, "checkout-url.mmd", "Add a retry", "m-2"),
+                                              emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "modify_diagram")
+        self.assertEqual(result["diagrams"], [{"file": "checkout-url.mmd", "title": "Flow with a retry"}])
+        changed = (folder / "checkout-url.mmd").read_text(encoding="utf-8")
+        self.assertIn("[4] retry()", changed)
+        self.assertIn('%% jump {"element":"retry()","file":"lisp/sample.el","line":1,"number":4}', changed)
+        self.assertNotEqual(changed, original)
+        self.assertEqual((folder / "checkout-url.previous.mmd").read_text(encoding="utf-8"), original)
+        self.assertIn("Add a retry", result["document"])
+        self.assertIn("[[file:checkout-url.mmd][Flow with a retry]]", result["document"])
+        self.assertNotIn("participant Caller", result["document"], "the document keeps the link, not the diagram")
+
+    async def test_a_diagram_the_explanation_does_not_link_to_is_refused(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._diagram(orchestrator)
+        folder = Path(explained["cache_path"]).parent
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="modify")):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(self._change(explained, "other.mmd", "Change it", "m-2"), emit, "o")
+        self.assertEqual([error["code"] for error in emit.of_type("error")], ["explanation_missing"])
+        self.assertFalse((folder / "other.mmd").exists())
+
+    async def test_an_answer_without_a_valid_diagram_leaves_the_file_as_it_was(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._diagram(orchestrator)
+        folder = Path(explained["cache_path"]).parent
+        original = (folder / "checkout-url.mmd").read_text(encoding="utf-8")
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="modify_none")):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(self._change(explained, "checkout-url.mmd", "Change it", "m-2"),
+                                              emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["diagrams"], [])
+        self.assertEqual((folder / "checkout-url.mmd").read_text(encoding="utf-8"), original)
+        self.assertFalse((folder / "checkout-url.previous.mmd").exists())
+        self.assertIn("Nothing in the code calls for a change.", result["document"])
+
+    def test_a_diagram_name_must_be_a_diagram_file_name(self) -> None:
+        explained = {"explanation_key": "a" * 64, "sections": [{"source_start": 1, "source_end": 7}]}
+        for name in ("../checkout-url.mmd", "checkout-url.org", "folder/x.mmd"):
+            with self.assertRaises(BadRequest):
+                parse_explain(self._change(explained, name, "Change it", "m-9"))
+
+
+class SiblingFolderPipelineTests(PipelineCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # self.project is base/project, so its sibling folder is base, and base/frontend is a sibling project.
+        self.base = Path(self._tmp.name).resolve()
+        self.submit = self.base / "frontend" / "src" / "checkout.ts"
+        self.submit.parent.mkdir(parents=True)
+        self.submit.write_text("export const x = 1;\nexport function submit() {}\n", encoding="utf-8")
+        self._elsewhere = tempfile.TemporaryDirectory()
+        self.addCleanup(self._elsewhere.cleanup)
+        self.elsewhere = Path(self._elsewhere.name).resolve() / "other.ts"
+        self.elsewhere.write_text("export const x = 1;\nexport function submit() {}\n", encoding="utf-8")
+
+    async def test_claude_gets_the_sibling_folder_with_add_dir_and_is_told_about_it(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(explain_message(self.project, self.source), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        argv = self._calls()[-1]
+        self.assertEqual(argv[argv.index("--add-dir") + 1:], [str(self.base)])
+        self.assertIn(str(self.base), argv[argv.index("--append-system-prompt") + 1])
+
+    async def test_a_link_into_a_sibling_project_holds_and_one_elsewhere_does_not(self) -> None:
+        orchestrator, _ = self._orchestrator()
+        request = parse_explain(explain_message(self.project, self.source))
+
+        def link(path: str) -> Link:
+            return Link(element="Front end", file=path, line=2, symbol="submit", number=1)
+
+        self.assertTrue(orchestrator._link_holds(request, link(str(self.submit))))
+        self.assertTrue(orchestrator._link_holds(request, link("../frontend/src/checkout.ts")))
+        relative_elsewhere = os.path.relpath(self.elsewhere, self.project)
+        self.assertFalse(orchestrator._link_holds(request, link(relative_elsewhere)))
+
+    def test_nothing_is_readable_beyond_the_project_when_it_sits_in_the_home_folder(self) -> None:
+        with mock.patch("pathlib.Path.home", return_value=self.base):
+            self.assertEqual(_reading_folders(self.project), ())
+        with mock.patch("pathlib.Path.home", return_value=self.base.parent):
+            self.assertEqual(_reading_folders(self.project), (self.base,))
 
 
 class SubprocessEngineTests(unittest.TestCase):

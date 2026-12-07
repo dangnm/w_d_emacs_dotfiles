@@ -8,6 +8,7 @@ server.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -24,7 +25,16 @@ from datetime import datetime, timezone
 from engine.claude.cli import build_argv, build_env, dump_schema, locate_claude, run_claude
 from engine.claude.session import SessionRef, SessionStore
 from engine.config import DETAIL_CHUNK_LINES, DETAIL_CONCURRENCY, ENGINE_VERSION, PROGRESS_INTERVAL_S, EngineConfig
-from engine.diagrams import Diagram, linked_files, normalize_diagrams, with_links
+from engine.diagrams import (
+    DIAGRAM_SUFFIX,
+    JUMP_PREFIX,
+    Diagram,
+    Link,
+    complete_links,
+    linked_files,
+    normalize_diagrams,
+    with_links,
+)
 from engine.context.collector import ContextPackage, collect_context, split_lines
 from engine.models.request import (
     DELETE_QUESTION_TASK,
@@ -32,6 +42,7 @@ from engine.models.request import (
     DETAIL_TASK,
     FOLLOW_UP_LINE_TASK,
     FOLLOW_UP_TASK,
+    MODIFY_DIAGRAM_TASK,
     SECTION_TASK,
     WHOLE_FILE_TASK,
     BadRequest,
@@ -62,6 +73,8 @@ Emit = Callable[[dict[str, Any]], Awaitable[None]]
 # Bump when the context-building rules change so stale cache entries are ignored.
 CONTEXT_VERSION = 1
 _MAX_ATTEMPTS = 3
+# A code link is checked by reading its file. A larger file is not read, so its links are dropped.
+MAX_LINK_FILE_BYTES = 2_000_000
 
 
 class EngineError(Exception):
@@ -181,6 +194,9 @@ class Orchestrator:
     # -- pipeline ----------------------------------------------------------
 
     async def _run(self, req: ExplainRequest, emit: Emit) -> None:
+        if req.task == MODIFY_DIAGRAM_TASK:
+            await self._run_modify_diagram(req, emit)
+            return
         if req.task in (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK):
             await self._run_follow_up(req, emit)
             return
@@ -335,13 +351,46 @@ class Orchestrator:
             for diagram in diagrams:
                 name = self._cache.free_diagram_name(root, relpath, diagram.name)
                 final = replace(diagram, name=name)
-                self._cache.put(self._cache.diagram_folder(root, relpath) / final.file_name, final.mermaid)
+                self._cache.put(self._cache.diagram_folder(root, relpath) / final.file_name, final.file_text)
                 stored.append(final)
         except OSError as exc:
             self._discard_diagrams(req, stored)
             raise EngineError("internal", f"could not save a diagram: {exc.strerror or exc}",
                               retryable=True) from exc
         return stored
+
+    def _checked_links(self, req: ExplainRequest, diagrams: list[Diagram]) -> list[Diagram]:
+        """Keep the code links whose file, line and symbol hold up against the project.
+
+        A diagram keeps its other links when one is wrong, and the answer is never refused
+        for a bad link: a link that cannot be checked is simply not stored.
+        """
+        checked: list[Diagram] = []
+        for diagram in diagrams:
+            kept = tuple(link for link in diagram.links if self._link_holds(req, link))
+            if len(kept) < len(diagram.links):
+                log.info("dropped %d code link(s) that did not match the project",
+                         len(diagram.links) - len(kept))
+            # Arrows that the answer left without a link get one, after the checks above.
+            checked.append(complete_links(replace(diagram, links=kept)))
+        return checked
+
+    def _link_holds(self, req: ExplainRequest, link: Link) -> bool:
+        """Return True when LINK's file is inside the project or its sibling folder, and its line holds its symbol."""
+        root = Path(str(req.project_root)).resolve()
+        folders = [root, *_reading_folders(req.project_root)]
+        try:
+            target = (root / link.file).resolve()
+            if not any(target.is_relative_to(folder) for folder in folders) or not target.is_file():
+                return False
+            if target.stat().st_size > MAX_LINK_FILE_BYTES:
+                return False
+            lines = target.read_text(encoding="utf-8").split("\n")
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+        if not 1 <= link.line <= len(lines):
+            return False
+        return link.symbol in lines[link.line - 1]
 
     def _discard_diagrams(self, req: ExplainRequest, diagrams: list[Diagram]) -> None:
         for diagram in diagrams:
@@ -386,6 +435,51 @@ class Orchestrator:
         await emit(protocol.progress(req.id, "validating", _elapsed(started), 0))
         return ctx, call
 
+    async def _run_modify_diagram(self, req: ExplainRequest, emit: Emit) -> None:
+        """Change one diagram of an explanation, as the reader asks, and record the question.
+
+        The section whose question links to the diagram is the one the change belongs to.
+        The new diagram is checked like any other, and it replaces the diagram file in place.
+        The file it replaces is kept beside it as <name>.previous.mmd. When the answer gives
+        no valid diagram, the file is left as it was, and the answer is still recorded.
+        """
+        stored = self._load(req, req.explanation_key or "")
+        if stored is None:
+            raise EngineError("explanation_missing",
+                              "this explanation is no longer cached; press g to explain the file again")
+        _path, _text, doc = stored
+        section = _section_linking(doc, req.diagram or "")
+        if section is None:
+            raise EngineError("explanation_missing", "that diagram is no longer in the explanation")
+        folder = self._cache.diagram_folder(str(req.project_root), req.file_relpath)
+        diagram_path = folder / (req.diagram or "")
+        try:
+            old_text = diagram_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise EngineError("explanation_missing", "the diagram file is no longer there") from exc
+        section_req = replace(req, target=Target(start_line=section.source_start, end_line=section.source_end))
+        ctx, call = await self._ask_model(section_req, emit, MODIFY_DIAGRAM_TASK, FOLLOW_UP_SCHEMA,
+                                          extra=_modify_values(req, old_text))
+        try:
+            answer = normalize_answer(call.structured)
+        except InvalidResponse as exc:
+            raise EngineError("invalid_response", str(exc), retryable=True) from exc
+        stem = (req.diagram or "")[: -len(DIAGRAM_SUFFIX)]
+        changed = normalize_diagrams(call.structured)
+        diagrams = self._checked_links(section_req, [replace(changed[0], name=stem)]) if changed else []
+
+        entry = Question(question=req.question or "", answer=with_links(answer, diagrams),
+                         created_at=_timestamp(), line=None, fingerprint="")
+
+        def add(target: Section) -> None:
+            target.followups.append(entry)
+
+        path, text, updated, _section = self._edit_section(section_req, add)
+        if diagrams:
+            self._cache.put(folder / f"{stem}.previous.mmd", old_text)
+            self._cache.put(diagram_path, diagrams[0].file_text)
+        await emit(self._followup_message(section_req, ctx, entry, call, path, text, updated, diagrams))
+
     async def _run_follow_up(self, req: ExplainRequest, emit: Emit) -> None:
         """Answer one question about a section, or about one line of it, and store the answer.
 
@@ -401,7 +495,7 @@ class Orchestrator:
             answer = normalize_answer(call.structured)
         except InvalidResponse as exc:
             raise EngineError("invalid_response", str(exc), retryable=True) from exc
-        diagrams = self._write_diagrams(req, normalize_diagrams(call.structured))
+        diagrams = self._write_diagrams(req, self._checked_links(req, normalize_diagrams(call.structured)))
 
         fingerprint = detail_fingerprint(lines, req.line, req.line) if req.line is not None else ""
         entry = Question(question=req.question or "", answer=with_links(answer, diagrams),
@@ -694,6 +788,9 @@ class Orchestrator:
         """
         root = str(req.project_root)
         schema_text = dump_schema(schema)
+        folders = _reading_folders(req.project_root)
+        system_prompt = _with_extra_dirs(system_prompt, folders)
+        extra_dirs = tuple(str(folder) for folder in folders)
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             if fresh:
                 ref = SessionRef(session_id=str(uuid.uuid4()), resume=False)
@@ -708,6 +805,7 @@ class Orchestrator:
                 max_budget_usd=self._config.max_budget_usd,
                 model=model,
                 effort=self._config.claude_effort,
+                extra_dirs=extra_dirs,
             )
             log.info("request %s: claude call attempt %d (resume=%s)", req.id, attempt, ref.resume)
             outcome = await run_claude(
@@ -812,6 +910,41 @@ class Orchestrator:
             "cost_usd": cost_usd,
             "duration_ms": duration_ms,
         }
+
+
+def _section_linking(doc: Document, file_name: str) -> Section | None:
+    """Return the section whose question or answer links to the diagram FILE_NAME, or None."""
+    for section in doc.sections:
+        for entry in [*section.followups, *section.line_followups]:
+            if file_name in linked_files(entry.answer):
+                return section
+    return None
+
+
+def _modify_values(req: ExplainRequest, old_text: str) -> dict[str, str]:
+    """Return the prompt values of a diagram change: the diagram as it is, its links, the request.
+
+    The jump lines are read back as the links they are, so that the model keeps the links of
+    code that did not change. The diagram source is given without them.
+    """
+    source_lines: list[str] = []
+    link_lines: list[str] = []
+    for line in old_text.split("\n"):
+        if not line.startswith(JUMP_PREFIX):
+            source_lines.append(line)
+            continue
+        try:
+            link = json.loads(line[len(JUMP_PREFIX):])
+        except ValueError:
+            continue
+        if isinstance(link, dict):
+            link_lines.append(f"  [{link.get('number')}] {link.get('element')} -> "
+                              f"{link.get('file')} line {link.get('line')}")
+    return {
+        "question": req.question or "",
+        "diagram_source": "\n".join(source_lines).rstrip("\n"),
+        "diagram_links": "\n".join(link_lines) or "  (none)",
+    }
 
 
 def _prompt_values(req: ExplainRequest, ctx: ContextPackage) -> dict[str, str]:
@@ -964,6 +1097,29 @@ def _split_range(start: int, end: int, size: int) -> list[tuple[int, int]]:
         ranges.append((cursor, cursor + span - 1))
         cursor += span
     return ranges
+
+
+def _reading_folders(project_root: Path) -> tuple[Path, ...]:
+    """Return the folders outside the project that Claude may read: the folder the project sits in.
+
+    That makes the project's sibling projects readable, such as a front-end repo next to a back-end one.
+    Nothing is returned when that folder is the home folder or the root: a project kept directly in the
+    home folder would otherwise make every file in the home folder readable.
+    """
+    parent = Path(str(project_root)).resolve().parent
+    if parent in (Path.home().resolve(), Path(parent.anchor)):
+        return ()
+    return (parent,)
+
+
+def _with_extra_dirs(system_prompt: str, extra_dirs: tuple[Path, ...]) -> str:
+    """Name the folders outside the project that the read-only tools can read, for the model."""
+    if not extra_dirs:
+        return system_prompt
+    listed = "\n".join(f"- {folder}" for folder in extra_dirs)
+    return (f"{system_prompt}\n\nBesides the project root, the read-only tools can read these folders. "
+            "When the code you need is in one of them, read it there, and link a file in one of them by its "
+            f"absolute path:\n{listed}")
 
 
 def _timestamp() -> str:

@@ -221,6 +221,42 @@ taller or wider than the pane can be moved with `h`, `j`, `k` and `l`: they move
 down, up and right, and stop at the picture's edges. Zoom in to see a large diagram in
 detail.
 
+**Clicking a part of the picture** opens the code behind it. The participants and messages of a
+sequence diagram, and the nodes of a flowchart, can each have a code link. Click the part, and the
+window to the left of the diagram shows the linked file at its line, with that line flashed. The
+file can be any file of the project, so a message that calls into another class opens that class.
+The diagram stays open and keeps the focus, so the next click works without a key. Clicking empty
+space does nothing.
+
+Claude writes the links when it draws the diagram. The engine checks each one before it is saved:
+the file must be inside the project, the element must be in the diagram, and the identifier given
+must be written on the line. A link that fails is left out, and the diagram keeps its other links.
+Diagrams made before this change have no links, so they do not respond to clicks.
+
+**Every arrow into code points somewhere.** An arrow into a class that the answer gave no line of
+its own is linked to the line of that class, and its label gets the class's number. Such a link is
+marked approximate: the message says so when you open it. An arrow with its own link opens the
+line where the call is made, so a return arrow such as `CheckoutUrl` opens the call that returns
+it. Arrows that point to the same line share its number.
+
+**Opening the code from the keyboard.** Each part that has a code link shows its number in its
+label, in square brackets, for example `[1] Caller` or `[2] checkoutUrl()`. In the diagram view,
+type the number and press RET. When no longer number starts with what you have typed, the code
+opens at once, so `3` opens straight away when there is no 30 to 39. `DEL` takes back a digit. The
+numbers work before the picture has been measured, so they do not wait for the SVG.
+
+The first click needs the diagram's SVG, which Emacs renders in the background when you press `v`,
+once for each diagram. A click made in the first seconds can report that the links are not ready.
+
+**Changing a diagram by asking.** In the diagram view, press `a`. The question box replaces the key
+table, so you can type what to change, for example "add a retry from Caller to Service" or "make
+the return arrow dashed", and press RET. The agent answers with the changed diagram, which is drawn
+again in the same view. The question and its answer are added to the explanation, under the
+section that holds the diagram. The diagram file is rewritten under the same name, and the version
+before it is kept beside it as `<name>.previous.mmd`, so you can copy it back by hand. A change that
+gives no valid diagram leaves the picture as it was, and the answer still appears in the
+explanation. Press `a` again to change the diagram once more, or `q` to go back.
+
 Install the Mermaid CLI once, with Node.js 18.19 or newer:
 
 ```sh
@@ -266,7 +302,9 @@ that:
 
 1. `--restricted`: the CLI removes Bash and other code-running tools, ignores
    your user, project, and local settings (so your hooks do not run), and
-   confines file tools to the project directory.
+   confines file tools to the project directory and its sibling folders: the
+   folder the project sits in (passed as `--add-dir`), so a project can read
+   the other projects beside it. Not used when that folder is your home folder.
 2. `--tools Read,Grep,Glob` limits the built-in tools to read-only ones.
 3. `--allowedTools` pre-approves only those tools.
 4. `--disallowedTools` explicitly denies Bash, Edit, Write, NotebookEdit,
@@ -305,7 +343,7 @@ NDJSON messages with `nc -U PATH`.
 Run from this directory:
 
 ```sh
-# Engine: 192 tests, including real-socket and subprocess end-to-end tests.
+# Engine: 207 tests, including real-socket and subprocess end-to-end tests.
 # They use tests/fixtures/fake_claude.py, so no API calls are made.
 python3 -m unittest discover -s tests -t . -p 'test_*.py'
 
@@ -358,6 +396,14 @@ PROTOCOL.md        wire contract between Emacs and the engine
 - **The pane shows "Could not render ... with mmdc"**: the diagram has a syntax error.
   Press `e`, fix the `.mmd` file, and press `v` again. The picture is drawn again, because
   its name depends on the source.
+- **The numbers do not show on the picture**: Claude did not number the parts, or the number is
+  not on the line of its part, and the engine dropped that link. Ask the question again. If the
+  picture shows an error, the number keys still work, but the numbers are not drawn.
+- **A click on the diagram says the links are not available**: the diagram has no code links, or
+  its SVG could not be read. The message gives the reason. An older diagram has no links, and a
+  new one can be made by asking the question again.
+- **A click opens the wrong line**: the engine checks that the symbol is on the line, but not that
+  the line is the right code. Ask again, or fix the `%% jump` line in the `.mmd` file.
 - **A question that needed a diagram got only text**: Claude decides when a diagram is
   worth it. Ask for it directly, such as "draw a sequence diagram of X".
 

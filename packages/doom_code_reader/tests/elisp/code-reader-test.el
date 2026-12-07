@@ -2660,5 +2660,299 @@ exit 0"
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
 
+(ert-deftest code-reader-test-diagram-jump-lines-are-read-as-code-links ()
+  "The `%% jump' lines of a diagram file are its code links; other lines are ignored."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (source (expand-file-name "flow.mmd" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file source
+            (insert "sequenceDiagram\n    participant Caller\n"
+                    "%% jump {\"element\":\"Caller\",\"file\":\"lisp/sample.el\",\"line\":1,\"number\":1}\n"
+                    "%% jump not json\n"
+                    "%% jump {\"element\":\"Caller\"}\n"))
+          (should (equal (code-reader-diagram--links source)
+                         '((:element "Caller" :file "lisp/sample.el" :line 1 :number 1 :approximate nil)))))
+      (delete-directory dir t))))
+
+(defconst code-reader-test--svg-fixture
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 120\">
+<style>.actor { fill: #eee; }</style>
+<g class=\"actor actor-top\"><rect x=\"10\" y=\"10\" width=\"60\" height=\"30\"/><text class=\"actor actor-box\" x=\"40\" y=\"28\">Caller</text></g>
+<g class=\"actor actor-top\"><rect x=\"120\" y=\"10\" width=\"60\" height=\"30\"/><text class=\"actor actor-box\" x=\"150\" y=\"28\">Service</text></g>
+<text class=\"messageText\" x=\"50\" y=\"58\">checkoutUrl()</text>
+<line class=\"messageLine0\" x1=\"40\" y1=\"64\" x2=\"150\" y2=\"64\"/>
+<g id=\"mermaid-1-flowchart-A-0\" class=\"node\" transform=\"translate(100, 90)\"><rect x=\"-10\" y=\"-8\" width=\"20\" height=\"16\"/></g>
+</svg>
+"
+  "A small SVG, drawn as Mermaid draws a sequence diagram and a flowchart node.")
+
+(defun code-reader-test--click-map ()
+  "Return the click map of the fixture SVG, for links to Caller, the message, node A and Gateway."
+  (let ((svg (make-temp-file "cr-svg" nil ".svg")))
+    (unwind-protect
+        (progn
+          (with-temp-file svg (insert code-reader-test--svg-fixture))
+          (code-reader-diagram--build-map
+           svg (list (list :element "Caller" :file "lisp/sample.el" :line 1)
+                     (list :element "checkoutUrl()" :file "lisp/sample.el" :line 5)
+                     (list :element "A" :file "lisp/sample.el" :line 2)
+                     (list :element "Gateway" :file "lisp/sample.el" :line 3))))
+      (delete-file svg))))
+
+(ert-deftest code-reader-test-diagram-click-map-finds-the-parts-of-a-sequence-and-a-node ()
+  "The map keeps the links whose element is in the picture, and the picture's viewBox."
+  (let* ((map (code-reader-test--click-map))
+         (hits (mapcar (lambda (hit) (plist-get (car hit) :element)) (plist-get map :hits))))
+    (should (equal (plist-get map :viewbox) '(0 0 200 120)))
+    (should (equal hits '("Caller" "checkoutUrl()" "A")))))
+
+(ert-deftest code-reader-test-diagram-click-picks-the-element-under-the-pointer ()
+  "A click on a participant, a message or a node finds its link; empty space finds none.
+The picture is 400 by 240 pixels, so the SVG is drawn at twice its size."
+  (let ((map (code-reader-test--click-map)))
+    (cl-flet ((element-at (x y)
+                (plist-get (code-reader-diagram--link-at map x y 400 240) :element)))
+      (should (equal (element-at 100 60) "Caller"))
+      (should (equal (element-at 200 128) "checkoutUrl()"))
+      (should (equal (element-at 200 180) "A"))
+      ;; Three pixels outside the Caller box, which is within the tolerance.
+      (should (equal (element-at 17 50) "Caller"))
+      (should-not (element-at 10 10)))))
+
+(ert-deftest code-reader-test-diagram-svg-with-html-labels-still-gives-its-parts ()
+  "Mermaid's HTML labels can hold <br> and &nbsp;, which XML does not know; the parts are still found."
+  (let ((svg (make-temp-file "cr-svg" nil ".svg")))
+    (unwind-protect
+        (progn
+          (with-temp-file svg
+            (insert "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\">"
+                    "<g id=\"mermaid-2-flowchart-B-0\" class=\"node\" transform=\"translate(50, 25)\">"
+                    "<rect x=\"-20\" y=\"-10\" width=\"40\" height=\"20\"/>"
+                    "<foreignObject x=\"-18\" y=\"-8\" width=\"36\" height=\"16\">"
+                    "<div>first<br>second&nbsp;line</div></foreignObject></g></svg>"))
+          (let* ((map (code-reader-diagram--build-map
+                       svg (list (list :element "B" :file "lisp/sample.el" :line 1))))
+                 ;; The node is in the middle of the 100 by 50 picture, drawn 200 by 100 pixels.
+                 (hit (code-reader-diagram--link-at map 100 50 200 100)))
+            (should (equal (plist-get hit :element) "B"))))
+      (delete-file svg))))
+
+(ert-deftest code-reader-test-diagram-jump-shows-the-linked-line-in-the-left-window ()
+  "A click opens the linked line in the window left of the diagram, in this file or
+in another file of the project, and the diagram keeps the focus."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-jump" t)))
+         (here (expand-file-name "a.el" dir))
+         (other (expand-file-name "lisp/b.el" dir)))
+    (make-directory (file-name-directory other) t)
+    (with-temp-file here (insert "one\ntwo\nthree\n"))
+    (with-temp-file other (insert "alpha\nbeta\ngamma\ndelta\nepsilon\n"))
+    (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+           (source (find-file-noselect here))
+           (view (code-reader-view--create :file here :project-root dir
+                                           :source-buffer source :explanation-buffer explanation)))
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (let* ((left (selected-window))
+                   (right (split-window left nil 'right)))
+              (set-window-buffer left source)
+              (set-window-buffer right explanation)
+              (with-selected-window right
+                (code-reader-diagram--jump view right "a.el" 2 nil))
+              (should (eq (window-buffer left) source))
+              (should (= (window-point left)
+                         (with-current-buffer source
+                           (save-excursion (goto-char (point-min)) (forward-line 1) (point)))))
+              ;; The diagram has the focus, and the jump must leave it there.
+              (select-window right)
+              (code-reader-diagram--jump view right "lisp/b.el" 4 "Service")
+              (should (equal (buffer-file-name (window-buffer left)) other))
+              (should (= (window-point left)
+                         (with-current-buffer (window-buffer left)
+                           (save-excursion (goto-char (point-min)) (forward-line 3) (point)))))
+              (should (eq (selected-window) right))))
+        (dolist (buffer (list explanation source (get-file-buffer other)))
+          (when (buffer-live-p buffer)
+            (kill-buffer buffer)))
+        (delete-other-windows)
+        (delete-directory dir t)))))
+
+(ert-deftest code-reader-test-diagram-approximate-jump-says-so ()
+  "A link made for an arrow with no line of its own says that it points at the class's line."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-jump" t)))
+         (file (expand-file-name "a.el" dir)))
+    (with-temp-file file (insert "one\ntwo\nthree\n"))
+    (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+           (source (find-file-noselect file))
+           (view (code-reader-view--create :file file :project-root dir
+                                           :source-buffer source :explanation-buffer explanation)))
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (let* ((left (selected-window))
+                   (right (split-window left nil 'right)))
+              (set-window-buffer left source)
+              (set-window-buffer right explanation)
+              (select-window right)
+              (let (said)
+                (cl-letf (((symbol-function 'message)
+                           (lambda (fmt &rest args) (setq said (apply #'format fmt args)))))
+                  (code-reader-diagram--jump view right "a.el" 2 "url" t))
+                (should (string-match-p "approximate" said)))))
+        (kill-buffer explanation)
+        (kill-buffer source)
+        (delete-other-windows)
+        (delete-directory dir t)))))
+
+(ert-deftest code-reader-test-diagram-mouse-click-opens-the-code ()
+  "A click on the picture is bound to the jump, and the picture's parts are clickable."
+  (should (eq (lookup-key code-reader-diagram-mode-map [mouse-1]) #'code-reader-diagram-click))
+  (should (cl-find "click" code-reader-diagram-guide-rows
+                   :key (lambda (row) (car (car row)))
+                   :test #'equal)))
+
+(ert-deftest code-reader-test-diagram-label-without-its-number-is-the-element ()
+  "A label with its number in front, as the diagram draws it, is still the element."
+  (should (equal (code-reader-diagram--label "[3] Caller") "Caller"))
+  (should (equal (code-reader-diagram--label "  [12]   checkoutUrl()  ") "checkoutUrl()"))
+  (should (equal (code-reader-diagram--label "Service") "Service")))
+
+(ert-deftest code-reader-test-diagram-numbered-labels-still-match-their-element ()
+  "The click map finds a part whose label shows its number, as the diagram draws it."
+  (let ((svg (make-temp-file "cr-svg" nil ".svg"))
+        (numbered (replace-regexp-in-string ">Caller<" ">[1] Caller<"
+                                            code-reader-test--svg-fixture t t)))
+    (unwind-protect
+        (progn
+          (with-temp-file svg (insert numbered))
+          (let* ((map (code-reader-diagram--build-map
+                       svg (list (list :element "Caller" :file "lisp/sample.el" :line 1 :number 1))))
+                 (hits (plist-get map :hits)))
+            (should (= (length hits) 1))
+            (should (equal (plist-get (car (car hits)) :number) 1))))
+      (delete-file svg))))
+
+(ert-deftest code-reader-test-diagram-typed-numbers-open-the-code-of-that-part ()
+  "Typing a number opens the code of the part with that number.  A number that a longer
+number starts with waits for the next digit, RET opens what was typed, and DEL takes a digit back."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :project-root dir
+                                         :explanation-buffer explanation))
+         (diagram (code-reader-diagram--buffer view))
+         (opened nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'code-reader-diagram--jump)
+                   (lambda (_view _window file line element &optional _approximate)
+                     (setq opened (list file line element)))))
+          (should (eq (lookup-key code-reader-diagram-mode-map "3") #'code-reader-diagram-type-digit))
+          (with-current-buffer diagram
+            (setq code-reader-diagram--links
+                  '((:element "Caller" :file "lisp/a.el" :line 1 :number 1)
+                    (:element "Service" :file "lisp/b.el" :line 2 :number 3)
+                    (:element "checkoutUrl()" :file "lisp/c.el" :line 4 :number 12)))
+            ;; 3 is not the start of any longer number, so it opens at once.
+            (let ((last-command-event ?3))
+              (code-reader-diagram-type-digit))
+            (should (equal opened '("lisp/b.el" 2 "Service")))
+            (setq opened nil)
+            ;; 1 waits, because 12 starts with 1.
+            (let ((last-command-event ?1))
+              (code-reader-diagram-type-digit))
+            (should-not opened)
+            (should (equal code-reader-diagram--typed "1"))
+            (code-reader-diagram-delete-digit)
+            (should (equal code-reader-diagram--typed ""))
+            (let ((last-command-event ?1))
+              (code-reader-diagram-type-digit))
+            (let ((last-command-event ?2))
+              (code-reader-diagram-type-digit))
+            (should (equal opened '("lisp/c.el" 4 "checkoutUrl()")))
+            (setq opened nil)
+            ;; RET opens the number typed, even when a longer number exists.
+            (let ((last-command-event ?1))
+              (code-reader-diagram-type-digit))
+            (code-reader-diagram-open-typed)
+            (should (equal opened '("lisp/a.el" 1 "Caller")))
+            (setq opened nil)
+            ;; No part is numbered 7, so nothing opens and the number starts again.
+            (let ((last-command-event ?7))
+              (code-reader-diagram-type-digit))
+            (should-not opened)
+            (should (equal code-reader-diagram--typed ""))))
+      (kill-buffer diagram)
+      (kill-buffer explanation)
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-a-asks-to-change-the-diagram ()
+  "In the diagram view, a is bound to the ask that changes the diagram."
+  (should (eq (lookup-key code-reader-diagram-mode-map "a") #'code-reader-diagram-ask))
+  (should (cl-find "a" code-reader-diagram-guide-rows
+                   :key (lambda (row) (car (car row)))
+                   :test #'equal)))
+
+(ert-deftest code-reader-test-diagram-a-asks-in-visual-and-operator-state ()
+  "Under evil, a asks in motion, visual and operator state.
+Visual and operator state read a as the prefix of a text object, so the diagram
+binds its own a there too.  The diagram has no text to select."
+  (skip-unless (locate-library "evil"))
+  (require 'evil)
+  (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
+         (diagram (code-reader-diagram--buffer view)))
+    (unwind-protect
+        (with-current-buffer diagram
+          (evil-local-mode 1)
+          (should (equal (mapcar (lambda (enter) (funcall enter) (key-binding "a"))
+                                 '(evil-motion-state evil-visual-state evil-operator-state))
+                         '(code-reader-diagram-ask code-reader-diagram-ask
+                                                   code-reader-diagram-ask))))
+      (kill-buffer diagram))))
+
+(ert-deftest code-reader-test-chat-header-names-the-diagram-it-changes ()
+  "The question box of a diagram says which diagram the question changes."
+  (should (string-match-p "Change the diagram x.mmd"
+                          (code-reader-chat--subject-header (list :diagram "x.mmd" :after #'ignore))))
+  (should (string-match-p "RET sends"
+                          (code-reader-chat--subject-header (list :diagram "x.mmd" :after #'ignore)))))
+
+(ert-deftest code-reader-test-chat-change-request-names-the-diagram-and-explanation ()
+  "A change request names the diagram file and the explanation it changes, with a view of its own."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-change" t)))
+         (file (expand-file-name "a.el" dir))
+         (key (make-string 64 ?a)))
+    (with-temp-file file (insert "one\ntwo\n"))
+    (let* ((source (find-file-noselect file))
+           (view (code-reader-view--create :file file :project-root dir
+                                           :source-buffer source :explanation-key key)))
+      (unwind-protect
+          (let ((request (code-reader-chat--modify-request view (list :diagram "x.mmd") "Add a retry" "c-9")))
+            (should (equal (plist-get request :task) "modify_diagram"))
+            (should (equal (plist-get request :diagram) "x.mmd"))
+            (should (equal (plist-get request :question) "Add a retry"))
+            (should (equal (plist-get request :explanation_key) key))
+            (should (string-suffix-p "#change-c-9" (plist-get request :view))))
+        (kill-buffer source)
+        (delete-directory dir t)))))
+
+(ert-deftest code-reader-test-chat-answer-to-a-change-goes-to-the-diagram ()
+  "The answer to a change is given to the diagram that asked, and the box forgets the change."
+  (let* ((view (code-reader-view--create))
+         (seen nil)
+         (subject (list :diagram "x.mmd" :after (lambda (event) (setq seen event))))
+         (code-reader-chat--pending (list (cons "c-1" view)))
+         (code-reader-chat--subjects (list (cons "c-1" subject))))
+    (cl-letf (((symbol-function 'code-reader-chat--on-answer) (lambda (_view _event) nil)))
+      (should (code-reader-chat-handle-event (list :id "c-1" :type "result" :answer "Added a retry.")))
+      (should (equal (plist-get seen :answer) "Added a retry."))
+      (should-not code-reader-chat--subjects)
+      (should-not code-reader-chat--pending))))
+
+(ert-deftest code-reader-test-diagram-change_after_a_closed_diagram_does_nothing ()
+  "An answer that comes after the diagram was closed draws nothing and does not fail."
+  (let ((buffer (generate-new-buffer " *cr-diagram-gone*")))
+    (kill-buffer buffer)
+    (should-not (code-reader-diagram--after-change buffer (list :answer "Done." :diagrams nil)))))
+
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

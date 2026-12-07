@@ -136,6 +136,30 @@ Adds a line-by-line explanation to one lines group only: the highlighted section
 
 Only that group's pieces are explained, so one request is one model call for a section of up to 40 lines. The other sections keep their details. The result is a `result` event with `task: "explain_detail_section"`, with the same fields as `explain_detail`. If the explanation has no section with exactly that target, the request fails with `explanation_missing` and no model call is made.
 
+### `explain` with task `modify_diagram`
+
+Changes one diagram of an explanation, as the reader asks, and records the question in the
+explanation.
+
+- `task`: `"modify_diagram"`. `question` (required, at most 2000 characters) is the change asked for.
+  `diagram` (required) is the diagram's file name, such as `checkout-url.mmd`. It must match
+  `[A-Za-z0-9][A-Za-z0-9-]*\.mmd`, so it names a file in the explanation's folder and nothing else.
+- `explanation_key`: required. `target` may be any lines of the file: the engine uses the section
+  whose question or answer links to the diagram. `view`: use an id of its own, for example
+  `"<file>#change-<id>"`, so the request does not supersede the explanation.
+- The request fails with `explanation_missing` when the explanation is not cached, when no section
+  links to the diagram, or when the diagram file is missing. Nothing is written in those cases.
+- Claude is asked with the current diagram (its jump lines are taken out), its code links, and the
+  question. It answers with `answer` and `diagrams`, as for a follow-up question.
+- If the answer gives one valid diagram, its links are checked as for any diagram, and the file is
+  rewritten in place under the same name. The file it replaces is kept beside it as
+  `<name>.previous.mmd`. If the answer gives no valid diagram, the file is left as it was.
+- Either way, the question and its answer are added under the section. A changed diagram is linked
+  from the answer as `Diagram: [[file:NAME.mmd][TITLE]]`, like a new diagram.
+- The result is a `result` event with `task: "modify_diagram"`, carrying `question`, `answer`,
+  `target` (the section), `document`, `sections`, `diagrams` (as `{file, title}`, empty when the
+  file was not changed), `cache_path`, and the usual session and cost fields.
+
 ### `cancel`
 ```json
 {"type": "cancel", "id": "r-42"}
@@ -337,13 +361,34 @@ diagram:
   `flowchart`, `graph`, `classDiagram`, `stateDiagram`, `erDiagram` and so on, after any `%%`
   lines). A code fence around the source is removed. Anything else is dropped, and the answer
   is kept without a link to it.
+- A diagram may have `links`, at most 30. Each link is `{element, file, line, symbol, number}`: an element
+  of the diagram (a participant's display name or alias, a message's text, or a flowchart node id),
+  the file relative to the project root, the line counted from 1, and an identifier that must be
+  written on that line. The engine keeps a link only when the element is in the Mermaid source (as
+  a whole word, for an identifier), the file is inside the project root after `realpath`, and the
+  line holds the symbol. A file over 2 MB is not read, so its links are dropped.
+- The kept links are written after the Mermaid source, one comment line each, for example
+  `%% jump {"element":"Caller","file":"lisp/sample.el","line":1}`. Mermaid ignores comment lines,
+  so the diagram is drawn as it was. The symbol is checked but not written. The number is written.
+- The `number` is the number that the diagram shows in the element's label, as `[number]`, on the
+  same line as the element. It is from 1 to 99, and each number is used by one link in a diagram.
+  The reader types it to open the link's code. Links that share a number share their file and
+  line, because a number names one place in the code. The element is stored without its number.
+- Every arrow into a linked participant gets a link. When the answer gave the arrow none of its
+  own, the engine links it to the line of the participant it goes into, with that participant's
+  number, and marks the jump line `"approximate":true`. The arrow's label in the Mermaid source
+  takes that number. The engine checks links before this step, so only checked links are used.
+- A number in a label that no link uses is taken off the label, so the diagram shows only numbers
+  that open something.
 - If the answer cannot be stored, the diagram files written for it are removed.
 - A diagram file is removed when the explanation no longer links to it: when its question is
   deleted, when its section is refreshed, or when the explanation is regenerated. Other diagram
   files are kept.
 
-The Emacs client renders a diagram from its file when the reader asks, with the Mermaid CLI.
-The engine does not render a diagram, and it does not check its syntax.
+The Emacs client renders a diagram from its file when the reader asks, with the Mermaid CLI, and
+renders it again as SVG for the positions of its parts. A click on a part opens its linked file
+at the linked line, which may be another file of the project. The engine does not render a
+diagram, and it does not check its syntax.
 
 ## Lifecycle notes for the frontend
 

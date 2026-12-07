@@ -75,7 +75,7 @@ The cache directory is the shared state. Emacs may read it without the engine. O
 | `claude/session.py` | `SessionStore`: one Claude session per (project root, explanation language), in `sessions.json`. Resumed with `--resume`. |
 | `org.py` | The document format. `render()` is the only writer, `parse()` the only reader. Body text is indented, so model text cannot start a heading. |
 | `cache.py` | `ExplanationCache`: folder layout, `locate()` by key prefix then full-key check, atomic `put()`, `count()`, `clear()`. Also writes and removes diagram files beside the documents. |
-| `diagrams.py` | Mermaid diagrams in answers (§18): checks the source, makes the file name, writes the Org link line, reads the links back. Claude returns the source; the engine stores it. |
+| `diagrams.py` | Mermaid diagrams in answers (§18): checks the source, makes the file name, writes the Org link line, checks the code links against the element names, writes the `%% jump` lines. Claude returns the source; the engine stores it. |
 | `orchestrator.py` | Pipeline for `explain`, `follow_up`, `explain_section`, `delete_question`. Carries questions over on full regeneration. Builds result messages. |
 
 ### 4.2 Emacs frontend (`doom/code-reader/`)
@@ -92,7 +92,7 @@ The cache directory is the shared state. Emacs may read it without the engine. O
 | `code-reader-chat.el` | Question box in the bottom panel. Sends `follow_up`. |
 | `code-reader-guide.el` | Key table in the bottom panel, and the rules for entering and leaving the explanation pane. |
 | `code-reader-commands.el` | Interactive commands: open, explain, refresh (confirms), refresh section, delete question (confirms), copy cache path, clear cache (confirms), toggle, close, status, shutdown. |
-| `code-reader-diagram.el` | Shows the diagram that an answer links to (`v`). Renders the file with `mmdc` in a process into the render folder, shows the picture in the explanation window, and restores the explanation on `q` (§18). |
+| `code-reader-diagram.el` | Shows the diagram that an answer links to (`v`). Renders the file with `mmdc` in a process into the render folder, shows the picture in the explanation window, and restores the explanation on `q` (§18). Reads the `%% jump` links, builds the click map from the SVG render, and opens the linked file on a click (§8.9). |
 
 ## 5. The explanation document
 
@@ -219,6 +219,27 @@ The path goes to the kill ring and the clipboard, and the echo area shows it. Cl
 3. The picture (or the CLI's message) is shown in a `code-reader-diagram-mode` buffer in the explanation's window. The explanation buffer is not touched, and the sync code ignores the window while it shows the diagram. A key table is shown in a strip under the picture, in the style of the explanation's key guide, when the window is tall enough. Zoom is a factor (1.0 fits the picture's width to the pane), kept in the buffer. The pixel size of the drawn picture is kept too, so panning with `h`, `j`, `k` and `l` sets the window's horizontal scroll (in columns) and vertical scroll (in pixels) and stops at the picture's edges.
 4. `q` shows the explanation buffer again, with the point and window start saved in step 3.
 
+**8.9 Click a part of the picture (`mouse-1` on the picture)**
+1. `code-reader-diagram-click` reads the offset of the click inside the image (`posn-object-x-y`). The drawn size of the picture is known, so the offset is in the picture's own pixels at any zoom and pan.
+2. After the picture is shown, `code-reader-diagram--load-map` reads the `%% jump` lines of the `.mmd` file, and renders the diagram as SVG into the render folder (`<hash>.svg`, once per source). `code-reader-diagram--build-map` parses that SVG with libxml, after making its HTML labels XML (`&nbsp;`, `<br>`). It collects the rectangles (participants, and the bounds of flowchart node groups after their `translate`), the message lines (`messageLine0`/`messageLine1`), the message labels (`messageText`), and the node groups (`flowchart-<id>-<n>`).
+3. A link's shapes are the participant boxes that hold its label, the box of its message (the label and the nearest arrow), or its node box. `code-reader-diagram--link-at` takes the link whose shape is nearest the click, within 6 pixels, in the picture's own pixels.
+4. `code-reader-diagram--jump` opens the linked file in the window left of the diagram (found with `window-in-direction`, or made by splitting), puts point on the line, and pulses it. The file is read with `find-file-noselect`, so it can be any project file. The diagram keeps the focus.
+
+**8.11 Change a diagram by asking (`a` in the diagram view)**
+1. `code-reader-diagram-ask` takes the diagram's strip (the key table's window) and shows the question box there, with the diagram as its subject (`code-reader-chat-ask-diagram`). The box's header says which diagram it changes.
+2. RET sends the question as a `modify_diagram` request (`code-reader-chat--send-change`), with the diagram's file name, the explanation key, and a view id of its own. The request's target is the whole file, which the engine does not need.
+3. The engine (`_run_modify_diagram`) finds the section whose question links to the diagram (`_section_linking`), and reads the diagram file. It asks Claude with the diagram's source and its links (`_modify_values`, the `modify_diagram.md` prompt), and takes the answer's one diagram. That diagram is checked as any other (`_checked_links`, `complete_links`), and the file is rewritten under its own name, after the old one is kept as `<name>.previous.mmd`.
+4. The question and answer are added under the section, and the result carries the diagram. The explanation's document is updated as for a follow-up.
+5. The answer is routed back by request id: `code-reader-chat-handle-event` calls the subject's `:after` function, which draws the diagram again (`code-reader-diagram--reopen`), and restores the key table in the strip (`code-reader-diagram--show-keys`).
+
+Under evil, the diagram opens in motion state, where `a` is bound to the ask. In visual and operator state evil reads `a` as the start of a text object, so the diagram binds its own `a` there too (`evil-define-key*` with `'(visual operator)`). The ask leaves those states before the question box opens, so no region stays highlighted. The test `code-reader-test-diagram-a-asks-in-visual-and-operator-state` runs only with evil on the load path.
+
+**8.10 Open a part from the keyboard (type its number)**
+1. Claude writes each linked part's number into its label, as `[n]`. The engine keeps a link only when `[n]` is on the line of its element, and each number is used once (`_numbered_on_line`, `_normalize_links`). The number is written as `"number"` in the `%% jump` line.
+2. The links are read from the `.mmd` file when the picture is shown, before the SVG is measured, so the keys work without a click map.
+3. Digits 0 to 9 call `code-reader-diagram-type-digit`, which adds the digit to `code-reader-diagram--typed`. A link opens at once when no longer number starts with what is typed. Otherwise the typed digits wait for the next digit or RET. `RET` calls `code-reader-diagram-open-typed`, and `DEL` calls `code-reader-diagram-delete-digit`. The header shows the digits typed.
+4. The number opens through the same `code-reader-diagram--jump` as a click.
+
 ## 9. Scroll and cursor sync
 
 | Rule | Trigger | Effect | Guard |
@@ -248,7 +269,7 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 
 ## 11. Security model
 
-- Claude runs with `--restricted`, the read-only tools `Read`, `Grep` and `Glob`, `--permission-mode dontAsk`, and no Bash, Edit, Write or web tools. It ignores the user's settings, so hooks do not run. A budget cap applies (default 1.00 USD per call), with effort `low`.
+- Claude runs with `--restricted`, the read-only tools `Read`, `Grep` and `Glob`, `--permission-mode dontAsk`, and no Bash, Edit, Write or web tools. The one folder outside the project that it can read is the folder the project sits in (`_reading_folders`), passed with `--add-dir`, so sibling projects are readable. Not used when that folder is the home folder or the root. Diagram links may point into it. It ignores the user's settings, so hooks do not run. A budget cap applies (default 1.00 USD per call), with effort `low`.
 - File paths must lie under the project root after `realpath`.
 - Explanation keys are checked as 64 hex digits before they become file names.
 - Cache paths are computed by the engine. The client never supplies a path.
@@ -260,13 +281,13 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 
 ## 12. Testing
 
-- **Python** (192 tests): unit tests for parsing, validation, the Org round trip, the cache and diagrams; pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. The diagram pipeline tests cover storage, naming, the three-diagram limit, deletion, refresh, regeneration, clearing, and rollback when an answer cannot be stored.
+- **Python** (216 tests): unit tests for parsing, validation, the Org round trip, the cache, diagrams and the CLI's argv (including `--add-dir`); pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. Sibling folders: the CLI argv gets `--add-dir` with the project's folder, a link into a sibling project holds while one elsewhere does not, and a project in the home folder reads nothing extra. Pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. The diagram pipeline tests cover storage, naming, the three-diagram limit, deletion, refresh, regeneration, clearing, and rollback when an answer cannot be stored.
   `python3 -m unittest discover -s tests -t . -p 'test_*.py'`
-- **ERT** (143 tests, batch; one is skipped unless evil-snipe is on the load path; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
+- **ERT** (159 tests, batch; two are skipped unless evil is on the load path: the evil-snipe test and the `a` test in §8.11; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
   `emacs -Q --batch -L doom/code-reader -L tests/elisp -l tests/elisp/code-reader-test.el -f ert-run-tests-batch-and-exit`
 - **Real CLI** (manual, not in CI): a 77-line file took 23 s and about 1.8 cents. A follow-up question took about 8 s.
 
-**Gaps.** Batch Emacs has no layout, so it cannot check what is on screen. `pos-visible-in-window-p` reads the last redisplay, so the code counts lines with `vertical-motion` instead, and the tests state their premises with the same helper. Not covered: GUI rendering, fringe bars, evil keys, the author's Doom configuration, several Emacs instances on one state directory, and Org versions other than 9.6.15. Diagrams: no test runs the real `mmdc`, and no test looks at the picture on screen (see §18).
+**Gaps.** Batch Emacs has no layout, so it cannot check what is on screen. `pos-visible-in-window-p` reads the last redisplay, so the code counts lines with `vertical-motion` instead, and the tests state their premises with the same helper. Not covered: GUI rendering, fringe bars, evil keys other than `a` (§8.11), the author's Doom configuration, several Emacs instances on one state directory, and Org versions other than 9.6.15. Diagrams: no test runs the real `mmdc`, and no test looks at the picture on screen (see §18).
 
 ## 13. Risks and limitations
 
@@ -287,6 +308,13 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 | 13 | A render takes seconds, and the first one starts Chromium | The reader waits for the picture | The render is a process, so Emacs keeps running. Each picture is kept by its source hash |
 | 14 | The real `mmdc` has not been run on the author's Mac for this feature | The render path is tested with a fake CLI only | Before relying on it: render one diagram with the real CLI and open it with `v` (§14, items 10 and 11) |
 | 15 | A zoomed picture is soft until its sharper render is ready, and each render starts Chromium | The first zoom-in can look blurry for a few seconds | The old picture stays on screen until the new one is ready. Scale is capped by `code-reader-diagram-max-pixels` |
+| 16 | The click positions were read from the installed Mermaid 11.17.2 source (class names `actor`, `messageLine0`, `messageText`, the `flowchart-<id>-<n>` ids), not from a rendered SVG | Clicks may miss, or hit the wrong part, if the real output differs | Check §14 item 12 on the Mac, with the real `mmdc`, before relying on clicks |
+| 17 | The SVG is parsed with libxml, and HTML labels can hold other constructs than `<br>` and `&nbsp;` | A diagram whose SVG does not parse has no clicks | The message shows the parse error. Only `<br>`, `<hr>`, `<wbr>` and `&nbsp;` are made XML so far |
+| 18 | The `[n]` labels are written by Claude, and Mermaid's handling of brackets in participant aliases and message text is not checked here | A label may draw differently, or the whole diagram may fail to render | A failed render shows the mmdc message, and the number keys still work. Check §14 item 14 on the Mac |
+| 19 | An arrow with no link of its own is linked to its target class's line, which is not the call | The reader lands on the class, not the call | The link is marked approximate, and the message says so. The prompt asks for the exact call line first |
+| 20 | `complete_links` rewrites the Mermaid source (it adds `[n]` to arrows and removes numbers that link nothing) | A rewritten label could draw differently from what Claude wrote | The rewrite is tested on the text only. Check §14 item 16 on the Mac |
+| 21 | A change is made by Claude to a diagram that is already drawn, and the engine rewrites the file in place | A bad change replaces a good diagram | The old version is kept as `<name>.previous.mmd`. A change that gives no valid diagram leaves the file alone |
+| 22 | The question box in a diagram view shares the key table's window, so the keys are not shown while a change is asked | The reader cannot see the keys while typing | The keys come back when the answer arrives, or when `q` closes the diagram |
 
 ## 14. Manual review checklist (GUI)
 
@@ -301,6 +329,11 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 9. Page up and page down in the source move the explanation. Single-line moves do too.
 10. `a` on a section, asking for a sequence diagram: the answer ends with a `Diagram:` line, and the `.mmd` file is in the explanation's folder, not in the `.org` file.
 11. `v` on that line: the picture appears in the right pane, with the key table under it. `q` returns to the explanation at the same place, `e` opens the `.mmd` source, `+` and `-` zoom, and `h`, `j`, `k` and `l` move a picture that is larger than the pane.
+12. Click a participant, a message or a node of a diagram that has links: the left window opens the linked file at the line, and the line is flashed. Try a link into another file of the project, and check that the diagram keeps the focus.
+13. Click empty space, or a diagram made before the links existed: a message says why nothing opened.
+14. Ask for a sequence diagram of a function: each linked part shows `[n]` in its label on the picture. Type a number and RET, or type a single digit that no longer number starts with: the code opens, and the line is flashed.
+15. Press `a` in a diagram and ask for a change, for example "add a retry from Caller to Service". The box says which diagram it changes; the diagram is drawn again with the new path, its new part has a number, and the explanation gets the question under its section. `q` goes back to the explanation, and the file `<name>.previous.mmd` holds the old version.
+16. Ask for the submit flow of `UkPayRunAutomatedPaymentsController`: the `CheckoutUrl` return arrow opens the line that calls `SubmitAsync` and shows `[4]`, as `SubmitAsync` does. An arrow the answer gave no line of its own opens the class line and says "approximate".
 
 ## 15. Decisions
 
@@ -319,6 +352,12 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 | Render with `mmdc` to PNG, into a render folder | Mermaid needs a browser to draw. PNG shows labels reliably in Emacs. Explanation folders stay engine-only | SVG, whose labels are drawn with `foreignObject`, which Emacs's SVG renderer may not show (not tested); a browser tab (leaves Emacs) |
 | `v` replaces the explanation in its window, and `q` puts it back | The reader already reads that window. The sync code ignores a window that does not show the explanation, so nothing needs a new guard | A new split or frame (more layout state to restore) |
 | Claude decides when a diagram is worth it | Diagrams are for flows and sequences; a sentence is better for most questions | A diagram on every answer (noise, more output, more cost) |
+| Code links are `%% jump` comments in the `.mmd` file | One file per diagram, and Mermaid ignores comments, so the diagram draws as before | A sidecar JSON file (two files to keep in step); Mermaid's own `click` links (URLs are sanitized unless `securityLevel` is loose) |
+| Click positions come from the SVG beside the PNG | Emacs draws the PNG, which it shows well, and the SVG gives exact boxes and lines | Image pixels alone (no positions); drawing the SVG itself (labels in `foreignObject` may not draw in Emacs) |
+| Numbers are written into the element's label by Claude, so Mermaid draws them with the diagram | The numbers line up with their parts at any zoom, and no image compositing is needed. The engine checks that each number is on its element's line | Drawing badges over the picture (Emacs cannot draw over an image); the engine rewriting the Mermaid source (more syntax to get right) |
+| Every arrow into code gets a link, and one without its own line is linked to its target class's line, marked approximate | A rule the reader can rely on: every arrow points somewhere, and the approximate ones say so | Leaving unlinked arrows without a target (the reader gets nothing); pointing them at the top of the file (line 1 is usings, not the class) |
+| One number per code location, shared by the arrows that land on it | The return arrow `CheckoutUrl` and the call `SubmitAsync` both open line 121, so both show `[4]` | One number per link (the same line would get several numbers) |
+| A cross-file jump opens the file in the left window, and the explanation stays for the diagram's file | The explanation and its sync are per file. A second explanation would be a bigger change | A new explanation view for each file the diagram touches |
 
 ## 16. Questions for reviewers
 
@@ -372,7 +411,9 @@ system), so the tests set the size by hand.
 the picture comes from `mmdc`; a link keeps the Org document readable and keeps the engine the
 only writer; the picture is drawn once per source.
 
-**Status.** The Python tests (192) and the ERT tests (143, one skipped as before) pass. The
+**Clicks.** A click on a part opens its code (§8.9). The engine checks each code link before it is written (§18 flow): the file must be in the project, the element must be in the Mermaid source, and the symbol must be on the line. A link that fails is dropped, and the rest of the diagram keeps its links. Cross-file jumps open the other file in the left window, and the explanation stays for the diagram's own file.
+
+**Status.** The Python tests (216) pass. The ERT tests pass with evil on the load path (158 passing, one skipped for evil-snipe); without evil, 157 pass and two are skipped. The
 real `mmdc` has not been run for this feature yet, so the render step is covered only by the
 fake CLI. Items 10 and 11 of §14 are the checks on the author's Mac, and the look of the
 picture on screen is not tested.
