@@ -11,11 +11,26 @@ SECTION_EXPLANATION_SCHEMA: dict = {
     "required": ["explanation"],
 }
 
-# Answer to a question about one section (task "follow_up").
+# One Mermaid diagram in a follow-up answer. The engine checks the source (engine/diagrams.py).
+_DIAGRAM_ITEM: dict = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string"},
+        "title": {"type": "string"},
+        "mermaid": {"type": "string"},
+    },
+    "required": ["name", "title", "mermaid"],
+}
+
+# Answer to a question about one section or one line (tasks "follow_up" and "follow_up_line").
+# "diagrams" is empty unless the question asks for a diagram.
 FOLLOW_UP_SCHEMA: dict = {
     "type": "object",
-    "properties": {"answer": {"type": "string"}},
-    "required": ["answer"],
+    "properties": {
+        "answer": {"type": "string"},
+        "diagrams": {"type": "array", "items": _DIAGRAM_ITEM},
+    },
+    "required": ["answer", "diagrams"],
 }
 
 # Line-by-line explanation of a piece of a lines group (task "explain_detail").

@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from engine.claude.cli import build_argv, build_env, dump_schema, locate_claude, run_claude
 from engine.claude.session import SessionRef, SessionStore
 from engine.config import DETAIL_CHUNK_LINES, DETAIL_CONCURRENCY, ENGINE_VERSION, PROGRESS_INTERVAL_S, EngineConfig
+from engine.diagrams import Diagram, linked_files, normalize_diagrams, with_links
 from engine.context.collector import ContextPackage, collect_context, split_lines
 from engine.models.request import (
     DELETE_QUESTION_TASK,
@@ -275,6 +276,8 @@ class Orchestrator:
                                     _scope(req), req.explain_language, key)
         if doc.sections:
             self._cache.put(path, text)
+            if previous is not None:
+                self._forget_diagrams(req, previous[1], text)
         await emit(self._result_message(req, ctx, key, path if path.exists() else None, text, doc,
                                         cache_hit=False, session_id=call.session_id,
                                         session_resumed=call.resumed, cost_usd=call.cost_usd,
@@ -312,11 +315,42 @@ class Orchestrator:
     def _edit_section(self, req: ExplainRequest,
                       change: Callable[[Section], None]) -> tuple[Path, str, Document, Section]:
         """Apply CHANGE to the section of the stored explanation, and store the result."""
-        path, _text, doc, section = self._locate_section(req)
+        path, previous, doc, section = self._locate_section(req)
         change(section)
         text = render_document(doc)
         self._cache.put(path, text)
+        self._forget_diagrams(req, previous, text)
         return path, text, doc, section
+
+    def _write_diagrams(self, req: ExplainRequest, diagrams: list[Diagram]) -> list[Diagram]:
+        """Store DIAGRAMS beside the explanation, under names that no file in the folder uses.
+
+        Return them with the names they were stored under. They are written before the
+        answer is stored, so the answer never links to a file that is missing. When the
+        answer is not stored, the caller removes them with :meth:`_discard_diagrams`.
+        """
+        root, relpath = str(req.project_root), req.file_relpath
+        stored: list[Diagram] = []
+        try:
+            for diagram in diagrams:
+                name = self._cache.free_diagram_name(root, relpath, diagram.name)
+                final = replace(diagram, name=name)
+                self._cache.put(self._cache.diagram_folder(root, relpath) / final.file_name, final.mermaid)
+                stored.append(final)
+        except OSError as exc:
+            self._discard_diagrams(req, stored)
+            raise EngineError("internal", f"could not save a diagram: {exc.strerror or exc}",
+                              retryable=True) from exc
+        return stored
+
+    def _discard_diagrams(self, req: ExplainRequest, diagrams: list[Diagram]) -> None:
+        for diagram in diagrams:
+            self._cache.remove_diagram(str(req.project_root), req.file_relpath, diagram.file_name)
+
+    def _forget_diagrams(self, req: ExplainRequest, before: str, after: str) -> None:
+        """Remove the diagram files that the old document linked to and the new one does not."""
+        for file_name in linked_files(before) - linked_files(after):
+            self._cache.remove_diagram(str(req.project_root), req.file_relpath, file_name)
 
     async def _ask_model(self, req: ExplainRequest, emit: Emit, task: str,
                          schema: dict[str, Any],
@@ -367,16 +401,21 @@ class Orchestrator:
             answer = normalize_answer(call.structured)
         except InvalidResponse as exc:
             raise EngineError("invalid_response", str(exc), retryable=True) from exc
+        diagrams = self._write_diagrams(req, normalize_diagrams(call.structured))
 
         fingerprint = detail_fingerprint(lines, req.line, req.line) if req.line is not None else ""
-        entry = Question(question=req.question or "", answer=answer, created_at=_timestamp(),
-                         line=req.line, fingerprint=fingerprint)
+        entry = Question(question=req.question or "", answer=with_links(answer, diagrams),
+                         created_at=_timestamp(), line=req.line, fingerprint=fingerprint)
 
         def add(target: Section) -> None:
             (target.followups if entry.line is None else target.line_followups).append(entry)
 
-        path, text, doc, _section = self._edit_section(req, add)
-        await emit(self._followup_message(req, ctx, entry, call, path, text, doc))
+        try:
+            path, text, doc, _section = self._edit_section(req, add)
+        except Exception:
+            self._discard_diagrams(req, diagrams)
+            raise
+        await emit(self._followup_message(req, ctx, entry, call, path, text, doc, diagrams))
 
     async def _run_section_refresh(self, req: ExplainRequest, emit: Emit) -> None:
         """Explain one section's lines again, and make that the section's explanation.
@@ -580,7 +619,8 @@ class Orchestrator:
         }
 
     def _followup_message(self, req: ExplainRequest, ctx: ContextPackage, entry: Question,
-                          call: _CallResult, path: Path, text: str, doc: Document) -> dict[str, Any]:
+                          call: _CallResult, path: Path, text: str, doc: Document,
+                          diagrams: list[Diagram]) -> dict[str, Any]:
         return {
             "type": "result",
             "id": req.id,
@@ -596,6 +636,7 @@ class Orchestrator:
             "question": entry.question,
             "answer": entry.answer,
             "created_at": entry.created_at,
+            "diagrams": [{"file": diagram.file_name, "title": diagram.title} for diagram in diagrams],
             "document": text,
             "sections": _section_dicts(doc),
             "session_id": call.session_id,

@@ -8,6 +8,15 @@ import unittest
 from pathlib import Path
 
 from engine.cache import ExplanationCache, make_key, project_folder
+from engine.diagrams import (
+    MAX_DIAGRAM_CHARS,
+    Diagram,
+    linked_files,
+    link_line,
+    normalize_diagrams,
+    with_links,
+)
+from engine.models.schema import FOLLOW_UP_SCHEMA
 from engine.claude.cli import REQUIRED_FLAGS, build_argv, build_env, locate_claude, probe_claude
 from engine.claude.session import SessionStore
 from engine.claude.stream_parser import StreamParser
@@ -1012,6 +1021,121 @@ class CacheTests(unittest.TestCase):
             self.cache.location(self.PROJECT, "lisp/sample.el", "whole-file", "English", "../../outside")
         with self.assertRaises(ValueError):
             self.cache.locate(self.PROJECT, "lisp/sample.el", "../../outside")
+
+
+class DiagramTests(unittest.TestCase):
+    SOURCE = "sequenceDiagram\n    A->>B: hi\n"
+
+    def _one(self, **fields):
+        item = {"name": "checkout url", "title": "Sequence of checkoutUrl", "mermaid": self.SOURCE}
+        item.update(fields)
+        return normalize_diagrams({"diagrams": [item]})
+
+    def test_a_valid_diagram_gets_a_safe_name_and_a_one_line_title(self) -> None:
+        (diagram,) = self._one(title="  Sequence [of]\n checkoutUrl  ")
+        self.assertEqual(diagram.name, "checkout-url")
+        self.assertEqual(diagram.title, "Sequence of checkoutUrl")
+        self.assertEqual(diagram.mermaid, self.SOURCE)
+        self.assertEqual(diagram.file_name, "checkout-url.mmd")
+
+    def test_a_code_fence_around_the_source_is_removed(self) -> None:
+        (diagram,) = self._one(mermaid="```mermaid\n" + self.SOURCE + "```")
+        self.assertEqual(diagram.mermaid, self.SOURCE)
+
+    def test_a_directive_before_the_diagram_type_is_allowed(self) -> None:
+        (diagram,) = self._one(mermaid="%%{init: {'theme': 'dark'}}%%\nflowchart TD\n  A --> B")
+        self.assertTrue(diagram.mermaid.startswith("%%{init"))
+
+    def test_text_that_is_not_mermaid_is_dropped(self) -> None:
+        self.assertEqual(self._one(mermaid="Caller -> Service"), [])
+        self.assertEqual(self._one(mermaid=""), [])
+        self.assertEqual(self._one(mermaid="sequenceDiagram\n" + "A->>B: x\n" * 4000), [])
+
+    def test_a_malformed_diagrams_field_gives_no_diagrams(self) -> None:
+        self.assertEqual(normalize_diagrams({"diagrams": ["text", {"name": "x"}, None]}), [])
+        self.assertEqual(normalize_diagrams({"diagrams": "nope"}), [])
+        self.assertEqual(normalize_diagrams({}), [])
+
+    def test_at_most_three_diagrams_are_kept(self) -> None:
+        items = [{"name": f"d{number}", "title": f"D{number}", "mermaid": self.SOURCE} for number in range(5)]
+        self.assertEqual([d.name for d in normalize_diagrams({"diagrams": items})], ["d0", "d1", "d2"])
+
+    def test_the_name_falls_back_to_the_title_then_to_a_default(self) -> None:
+        (diagram,) = self._one(name="", title="Flow of login")
+        self.assertEqual(diagram.name, "Flow-of-login")
+        (diagram,) = self._one(name="!!!", title="")
+        self.assertEqual(diagram.name, "diagram")
+
+    def test_a_name_cannot_hold_a_path(self) -> None:
+        (diagram,) = self._one(name="../../etc/passwd")
+        self.assertEqual(diagram.name, "etc-passwd")
+        self.assertNotIn("/", diagram.file_name)
+
+    def test_a_long_name_is_cut_to_forty_characters(self) -> None:
+        (diagram,) = self._one(name="a" * 80)
+        self.assertEqual(len(diagram.name), 40)
+
+    def test_the_source_limit_is_checked_before_it_is_stored(self) -> None:
+        self.assertLess(len(self.SOURCE), MAX_DIAGRAM_CHARS)
+
+    def test_links_name_the_file_and_are_found_again(self) -> None:
+        diagram = Diagram(name="checkout-url", title="Sequence", mermaid=self.SOURCE)
+        self.assertEqual(link_line(diagram), "Diagram: [[file:checkout-url.mmd][Sequence]]")
+        text = with_links("Answer.", [diagram])
+        self.assertEqual(text, "Answer.\n\nDiagram: [[file:checkout-url.mmd][Sequence]]")
+        self.assertEqual(linked_files(text), {"checkout-url.mmd"})
+        self.assertEqual(with_links("Answer.", []), "Answer.")
+
+    def test_only_links_to_diagram_files_are_found(self) -> None:
+        text = "[[file:notes.org][notes]] [[file:a.mmd]] [[https://x.y][x]] [[file:../b.mmd][b]] [[file:c.mmd][c]]"
+        self.assertEqual(linked_files(text), {"a.mmd", "c.mmd"})
+
+    def test_the_follow_up_schema_asks_for_answer_and_diagrams(self) -> None:
+        self.assertEqual(FOLLOW_UP_SCHEMA["required"], ["answer", "diagrams"])
+
+
+class DiagramCacheTests(unittest.TestCase):
+    PROJECT = "/home/me/dotfiles"
+    FILE = "lisp/sample.el"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "cache"
+        self.cache = ExplanationCache(self.root)
+        self.folder = self.cache.diagram_folder(self.PROJECT, self.FILE)
+        self.folder.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_diagrams_sit_in_the_folder_of_the_explanations(self) -> None:
+        key = "a" * 64
+        location = self.cache.location(self.PROJECT, self.FILE, "whole-file", "English", key)
+        self.assertEqual(self.folder, location.parent)
+
+    def test_a_name_in_use_gets_the_next_free_number(self) -> None:
+        (self.folder / "flow.mmd").write_text("x", encoding="utf-8")
+        self.assertEqual(self.cache.free_diagram_name(self.PROJECT, self.FILE, "flow"), "flow-2")
+        (self.folder / "flow-2.mmd").write_text("x", encoding="utf-8")
+        self.assertEqual(self.cache.free_diagram_name(self.PROJECT, self.FILE, "flow"), "flow-3")
+        self.assertEqual(self.cache.free_diagram_name(self.PROJECT, self.FILE, "other"), "other")
+
+    def test_removing_a_diagram_leaves_other_files_alone(self) -> None:
+        (self.folder / "a.mmd").write_text("x", encoding="utf-8")
+        (self.folder / "keep.txt").write_text("x", encoding="utf-8")
+        self.cache.remove_diagram(self.PROJECT, self.FILE, "a.mmd")
+        self.cache.remove_diagram(self.PROJECT, self.FILE, "../keep.txt")
+        self.cache.remove_diagram(self.PROJECT, self.FILE, "keep.txt")
+        self.assertFalse((self.folder / "a.mmd").exists())
+        self.assertTrue((self.folder / "keep.txt").exists())
+
+    def test_clearing_the_cache_removes_diagrams_with_the_explanations(self) -> None:
+        location = self.cache.location(self.PROJECT, self.FILE, "whole-file", "English", "b" * 64)
+        self.cache.put(location, "#+KEY: " + "b" * 64 + "\n")
+        (self.folder / "flow.mmd").write_text("sequenceDiagram\n", encoding="utf-8")
+        self.assertEqual(self.cache.clear(), 2)
+        self.assertFalse(location.exists())
+        self.assertFalse((self.folder / "flow.mmd").exists())
 
 
 if __name__ == "__main__":

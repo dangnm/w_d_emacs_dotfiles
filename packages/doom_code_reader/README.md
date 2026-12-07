@@ -41,6 +41,8 @@ Status: **Phase 1 (MVP)**. See [Roadmap](#roadmap).
 - The Claude Code CLI (developed on 2.1.330). The engine checks the flags it
   needs at startup and reports any that are missing.
 - A Claude login (`claude` run once interactively), or an API key.
+- For diagrams only (optional): Node.js 18.19 or newer and the Mermaid CLI, `mmdc`.
+  See [Diagrams](#diagrams).
 
 ## Setup
 
@@ -64,7 +66,11 @@ All settings live in the `code-reader` customize group (`M-x customize-group`):
 | `code-reader-model` | `nil` | model alias for the CLI (`nil` = CLI default) |
 | `code-reader-effort` | `"low"` | reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`). Low is several times faster and cheaper. Run `code-reader-shutdown-engine` after changing it |
 | `code-reader-claude-env-remove` | `("ANTHROPIC_API_KEY")` | variables removed before calling `claude` |
-| `code-reader-state-directory` | `~/.cache/doom-code-reader/` | cache, sessions, logs (see [Where explanations are stored](#where-explanations-are-stored)) |
+| `code-reader-state-directory` | `~/.cache/doom-code-reader/` | cache, sessions, logs, rendered diagrams (see [Where explanations are stored](#where-explanations-are-stored)) |
+| `code-reader-mermaid-command` | `"mmdc"` | the Mermaid CLI that draws diagrams: a name on `exec-path`, or a full path |
+| `code-reader-mermaid-args` | `("-b" "white")` | extra arguments for the Mermaid CLI: a white background |
+| `code-reader-diagram-scale` | `2` | scale of a diagram picture at zoom 100% (the Mermaid CLI's `-s`). Zoomed pictures are drawn again at a higher scale |
+| `code-reader-diagram-max-pixels` | `16000000` | most pixels a zoomed diagram picture may have, so that a large diagram does not use too much memory |
 
 `code-reader-claude-env-remove` defaults to dropping `ANTHROPIC_API_KEY`. The
 CLI then uses your claude.ai login. An exhausted or invalid key in the shell
@@ -82,16 +88,21 @@ cache/
     └── packages/doom_code_reader/engine/
         └── protocol.py/                      the source file, at its path in the project
             ├── whole-file-English-a1b2c3d4.org
+            ├── checkout-url.mmd              a diagram that an answer links to
             └── lines-12-20-English-9e8f7a6b.org
 ```
 
 Each `.org` file is one explanation, as an Org document. Its header names the project
 (`#+PROJECT:`) and the full cache key (`#+KEY:`). The eight characters in the file name
 are the start of that key. The engine checks the full key before it uses a file.
+A `.mmd` file is a Mermaid diagram. It sits in the same folder as the explanations, and
+the answer that asked for it links to it. Rendered pictures of diagrams are kept apart,
+in `render/` under the state directory, so the explanation folders hold only what the
+engine wrote.
 Press `p` in the explanation pane to show the file's path and copy it to the clipboard.
 Opening a file reads its saved explanation directly, so the engine does not start for
 it. The engine starts only when Claude is needed: for a new explanation (`g`), a
-question, a section refresh, or a detail explanation (`D`). `code-reader-clear-cache` removes every explanation, in every project, after asking
+question, a section refresh, or a detail explanation (`D`). `code-reader-clear-cache` removes every explanation and diagram file, in every project, after asking
 yes or no.
 
 ## Usage
@@ -160,7 +171,7 @@ In the explanation pane: `RET` or click jumps to the source (on a folded detail 
 unfolds a section, `g` refreshes (bypasses the cache; it asks yes or no first, because it replaces the saved file), `r` refreshes only the
 highlighted section (the lines the question box is about) and leaves the rest of
 the explanation as it is, `c` cancels, `p` shows the explanation's cache file and copies its path, `d` deletes the question
-at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail, `C` collapses every section (only the headings show), `t` toggles
+at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail, `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `C` collapses every section (only the headings show), `t` toggles
 the pane, `q` closes it. A
 section refresh is kept with its section, so it survives later explanations until a
 full refresh (`g`) replaces the whole explanation. It also resets the section: its
@@ -175,6 +186,54 @@ Other commands (run with `M-x`): `code-reader-cancel`,
 `code-reader-shutdown-engine`.
 
 Closing the reader restores the original window layout.
+
+### Diagrams
+
+An answer can come with a Mermaid diagram. Ask for one in the question box, for example
+`Please draw a sequence diagram of checkoutUrl`. Claude decides whether a question needs
+a diagram: a question about a flow or a sequence gets one, and a question that a sentence
+answers gets none. Every diagram is Mermaid, and an answer has at most three.
+
+The answer keeps its text and adds one Org link for each diagram, after the text:
+
+```
+  Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]
+```
+
+The diagram is not written into the explanation. It is a separate file,
+`checkout-url.mmd`, in the same folder, so the explanation stays readable. A second
+diagram with the same name gets `checkout-url-2.mmd`. Deleting the question (`d`),
+refreshing its section (`r`), or regenerating the explanation (`g`) removes the diagram
+files that the explanation no longer links to.
+
+Move to the line with the link and press `v`. The Mermaid CLI draws the diagram into a
+picture, and the picture replaces the explanation in the right pane. Press `q` to go back.
+The explanation is not redrawn, so its folds and cursor are where you left them. Press `e`
+in the picture to open the Mermaid source. A picture is named after its source, so it is
+drawn once, and a second `v` is instant.
+
+A key table under the picture lists its keys. `+` and `-` zoom the picture in and out, by
+25% a step, from 20% to 800%. Zooming in draws the diagram again at a higher resolution, in
+the background, and the sharper picture replaces the old one when it is ready. The old one
+stays on screen until then, so the first zoom-in can look soft for a few seconds. A diagram
+that is very large is drawn at a lower resolution, within `code-reader-diagram-max-pixels`. At 100% the picture fills the width of the pane, and a picture
+taller or wider than the pane can be moved with `h`, `j`, `k` and `l`: they move the view left,
+down, up and right, and stop at the picture's edges. Zoom in to see a large diagram in
+detail.
+
+Install the Mermaid CLI once, with Node.js 18.19 or newer:
+
+```sh
+npm install -g @mermaid-js/mermaid-cli
+```
+
+This puts `mmdc` on your path. Mermaid CLI uses Puppeteer, which downloads a headless
+Chromium on install, about 500 MB. If `mmdc` is not on `exec-path`, set
+`code-reader-mermaid-command` to its full path.
+
+The engine checks only that each diagram starts with a known Mermaid type, such as
+`sequenceDiagram` or `flowchart`. Syntax errors show up when you press `v`: the pane shows
+the CLI's message. Press `e`, fix the `.mmd` file, and press `v` again.
 
 ### Scrolling and highlights
 
@@ -221,6 +280,9 @@ Other safeguards:
 - The engine only accepts files inside the project root (after `realpath`), so
   symlinks and `..` cannot escape it.
 - Subprocesses are started with argument arrays, never through a shell.
+- Diagrams are text that the engine writes. Claude only returns their source, and it has no
+  write tools. The Mermaid CLI draws a diagram in its default security mode, which the
+  pane does not change.
 - Each call has a spending cap (`--max-budget-usd`, default 1.00 USD).
 - Logs record metadata only: request ids, sizes, hashes, phases. Source code is
   never logged. Note that the Claude CLI itself keeps session transcripts under
@@ -243,7 +305,7 @@ NDJSON messages with `nc -U PATH`.
 Run from this directory:
 
 ```sh
-# Engine: 115 tests, including real-socket and subprocess end-to-end tests.
+# Engine: 192 tests, including real-socket and subprocess end-to-end tests.
 # They use tests/fixtures/fake_claude.py, so no API calls are made.
 python3 -m unittest discover -s tests -t . -p 'test_*.py'
 
@@ -268,7 +330,9 @@ engine/            Python daemon (protocol, orchestration, CLI adapter, cache, o
   context/         source window and numbering
   models/          request validation, response validation, JSON schema
   prompts/         Markdown prompt templates (read-only charter + per-task)
+  diagrams.py      Mermaid diagrams in answers: checks, file names, links
 doom/code-reader/  Emacs Lisp frontend
+  code-reader-diagram.el  shows a linked diagram (v), renders it with mmdc, back with q
 tests/             Python unit and pipeline tests, fake CLI, ERT tests
 PROTOCOL.md        wire contract between Emacs and the engine
 ```
@@ -289,6 +353,13 @@ PROTOCOL.md        wire contract between Emacs and the engine
   `code-reader-clear-cache` to delete the old files, then press `g` to explain again.
 - **"explanation is no longer cached"**: the cache was cleared after the explanation
   was shown. Press `g` to explain the file again.
+- **"could not find mmdc" or "was not found"**: install the Mermaid CLI (see
+  [Diagrams](#diagrams)), or set `code-reader-mermaid-command` to its full path.
+- **The pane shows "Could not render ... with mmdc"**: the diagram has a syntax error.
+  Press `e`, fix the `.mmd` file, and press `v` again. The picture is drawn again, because
+  its name depends on the source.
+- **A question that needed a diagram got only text**: Claude decides when a diagram is
+  worth it. Ask for it directly, such as "draw a sequence diagram of X".
 
 ## Roadmap
 

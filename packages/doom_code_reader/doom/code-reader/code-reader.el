@@ -141,6 +141,7 @@ key that may be exhausted."
 (require 'code-reader-guide)
 (require 'code-reader-chat)
 (require 'code-reader-commands)
+(require 'code-reader-diagram)
 
 (provide 'code-reader)
 ;;; code-reader.el ends here

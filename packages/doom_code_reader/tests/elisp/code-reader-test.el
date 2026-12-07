@@ -613,7 +613,8 @@ Binds `view', `source', `src-win' and `exp-win'."
   "The key guide is a table with a Go to / Actions header and the pane's keys."
   (let ((text (mapconcat #'substring-no-properties (code-reader-guide--lines) "\n")))
     (should (string-match-p "Go to.*Actions" text))
-    (should (string-match-p "RET: jump to the source" text))
+    (should (string-match-p "RET / click: jump to the source" text))
+    (should (string-match-p "v: show the diagram on this line" text))
     (should (string-match-p "g: refresh the explanation" text))
     (should (string-match-p "c: cancel the running request" text))
     (should (string-match-p "r: refresh this section" text))
@@ -2269,6 +2270,395 @@ so the lines around it are in view too."
   (should (equal (code-reader-ui--task-label "explain_file") "file"))
   (should (equal (code-reader-ui--task-label "explain_block") "block"))
   (should (equal (code-reader-ui--task-label "explain_function") "function")))
+
+;;; Diagrams (code-reader-diagram.el)
+
+(defun code-reader-test--fake-mmdc (dir body)
+  "Write a shell script in DIR that runs BODY as the Mermaid CLI, and return its path."
+  (let ((script (expand-file-name "fake-mmdc" dir)))
+    (with-temp-file script
+      (insert "#!/bin/sh\n" body "\n"))
+    (set-file-modes script #o755)
+    script))
+
+(defconst code-reader-test--mmdc-writes-png
+  "prev=\"\"
+out=\"\"
+for arg in \"$@\"; do
+  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi
+  prev=\"$arg\"
+done
+printf 'PNG' > \"$out\"
+exit 0"
+  "Fake mmdc body: writes the bytes PNG to the file after -o.")
+
+(defconst code-reader-test--mmdc-fails
+  "echo 'Parse error on line 2' >&2
+exit 1"
+  "Fake mmdc body: prints a parse error and exits with status 1.")
+
+(ert-deftest code-reader-test-diagram-link-on-line-finds-the-diagram-file ()
+  "A line shows the diagram link it holds: a Mermaid file, with or without a description."
+  (with-temp-buffer
+    (insert "  Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]\n")
+    (insert "  No link here.\n")
+    (insert "  [[file:notes.org][notes]] [[file:../x.mmd][bad]]\n")
+    (insert "  [[file:plain.mmd]]\n")
+    (goto-char (point-min))
+    (should (equal (code-reader-diagram-link-on-line)
+                   '("checkout-url.mmd" . "Sequence diagram of checkoutUrl")))
+    (forward-line 1)
+    (should-not (code-reader-diagram-link-on-line))
+    (forward-line 1)
+    (should-not (code-reader-diagram-link-on-line))
+    (forward-line 1)
+    (should (equal (code-reader-diagram-link-on-line) '("plain.mmd" . "plain.mmd")))))
+
+(ert-deftest code-reader-test-diagram-source-must-exist-beside-the-explanation ()
+  "A diagram is looked up in the folder of the saved explanation, and only when it exists."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (view (code-reader-view--create :cache-path (expand-file-name "whole-file-English-abc.org" dir))))
+    (unwind-protect
+        (progn
+          (should-error (code-reader-diagram--source-file view "gone.mmd") :type 'user-error)
+          (with-temp-file (expand-file-name "here.mmd" dir) (insert "sequenceDiagram\n"))
+          (should (equal (code-reader-diagram--source-file view "here.mmd")
+                         (expand-file-name "here.mmd" dir)))
+          (should-error (code-reader-diagram--source-file (code-reader-view--create) "here.mmd")
+                        :type 'user-error))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-picture-name-follows-the-source ()
+  "A picture is named by its source, its scale and the render arguments."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (code-reader-state-directory dir)
+         (source (expand-file-name "a.mmd" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert "sequenceDiagram\n    A->>B: hi\n"))
+          (let ((first (code-reader-diagram--render-file source 2)))
+            (should (string-prefix-p (expand-file-name "render" dir) first))
+            (should (string-suffix-p ".png" first))
+            (should (equal first (code-reader-diagram--render-file source 2)))
+            (should-not (equal first (code-reader-diagram--render-file source 4)))
+            (with-temp-file source (insert "sequenceDiagram\n    A->>C: hi\n"))
+            (should-not (equal first (code-reader-diagram--render-file source 2)))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-render-runs-the-cli-and-reuses-the-picture ()
+  "Rendering runs the Mermaid CLI in a process, keeps the picture, and does not run it again."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (code-reader-state-directory dir)
+         (code-reader-mermaid-command (code-reader-test--fake-mmdc dir code-reader-test--mmdc-writes-png))
+         (source (expand-file-name "a.mmd" dir))
+         (result nil)
+         (done nil))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert "sequenceDiagram\n    A->>B: hi\n"))
+          (code-reader-diagram--render source 2
+                                       (lambda (picture error-text)
+                                         (setq result (cons picture error-text) done t)))
+          (should (code-reader-test--wait (lambda () done) 20))
+          (should (file-exists-p (car result)))
+          (should-not (cdr result))
+          (should (equal (with-temp-buffer (insert-file-contents-literally (car result)) (buffer-string))
+                         "PNG"))
+          (let (again)
+            (code-reader-diagram--render source 2 (lambda (picture _error) (setq again picture)))
+            (should (equal again (car result)))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-render-reports-the-cli-message-on-failure ()
+  "A failed render gives the Mermaid CLI's message and leaves no picture behind."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (code-reader-state-directory dir)
+         (code-reader-mermaid-command (code-reader-test--fake-mmdc dir code-reader-test--mmdc-fails))
+         (source (expand-file-name "bad.mmd" dir))
+         (result nil)
+         (done nil))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert "Caller -> Service\n"))
+          (code-reader-diagram--render source 2
+                                       (lambda (picture error-text)
+                                         (setq result (cons picture error-text) done t)))
+          (should (code-reader-test--wait (lambda () done) 20))
+          (should-not (car result))
+          (should (string-match-p "Parse error on line 2" (cdr result)))
+          (should-not (file-exists-p (code-reader-diagram--render-file source 2))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-back-restores-the-explanation-where-it-was ()
+  "q in a diagram puts the explanation back in its window, at the same point and scroll."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (window (selected-window))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number)))
+            (goto-char (point-min))
+            (forward-line 120))
+          (set-window-buffer window explanation)
+          (set-window-start window (with-current-buffer explanation
+                                     (save-excursion (goto-char (point-min)) (forward-line 100) (point))) t)
+          (set-window-point window (with-current-buffer explanation (point)))
+          (let ((point (window-point window))
+                (start (window-start window)))
+            (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                       (list explanation point start) window nil "Parse error")
+            (should (eq (window-buffer window) (code-reader-diagram--buffer view)))
+            (with-current-buffer (code-reader-diagram--buffer view)
+              (should (string-match-p "Parse error" (buffer-string))))
+            (with-selected-window window
+              (code-reader-diagram-back))
+            (should (eq (window-buffer window) explanation))
+            (should (= (window-point window) point))
+            (should (= (window-start window) start))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-show-at-point-renders-and-shows-the-picture ()
+  "v on a diagram line renders the file beside the explanation and shows it in the pane."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (code-reader-state-directory dir)
+         (code-reader-mermaid-command (code-reader-test--fake-mmdc dir code-reader-test--mmdc-writes-png))
+         (explanation (generate-new-buffer " *cr-explanation*"))
+         (cache-path (expand-file-name "whole-file-English-abc.org" dir))
+         (view (code-reader-view--create :file "/nonexistent/sample.el"
+                                         :explanation-buffer explanation
+                                         :cache-path cache-path))
+         (code-reader-session--views (list view))
+         (window (selected-window)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-temp-file (expand-file-name "checkout-url.mmd" dir)
+            (insert "sequenceDiagram\n    A->>B: checkoutUrl\n"))
+          (with-current-buffer explanation
+            (insert "** Question: draw it?\n  Diagram: [[file:checkout-url.mmd][Sequence of checkoutUrl]]\n")
+            (goto-char (point-min))
+            (forward-line 1))
+          (set-window-buffer window explanation)
+          (with-selected-window window
+            (code-reader-diagram-show-at-point))
+          (should (code-reader-test--wait
+                   (lambda () (eq (window-buffer window) (code-reader-diagram--buffer view)))
+                   20))
+          (with-current-buffer (code-reader-diagram--buffer view)
+            (should (derived-mode-p 'code-reader-diagram-mode))
+            (should (equal header-line-format " Sequence of checkoutUrl    zoom 100%")))
+          (with-selected-window window
+            (code-reader-diagram-back))
+          (should (eq (window-buffer window) explanation)))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows)
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-keys-are-bound ()
+  "v shows a diagram in the explanation; in the diagram view q quits, + and - zoom, hjkl move, e opens the source."
+  (should (eq (lookup-key code-reader-explanation-mode-map "v") #'code-reader-diagram-show-at-point))
+  (should (eq (lookup-key code-reader-diagram-mode-map "q") #'code-reader-diagram-back))
+  (should (eq (lookup-key code-reader-diagram-mode-map "e") #'code-reader-diagram-open-source))
+  (should (eq (lookup-key code-reader-diagram-mode-map "+") #'code-reader-diagram-zoom-in))
+  (should (eq (lookup-key code-reader-diagram-mode-map "-") #'code-reader-diagram-zoom-out))
+  (should (eq (lookup-key code-reader-diagram-mode-map "h") #'code-reader-diagram-pan-left))
+  (should (eq (lookup-key code-reader-diagram-mode-map "j") #'code-reader-diagram-pan-down))
+  (should (eq (lookup-key code-reader-diagram-mode-map "k") #'code-reader-diagram-pan-up))
+  (should (eq (lookup-key code-reader-diagram-mode-map "l") #'code-reader-diagram-pan-right))
+  (should (eq (lookup-key code-reader-explanation-mode-map "q") #'code-reader-close)))
+
+(defconst code-reader-test--png-base64
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+  "A one-pixel PNG, so that Emacs can read its size.")
+
+(defun code-reader-test--write-picture (file)
+  "Write a one-pixel PNG to FILE."
+  (let ((coding-system-for-write 'binary))
+    (write-region (base64-decode-string code-reader-test--png-base64) nil file nil 'silent)))
+
+(defun code-reader-test--diagram-on-screen (picture &optional source)
+  "Show PICTURE as a diagram in the only window.
+SOURCE is the diagram's Mermaid file, when the test needs one.
+Return (EXPLANATION VIEW WINDOW DIAGRAM-BUFFER)."
+  (delete-other-windows)
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (window (selected-window)))
+    (set-window-buffer window explanation)
+    (code-reader-diagram--show view "Sample" (or source "/nonexistent/sample.mmd") (list explanation 1 1)
+                               window picture nil)
+    (list explanation view window (code-reader-diagram--buffer view))))
+
+(defun code-reader-test--cleanup-diagram-on-screen (explanation view)
+  "Kill the explanation and the diagram of VIEW, and leave one window."
+  (when (buffer-live-p (code-reader-diagram--buffer view))
+    (kill-buffer (code-reader-diagram--buffer view)))
+  (kill-buffer explanation)
+  (delete-other-windows))
+
+(ert-deftest code-reader-test-diagram-key-table-sits-under-the-picture-and-q-removes-it ()
+  "A diagram shows its key table under the picture; q takes the table away with the picture."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (let ((strip (with-current-buffer diagram code-reader-diagram--keys-window)))
+                  (should (window-live-p strip))
+                  (should (> (nth 1 (window-edges strip)) (nth 1 (window-edges window))))
+                  ;; The strip must start at the first row of the table, not at its end.
+                  (should (= (window-start strip) (with-current-buffer (window-buffer strip) (point-min))))
+                  (let ((keys (with-current-buffer (window-buffer strip) (buffer-string))))
+                    (should (string-match-p "q: quit the diagram" keys))
+                    (should (string-match-p "\\+: zoom in" keys))
+                    (should (string-match-p "-: zoom out" keys))
+                    (should (string-match-p "h j k l: move the picture" keys)))
+                  (with-selected-window window
+                    (code-reader-diagram-back))
+                  (should-not (window-live-p strip))
+                  (should (eq (window-buffer window) explanation)))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-zoom-keys-change-the-header-within-limits ()
+  "+ and - zoom the picture by steps, and stop at the smallest and largest zoom."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  (should (equal header-line-format " Sample    zoom 100%"))
+                  (with-selected-window window (code-reader-diagram-zoom-in))
+                  (should (equal header-line-format " Sample    zoom 125%"))
+                  (with-selected-window window (code-reader-diagram-zoom-out))
+                  (with-selected-window window (code-reader-diagram-zoom-out))
+                  (should (equal header-line-format " Sample    zoom 80%"))
+                  (dotimes (_ 30) (with-selected-window window (code-reader-diagram-zoom-out)))
+                  (should (= code-reader-diagram--zoom code-reader-diagram-zoom-min))
+                  (should (equal header-line-format " Sample    zoom 20%"))
+                  (dotimes (_ 60) (with-selected-window window (code-reader-diagram-zoom-in)))
+                  (should (= code-reader-diagram--zoom code-reader-diagram-zoom-max))
+                  (should (equal header-line-format " Sample    zoom 800%")))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-pan-moves-the-view-and-stops-at-the-edges ()
+  "h, j, k and l move the view of a picture larger than the pane, and stop at its edges."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  ;; Pretend the picture is much larger than the pane, as a tall diagram would be.
+                  (setq code-reader-diagram--size (cons 4000 3000))
+                  (with-selected-window window
+                    (code-reader-diagram-pan-right)
+                    (should (= (window-hscroll window) code-reader-diagram-pan-columns))
+                    (code-reader-diagram-pan-left)
+                    (code-reader-diagram-pan-left)
+                    (should (= (window-hscroll window) 0))
+                    ;; Emacs applies a vertical scroll only when it draws, and batch Emacs does
+                    ;; not draw, so the value the code asks for is recorded instead.
+                    (let (vscrolls)
+                      (cl-letf (((symbol-function 'set-window-vscroll)
+                                 (lambda (_window vscroll &optional _pixels _preserve)
+                                   (push vscroll vscrolls))))
+                        (code-reader-diagram-pan-down)
+                        (code-reader-diagram-pan-up)
+                        (code-reader-diagram-pan-up))
+                      (should (equal (reverse vscrolls)
+                                     (list code-reader-diagram-pan-pixels 0 0))))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-scale-follows-the-zoom-within-the-pixel-limit ()
+  "The render scale grows with the zoom, and a large diagram gets a smaller scale."
+  (let ((diagram (generate-new-buffer " *cr-diagram-scale*"))
+        (code-reader-diagram-scale 2)
+        (code-reader-diagram-max-pixels 16000000))
+    (unwind-protect
+        (with-current-buffer diagram
+          (code-reader-diagram-mode)
+          (setq code-reader-diagram--logical (cons 1000.0 1000.0))
+          (setq code-reader-diagram--zoom 1.0)
+          (should (= (code-reader-diagram--wanted-scale) 2))
+          (setq code-reader-diagram--zoom 1.25)
+          (should (= (code-reader-diagram--wanted-scale) 3))
+          (setq code-reader-diagram--zoom 2.0)
+          (should (= (code-reader-diagram--wanted-scale) 4))
+          ;; At scale 4 a 1000 x 1000 diagram is 16 million pixels, which is the limit.
+          (setq code-reader-diagram--zoom 8.0)
+          (should (= (code-reader-diagram--wanted-scale) 4)))
+      (kill-buffer diagram))))
+
+(defun code-reader-test--mmdc-copies-png (log picture)
+  "Fake mmdc body: append its arguments to LOG, and copy PICTURE to the file after -o."
+  (format "echo \"$@\" >> %s
+prev=\"\"
+out=\"\"
+for arg in \"$@\"; do
+  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi
+  prev=\"$arg\"
+done
+cp %s \"$out\"
+exit 0"
+          (shell-quote-argument log) (shell-quote-argument picture)))
+
+(ert-deftest code-reader-test-diagram-zoom-draws-a-sharper-picture-in-the-background ()
+  "Zooming in renders the diagram at the scale the zoom needs, then shows that picture."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (code-reader-state-directory dir)
+         (log (expand-file-name "mmdc.log" dir))
+         (base (expand-file-name "base.png" dir))
+         (source (expand-file-name "a.mmd" dir))
+         (code-reader-mermaid-command
+          (code-reader-test--fake-mmdc dir (code-reader-test--mmdc-copies-png log base))))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture base)
+          (with-temp-file source (insert "sequenceDiagram\n    A->>B: hi\n"))
+          (pcase-let ((`(,explanation ,view ,window ,diagram)
+                       (code-reader-test--diagram-on-screen base source)))
+            (unwind-protect
+                (progn
+                  ;; Batch Emacs cannot measure a picture (that needs a window system), so the
+                  ;; size is set here as the GUI would measure the one-pixel picture at scale 2.
+                  (with-current-buffer diagram
+                    (setq code-reader-diagram--logical (cons 0.5 0.5))
+                    (with-selected-window window
+                      (code-reader-diagram-zoom-in)
+                      (code-reader-diagram-zoom-in)
+                      (code-reader-diagram-zoom-in)))
+                  ;; Zoom 1.95 needs scale 4, which replaces the picture once it is rendered.
+                  (should (code-reader-test--wait
+                           (lambda ()
+                             (with-current-buffer diagram (eql code-reader-diagram--scale 4)))
+                           20))
+                  (should (string-match-p "-s 4" (with-temp-buffer
+                                                   (insert-file-contents log)
+                                                   (buffer-string))))
+                  (with-current-buffer diagram
+                    (should (equal header-line-format " Sample    zoom 195%"))
+                    (should-not code-reader-diagram--pending)))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
 
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

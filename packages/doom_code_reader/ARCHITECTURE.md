@@ -74,7 +74,8 @@ The cache directory is the shared state. Emacs may read it without the engine. O
 | `claude/stream_parser.py` | Reads `stream-json` output. Counts progress and extracts the result. |
 | `claude/session.py` | `SessionStore`: one Claude session per (project root, explanation language), in `sessions.json`. Resumed with `--resume`. |
 | `org.py` | The document format. `render()` is the only writer, `parse()` the only reader. Body text is indented, so model text cannot start a heading. |
-| `cache.py` | `ExplanationCache`: folder layout, `locate()` by key prefix then full-key check, atomic `put()`, `count()`, `clear()`. |
+| `cache.py` | `ExplanationCache`: folder layout, `locate()` by key prefix then full-key check, atomic `put()`, `count()`, `clear()`. Also writes and removes diagram files beside the documents. |
+| `diagrams.py` | Mermaid diagrams in answers (§18): checks the source, makes the file name, writes the Org link line, reads the links back. Claude returns the source; the engine stores it. |
 | `orchestrator.py` | Pipeline for `explain`, `follow_up`, `explain_section`, `delete_question`. Carries questions over on full regeneration. Builds result messages. |
 
 ### 4.2 Emacs frontend (`doom/code-reader/`)
@@ -91,6 +92,7 @@ The cache directory is the shared state. Emacs may read it without the engine. O
 | `code-reader-chat.el` | Question box in the bottom panel. Sends `follow_up`. |
 | `code-reader-guide.el` | Key table in the bottom panel, and the rules for entering and leaving the explanation pane. |
 | `code-reader-commands.el` | Interactive commands: open, explain, refresh (confirms), refresh section, delete question (confirms), copy cache path, clear cache (confirms), toggle, close, status, shutdown. |
+| `code-reader-diagram.el` | Shows the diagram that an answer links to (`v`). Renders the file with `mmdc` in a process into the render folder, shows the picture in the explanation window, and restores the explanation on `q` (§18). |
 
 ## 5. The explanation document
 
@@ -148,6 +150,7 @@ Rules:
     └── packages/doom_code_reader/engine/
         └── protocol.py/                      source file, at its path in the project
             ├── whole-file-English-a1b2c3d4.org
+            ├── checkout-url.mmd                 (a diagram an answer links to, §18)
             └── lines-12-20-English-9e8f7a6b.org
 ```
 
@@ -156,6 +159,7 @@ Rules:
 - **Lookup:** in the engine, take the file's folder, then match `*-<key8>.org`, then require `#+KEY:` to equal the full key. In Emacs, for whole-file explanations, take the newest `whole-file-<language>-*.org` whose `#+MODEL:` equals the model setting (a missing header counts as `default`).
 - **Lifetime:** until `g`, `clear-cache`, or a manual delete. A prompt change takes effect on `g`, not on open (see §13).
 - **Legacy:** JSON files and hash-folder entries are never read. `clear-cache` removes them.
+- **Diagrams:** `<name>.mmd` files sit beside the documents (§18). They are removed with their question, when no document links to them, and by `clear-cache`. Rendered pictures are kept in `render/` under the state directory, which the engine never reads or writes.
 
 ## 7. Protocol summary
 
@@ -207,7 +211,13 @@ Error codes: `bad_request`, `claude_not_found`, `claude_timeout`, `claude_failed
 The path goes to the kill ring and the clipboard, and the echo area shows it. Clipboard: the window-system selection in a GUI, or `pbcopy` in a terminal on macOS.
 
 **8.7 Clear the cache (`M-x code-reader-clear-cache`)**
-`y-or-n-p` asks first. The engine deletes every `.org` and legacy `.json` file under the cache directory, then the folders left empty.
+`y-or-n-p` asks first. The engine deletes every `.org`, `.mmd` and legacy `.json` file under the cache directory, then the folders left empty.
+
+**8.8 Show a diagram (`v` on a line with a link)**
+1. The answer's line holds `[[file:NAME.mmd][TITLE]]`. `v` takes the first such link on the line and resolves it in the folder of the saved explanation. A name that is not a diagram name, or a file that is missing, is refused.
+2. `mmdc` renders the file into `render/<hash>.png`. The hash covers the source and the render arguments, so a picture that exists is reused without a process. Otherwise the CLI runs as a process with an argument array, and its output goes to a temporary file that is renamed on success.
+3. The picture (or the CLI's message) is shown in a `code-reader-diagram-mode` buffer in the explanation's window. The explanation buffer is not touched, and the sync code ignores the window while it shows the diagram. A key table is shown in a strip under the picture, in the style of the explanation's key guide, when the window is tall enough. Zoom is a factor (1.0 fits the picture's width to the pane), kept in the buffer. The pixel size of the drawn picture is kept too, so panning with `h`, `j`, `k` and `l` sets the window's horizontal scroll (in columns) and vertical scroll (in pixels) and stops at the picture's edges.
+4. `q` shows the explanation buffer again, with the point and window start saved in step 3.
 
 ## 9. Scroll and cursor sync
 
@@ -246,16 +256,17 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 - Logs record metadata only (request ids, sizes, hashes, phases), not source text.
 - The engine has no network port. It listens on a UNIX socket in the state directory.
 - Explanation files hold model output and text from the source. They are ordinary files in the user's cache directory.
+- Diagram files are Mermaid text that the engine writes from the model's answer. Claude has no write tools. The client runs `mmdc` with an argument array and no shell, and writes the picture only into the render folder.
 
 ## 12. Testing
 
-- **Python** (164 tests): unit tests for parsing, validation, the Org round trip and the cache; pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine.
+- **Python** (192 tests): unit tests for parsing, validation, the Org round trip, the cache and diagrams; pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. The diagram pipeline tests cover storage, naming, the three-diagram limit, deletion, refresh, regeneration, clearing, and rollback when an answer cannot be stored.
   `python3 -m unittest discover -s tests -t . -p 'test_*.py'`
-- **ERT** (130 tests, batch; one is skipped unless evil-snipe is on the load path): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
+- **ERT** (143 tests, batch; one is skipped unless evil-snipe is on the load path; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
   `emacs -Q --batch -L doom/code-reader -L tests/elisp -l tests/elisp/code-reader-test.el -f ert-run-tests-batch-and-exit`
 - **Real CLI** (manual, not in CI): a 77-line file took 23 s and about 1.8 cents. A follow-up question took about 8 s.
 
-**Gaps.** Batch Emacs has no layout, so it cannot check what is on screen. `pos-visible-in-window-p` reads the last redisplay, so the code counts lines with `vertical-motion` instead, and the tests state their premises with the same helper. Not covered: GUI rendering, fringe bars, evil keys, the author's Doom configuration, several Emacs instances on one state directory, and Org versions other than 9.6.15.
+**Gaps.** Batch Emacs has no layout, so it cannot check what is on screen. `pos-visible-in-window-p` reads the last redisplay, so the code counts lines with `vertical-motion` instead, and the tests state their premises with the same helper. Not covered: GUI rendering, fringe bars, evil keys, the author's Doom configuration, several Emacs instances on one state directory, and Org versions other than 9.6.15. Diagrams: no test runs the real `mmdc`, and no test looks at the picture on screen (see §18).
 
 ## 13. Risks and limitations
 
@@ -271,6 +282,11 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 | 8 | Legacy caches | Old explanations and answers are not carried over | Ignored and cleared by `clear-cache` |
 | 9 | Several Emacs instances on one state directory | Unknown | Not tested |
 | 10 | Document size | Every answer returns the whole document, so repeated questions make a large response | Acceptable at current sizes. Watch it on long files |
+| 11 | Mermaid syntax errors | A diagram that Mermaid cannot draw shows the CLI's message in the pane | The engine checks only the diagram type. `e` opens the source to fix it, and a changed source is drawn again |
+| 12 | `mmdc` is an extra install (Node.js 18.19+, Puppeteer, about 500 MB of Chromium) | Diagrams do not render without it | Optional. Text answers do not need it, and the pane names what is missing |
+| 13 | A render takes seconds, and the first one starts Chromium | The reader waits for the picture | The render is a process, so Emacs keeps running. Each picture is kept by its source hash |
+| 14 | The real `mmdc` has not been run on the author's Mac for this feature | The render path is tested with a fake CLI only | Before relying on it: render one diagram with the real CLI and open it with `v` (§14, items 10 and 11) |
+| 15 | A zoomed picture is soft until its sharper render is ready, and each render starts Chromium | The first zoom-in can look blurry for a few seconds | The old picture stays on screen until the new one is ready. Scale is capped by `code-reader-diagram-max-pixels` |
 
 ## 14. Manual review checklist (GUI)
 
@@ -283,6 +299,8 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 7. `M-x code-reader-clear-cache`: "no" deletes nothing.
 8. `p`: the path appears in the echo area, and pasting it elsewhere gives the path.
 9. Page up and page down in the source move the explanation. Single-line moves do too.
+10. `a` on a section, asking for a sequence diagram: the answer ends with a `Diagram:` line, and the `.mmd` file is in the explanation's folder, not in the `.org` file.
+11. `v` on that line: the picture appears in the right pane, with the key table under it. `q` returns to the explanation at the same place, `e` opens the `.mmd` source, `+` and `-` zoom, and `h`, `j`, `k` and `l` move a picture that is larger than the pane.
 
 ## 15. Decisions
 
@@ -296,6 +314,11 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 | Folders by project and file path | Browsable in Finder and Emacs | Hash-prefix folders (unreadable, which was the original layout) |
 | A question about a line is indented text under its item, with the answer in a drawer | A heading folds away everything after it, which hid the items below a question. Plain text is always visible and still sits under its line | A level-3 heading (rejected: folding it hid the later items); a foldable drawer under the item (possible, but needs drawer folding that cannot be checked in batch Emacs) |
 | Model in the header, prompts not checked on open | Cheap check without the engine | Fingerprint in Emacs (possible, more code) |
+| Diagrams are separate `.mmd` files, linked from the answer | The explanation stays readable, and a diagram is opened only when asked | Diagram text inside the Org file (long, and unreadable in the pane); an online renderer (sends source code to a third party) |
+| The engine writes diagram files, and Claude returns only the Mermaid source | Keeps the single-writer rule and Claude's read-only charter | Claude writes the files itself (rejected: it would need write tools) |
+| Render with `mmdc` to PNG, into a render folder | Mermaid needs a browser to draw. PNG shows labels reliably in Emacs. Explanation folders stay engine-only | SVG, whose labels are drawn with `foreignObject`, which Emacs's SVG renderer may not show (not tested); a browser tab (leaves Emacs) |
+| `v` replaces the explanation in its window, and `q` puts it back | The reader already reads that window. The sync code ignores a window that does not show the explanation, so nothing needs a new guard | A new split or frame (more layout state to restore) |
+| Claude decides when a diagram is worth it | Diagrams are for flows and sequences; a sentence is better for most questions | A diagram on every answer (noise, more output, more cost) |
 
 ## 16. Questions for reviewers
 
@@ -308,3 +331,48 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 ## 17. Suggested PR description
 
 The PR currently has an empty description. This document's sections 1, 3 and 16 would make a short one.
+
+## 18. Diagrams in answers
+
+Added after `342138f`, on branch `doom_code_reader_diagrams`. A follow-up question (`a`) can
+ask for a diagram: "draw a sequence diagram of checkoutUrl". The answer then links to Mermaid
+files that sit beside the explanation.
+
+**Flow.** `a` sends a `follow_up` (or `follow_up_line`) request. The prompt asks Claude for
+`diagrams` only when the question wants one, each with a name, a title and Mermaid source
+(`FOLLOW_UP_SCHEMA`). The engine (`engine/diagrams.py`):
+
+1. Keeps at most three diagrams, drops any whose source does not start with a known Mermaid
+   type, removes a code fence, and cuts the title to one line without square brackets.
+2. Writes each diagram to `<name>.mmd` in the explanation's folder, with `-2`, `-3` … if the
+   name is taken. This happens before the answer is stored.
+3. Appends `Diagram: [[file:NAME.mmd][TITLE]]` lines to the answer, and stores the answer
+   under its section as before.
+4. If storing the answer fails, removes the diagram files it wrote.
+
+**Lifecycle.** Diagram files are part of the explanation's folder, so they follow it:
+`delete_question`, `explain_section` and a full regeneration remove the files that the
+document no longer links to (`_edit_section` and `_run_explain`, using `linked_files`).
+`clear-cache` removes `*.mmd` with the rest.
+
+**Viewing.** `v` on the line takes the first diagram link there. The client renders the
+file to `render/<hash>.png` with `mmdc -i … -o … -s 2 -b white` (the scale and the arguments are a
+defcustom). Rendering is a process with a sentinel, so Emacs does not wait. The picture
+replaces the explanation in its window. `q` restores the buffer, point and window start. A key table under the picture lists the keys: `+` and `-` zoom, `h`, `j`, `k` and `l` move the view within the picture's edges, `e` opens the source, and `q` quits (the strip is deleted first).
+
+**Sharpness.** Emacs scales a picture up with blur, so a zoomed picture is drawn again at a
+higher scale. The scale for zoom `z` is `max(base, ceiling(base × z))`, with base = 2, and it
+is cut back so that the picture stays under `code-reader-diagram-max-pixels`. The render runs
+in the background, the current picture stays on screen until the new one is ready, and it
+replaces the old one only if it is still the same diagram. The size on screen does not change,
+so the view keeps its place. Batch Emacs cannot measure a picture (`image-size` needs a window
+system), so the tests set the size by hand.
+
+**Why these choices.** See the decision rows in §15. In short: Emacs cannot draw Mermaid, so
+the picture comes from `mmdc`; a link keeps the Org document readable and keeps the engine the
+only writer; the picture is drawn once per source.
+
+**Status.** The Python tests (192) and the ERT tests (143, one skipped as before) pass. The
+real `mmdc` has not been run for this feature yet, so the render step is covered only by the
+fake CLI. Items 10 and 11 of §14 are the checks on the author's Mac, and the look of the
+picture on screen is not tested.

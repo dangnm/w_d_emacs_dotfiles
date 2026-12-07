@@ -20,6 +20,9 @@ Behaviour is chosen with ``FAKE_CLAUDE_MODE``:
 * ``echo_argv``: like ``ok`` but writes the argv to ``FAKE_CLAUDE_ARGV_LOG``.
 * ``detail_skip``: a detail explanation leaves out the first code line of each call.
 * ``detail_bad``: a detail explanation has no ``lines`` list.
+* ``diagram``: a follow-up answer has one valid Mermaid diagram, inside a code fence.
+* ``diagram_bad``: a follow-up answer has one diagram that is not Mermaid.
+* ``diagram_many``: a follow-up answer has four valid diagrams (only three are kept).
 """
 
 from __future__ import annotations
@@ -86,13 +89,42 @@ def _detail_structured(prompt: str, mode: str) -> dict:
     return {"lines": lines}
 
 
+_FAKE_DIAGRAM = (
+    "sequenceDiagram\n"
+    "    participant Caller\n"
+    "    participant Service\n"
+    "    Caller->>Service: checkoutUrl()\n"
+    "    Service-->>Caller: url\n"
+)
+
+
+def _answer_structured(mode: str) -> dict:
+    answer = {"answer": "Đây là câu trả lời giả lập cho câu hỏi."}
+    if mode == "diagram":
+        answer["diagrams"] = [{
+            "name": "checkout url",
+            "title": "Sequence diagram of [checkoutUrl]",
+            "mermaid": "```mermaid\n" + _FAKE_DIAGRAM + "```",
+        }]
+    elif mode == "diagram_bad":
+        answer["diagrams"] = [{"name": "bad", "title": "Not Mermaid", "mermaid": "Caller -> Service"}]
+    elif mode == "diagram_many":
+        answer["diagrams"] = [
+            {"name": f"part {number}", "title": f"Part {number}", "mermaid": _FAKE_DIAGRAM}
+            for number in range(1, 5)
+        ]
+    else:
+        answer["diagrams"] = []
+    return answer
+
+
 def _structured(prompt: str, mode: str) -> dict:
     if "Detail task:" in prompt:
         return _detail_structured(prompt, mode)
     if "Section refresh:" in prompt:
         return {"explanation": "Giải thích làm mới giả lập cho đoạn này."}
     if "Question from the reader" in prompt:
-        return {"answer": "Đây là câu trả lời giả lập cho câu hỏi."}
+        return _answer_structured(mode)
     match = re.search(r"Target lines:\s*(\d+)-(\d+)", prompt)
     start, end = (int(match.group(1)), int(match.group(2))) if match else (1, 1)
     sections = [
