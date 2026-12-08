@@ -751,7 +751,8 @@ has a detail explanation."
 the open detail explanations, and the open files of the Changed files list.
 The Changed files list is open by default when it first appears, so its key
 is kept while the explanation has no such heading yet.  A buffer with no
-headings yet gets the default: the summary open, the rest folded."
+headings yet gets the default: the summary open, the Changed files list open
+too, the rest folded."
   (let ((keys nil)
         (headings 0))
     (when (derived-mode-p 'org-mode)
@@ -772,7 +773,7 @@ headings yet gets the default: the summary open, the rest folded."
       (dolist (item (code-reader-ui--changed-items))
         (when (nth 4 item)
           (push (code-reader-ui--item-key (car item)) keys))))
-    (if (zerop headings) '("summary") keys)))
+    (if (zerop headings) (cons "summary" keys) keys)))
 
 (defun code-reader-ui--restore-folds (expanded reveal-id &optional show-details)
   "Fold every top-level heading, then open those named in EXPANDED.

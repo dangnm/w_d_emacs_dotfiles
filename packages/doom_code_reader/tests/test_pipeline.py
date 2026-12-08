@@ -1345,12 +1345,34 @@ class ChangedFilesPipelineTests(PipelineCase):
             emit, "o")
         return emit
 
-    async def test_a_whole_file_detail_works_out_the_changed_files_when_there_is_no_list(self) -> None:
+    async def test_a_new_explanation_lists_the_changed_files_at_once(self) -> None:
         self._start_feature_branch()
         with EnvPatch(fake_env(self.state_file, self.argv_log)):
             orchestrator, _ = self._orchestrator()
             explained = await self._explain(orchestrator)
+        doc = parse_document(explained["document"])
+        self.assertEqual(doc.changed_files, ["lisp/sample.el"])
+        self.assertEqual(doc.changed_base, "main")
+        self.assertIn("* Changed files · compared with main", explained["document"])
+        stored = parse_document(Path(explained["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_files, ["lisp/sample.el"])
+
+    async def test_a_full_refresh_adds_the_changed_files_to_an_explanation_that_has_none(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
             self.assertIsNone(parse_document(explained["document"]).changed_files)
+            self._start_feature_branch()
+            refreshed = await self._explain(orchestrator, request_id="g-2", use_cache=False)
+        self.assertEqual(parse_document(refreshed["document"]).changed_files, ["lisp/sample.el"])
+
+    async def test_a_whole_file_detail_works_out_the_changed_files_when_there_is_no_list(self) -> None:
+        # The explanation is made before the project is a repository, so it has no list yet.
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            self.assertIsNone(parse_document(explained["document"]).changed_files)
+            self._start_feature_branch()
             emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
         self.assertEqual(emit.of_type("error"), [], emit.messages)
         result = emit.of_type("result")[0]
@@ -1619,10 +1641,11 @@ class ChangedFilesPipelineTests(PipelineCase):
         self.assertEqual(Path(explained["cache_path"]).read_text(encoding="utf-8"), before)
 
     async def test_a_question_needs_the_list_to_be_worked_out_first(self) -> None:
-        self._start_feature_branch()
+        # The explanation is made before the project is a repository, so it has no list yet.
         with EnvPatch(fake_env(self.state_file, self.argv_log)):
             orchestrator, _ = self._orchestrator()
             explained = await self._explain(orchestrator)
+            self._start_feature_branch()
             calls_before = len(self._calls())
             emit = await self._ask_about_the_change(orchestrator, explained, "How?", "q-1")
         self.assertEqual(emit.of_type("error")[0]["code"], "explanation_missing")

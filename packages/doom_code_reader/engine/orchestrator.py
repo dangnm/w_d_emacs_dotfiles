@@ -304,6 +304,10 @@ class Orchestrator:
             _carry_questions(previous[2], doc, split_lines(req.content))
             _carry_details(previous[2], doc, split_lines(req.content))
             _carry_changed_files(previous[2], doc)
+        # A new whole-file explanation lists the changed files at once, and so does a refresh of one
+        # that has no list. Git runs here, after the model and before the text is drawn.
+        if req.task == WHOLE_FILE_TASK and doc.changed_files is None:
+            _set_changed_files(doc, await asyncio.to_thread(branch_changed_files, req.project_root))
         text = render_document(doc)
         path = self._cache.location(str(req.project_root), req.file_relpath,
                                     _scope(req), req.explain_language, key)

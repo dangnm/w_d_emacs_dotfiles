@@ -3102,6 +3102,28 @@ TAB runs in the explanation window, which is where the reader's point is."
     (should (code-reader-test--changed-group-shown-p view))
     (should-not (code-reader-test--changed-path-shown-p view "lisp/changed.el"))))
 
+(ert-deftest code-reader-test-a-first-explanation-with-the-changed-files-shows-them-folded ()
+  "The first explanation of a file shows its Changed files list at once, each file's path folded."
+  (let* ((source (code-reader-test--source-buffer 200))
+         (view (code-reader-session-view-for source))
+         (saved-config (current-window-configuration)))
+    (unwind-protect
+        (progn
+          (setf (code-reader-view-pending-id view) "first-1"
+                (code-reader-view-status view) 'queued)
+          (code-reader-session-handle-event
+           (code-reader-test--result
+            "first-1" code-reader-test--window-sections
+            :document (code-reader-test--with-changed-files
+                       (code-reader-test--document code-reader-test--window-sections)
+                       '("lisp/changed.el") "main")))
+          (code-reader-ui-open view)
+          (should (code-reader-test--changed-group-shown-p view))
+          (should-not (code-reader-test--changed-path-shown-p view "lisp/changed.el")))
+      (set-window-configuration saved-config)
+      (code-reader-session-dispose view)
+      (kill-buffer source))))
+
 (ert-deftest code-reader-test-TAB-on-a-changed-file-opens-its-path ()
   "TAB on a file of the Changed files list shows the path folded under it."
   (code-reader-test--with-panes 200 code-reader-test--window-sections
