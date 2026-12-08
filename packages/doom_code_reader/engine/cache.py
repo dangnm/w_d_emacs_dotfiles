@@ -2,9 +2,12 @@
 
 Layout::
 
-    <cache>/<project name>-<6 hex of the project root>/<file path in the project>/
-        <scope>-<language>-<8 key chars>.org
-        <name>.mmd                  (a Mermaid diagram that an answer links to)
+    <cache>/<project name>-<6 hex of the project root>/
+        changed_files.org           (the project's Changed files store, see engine/changed_store.py)
+        <name>.mmd                  (a diagram of an answer in the store)
+        <file path in the project>/
+            <scope>-<language>-<8 key chars>.org
+            <name>.mmd              (a Mermaid diagram that an answer links to)
 
 The scope is ``whole-file`` or ``lines-A-B``. Diagrams sit beside the documents in
 the same folder (see :mod:`engine.diagrams`). The file name is short enough to
@@ -117,9 +120,29 @@ class ExplanationCache:
         """Return the folder that holds the explanations, and the diagrams, of one file."""
         return self._folder(project_root, file_relpath)
 
+    def project_folder_path(self, project_root: str) -> Path:
+        """Return the folder of a project. It holds the project's changed files store and the folders
+        of its explanations."""
+        return self._root / project_folder(project_root)
+
+    def project_documents(self, project_root: str) -> list[Path]:
+        """Return the explanation documents of a project, in path order.
+
+        Documents in the project's own folder (the changed files store) are left out, and so are
+        temporary files.
+        """
+        folder = self.project_folder_path(project_root)
+        if not folder.is_dir():
+            return []
+        return sorted(path for path in folder.rglob(f"*{SUFFIX}")
+                      if path.parent != folder and not path.name.startswith(".tmp-"))
+
     def free_diagram_name(self, project_root: str, file_relpath: str, name: str) -> str:
         """Return NAME, or NAME-2, NAME-3 and so on, whichever no diagram in the folder uses."""
-        folder = self._folder(project_root, file_relpath)
+        return self.free_name_in(self._folder(project_root, file_relpath), name)
+
+    def free_name_in(self, folder: Path, name: str) -> str:
+        """Return NAME, or NAME-2, NAME-3 and so on, whichever no diagram in FOLDER uses."""
         candidate, number = name, 2
         while (folder / f"{candidate}{DIAGRAM_SUFFIX}").exists():
             candidate = f"{name}-{number}"
@@ -128,12 +151,26 @@ class ExplanationCache:
 
     def remove_diagram(self, project_root: str, file_relpath: str, file_name: str) -> None:
         """Delete one diagram file of the folder. A name that is not a diagram name is ignored."""
+        self.remove_diagram_in(self._folder(project_root, file_relpath), file_name)
+
+    def remove_diagram_in(self, folder: Path, file_name: str) -> None:
+        """Delete one diagram file of FOLDER. A name that is not a diagram name is ignored."""
         if not _DIAGRAM_FILE.fullmatch(file_name):
             return
         try:
-            (self._folder(project_root, file_relpath) / file_name).unlink(missing_ok=True)
+            (folder / file_name).unlink(missing_ok=True)
         except OSError:
             log.warning("could not remove diagram %s", file_name)
+
+    def read_diagram_in(self, folder: Path, file_name: str) -> str | None:
+        """Return the text of one diagram file of FOLDER, or None when there is no such file."""
+        if not _DIAGRAM_FILE.fullmatch(file_name):
+            return None
+        return self._read(folder / file_name)
+
+    def diagram_exists_in(self, folder: Path, file_name: str) -> bool:
+        """Return True when FOLDER has the diagram file FILE_NAME."""
+        return bool(_DIAGRAM_FILE.fullmatch(file_name)) and (folder / file_name).is_file()
 
     def count(self) -> int:
         if not self._root.exists():

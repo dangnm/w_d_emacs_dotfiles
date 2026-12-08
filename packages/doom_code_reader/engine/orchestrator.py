@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from engine import protocol
+from engine import changed_store, protocol
 from engine.cache import ExplanationCache, make_key
 from datetime import datetime, timezone
 
@@ -296,6 +296,12 @@ class Orchestrator:
                 "message": "the source context was trimmed to fit; some surrounding code is not shown",
                 "section_id": None,
             })
+        # A whole-file explanation takes the changed files from the project's store. Git runs only when
+        # the store has no list, and before the explanation is read again, because it is a wait too.
+        root = str(req.project_root)
+        found = None
+        if req.task == WHOLE_FILE_TASK and changed_store.needs_list(self._cache, root):
+            found = await asyncio.to_thread(branch_changed_files, req.project_root)
         # A full refresh keeps the questions the reader asked before it, as the
         # sections they belong to. The file is read again here, after the call, so
         # a question added while Claude was working is kept too.
@@ -303,14 +309,16 @@ class Orchestrator:
         if previous is not None:
             _carry_questions(previous[2], doc, split_lines(req.content))
             _carry_details(previous[2], doc, split_lines(req.content))
-            _carry_changed_files(previous[2], doc)
-        # A new whole-file explanation lists the changed files at once, and so does a refresh of one
-        # that has no list. Git runs here, after the model and before the text is drawn.
-        if req.task == WHOLE_FILE_TASK and doc.changed_files is None:
-            _set_changed_files(doc, await asyncio.to_thread(branch_changed_files, req.project_root))
+            # The answers that were here are kept, so that their diagram files keep their names.
+            doc.changed_answers = list(previous[2].changed_answers)
+        path = self._cache.location(root, req.file_relpath, _scope(req), req.explain_language, key)
+        if req.task == WHOLE_FILE_TASK:
+            store = changed_store.list_for(self._cache, root, found, refresh=False)
+            if store is None:
+                _set_changed_files(doc, None)
+            elif doc.sections:
+                changed_store.pull(self._cache, root, path, doc, store)
         text = render_document(doc)
-        path = self._cache.location(str(req.project_root), req.file_relpath,
-                                    _scope(req), req.explain_language, key)
         if doc.sections:
             self._cache.put(path, text)
             if previous is not None:
@@ -359,23 +367,25 @@ class Orchestrator:
         self._forget_diagrams(req, previous, text)
         return path, text, doc, section
 
-    def _write_diagrams(self, req: ExplainRequest, diagrams: list[Diagram]) -> list[Diagram]:
-        """Store DIAGRAMS beside the explanation, under names that no file in the folder uses.
+    def _write_diagrams(self, req: ExplainRequest, diagrams: list[Diagram],
+                        folder: Path | None = None) -> list[Diagram]:
+        """Store DIAGRAMS beside the explanation, or in FOLDER, under names that no file there uses.
 
         Return them with the names they were stored under. They are written before the
         answer is stored, so the answer never links to a file that is missing. When the
         answer is not stored, the caller removes them with :meth:`_discard_diagrams`.
         """
-        root, relpath = str(req.project_root), req.file_relpath
+        if folder is None:
+            folder = self._cache.diagram_folder(str(req.project_root), req.file_relpath)
         stored: list[Diagram] = []
         try:
             for diagram in diagrams:
-                name = self._cache.free_diagram_name(root, relpath, diagram.name)
+                name = self._cache.free_name_in(folder, diagram.name)
                 final = replace(diagram, name=name)
-                self._cache.put(self._cache.diagram_folder(root, relpath) / final.file_name, final.file_text)
+                self._cache.put(folder / final.file_name, final.file_text)
                 stored.append(final)
         except OSError as exc:
-            self._discard_diagrams(req, stored)
+            self._discard_diagrams(req, stored, folder=folder)
             raise EngineError("internal", f"could not save a diagram: {exc.strerror or exc}",
                               retryable=True) from exc
         return stored
@@ -413,9 +423,12 @@ class Orchestrator:
             return False
         return link.symbol in lines[link.line - 1]
 
-    def _discard_diagrams(self, req: ExplainRequest, diagrams: list[Diagram]) -> None:
+    def _discard_diagrams(self, req: ExplainRequest, diagrams: list[Diagram],
+                          folder: Path | None = None) -> None:
+        if folder is None:
+            folder = self._cache.diagram_folder(str(req.project_root), req.file_relpath)
         for diagram in diagrams:
-            self._cache.remove_diagram(str(req.project_root), req.file_relpath, diagram.file_name)
+            self._cache.remove_diagram_in(folder, diagram.file_name)
 
     def _forget_diagrams(self, req: ExplainRequest, before: str, after: str) -> None:
         """Remove the diagram files that the old document linked to and the new one does not."""
@@ -578,8 +591,10 @@ class Orchestrator:
         """Remove one answer from under the Changed files list, with its diagram's file. No model call.
 
         The answer is found by its CREATED time and its diagram's file name ("" for an answer
-        without a diagram). The diagram file goes when no answer still links to it. When the answer
-        is not there, nothing is written and the request fails with ``explanation_missing``.
+        without a diagram). The answer goes from the project's store first, so that no explanation
+        brings it back. It also goes from the other explanations, and its diagram files go when no
+        answer still links to them. When the answer is not there, nothing is written and the request
+        fails with ``explanation_missing``.
         """
         stored = self._load(req, req.explanation_key or "")
         if stored is None:
@@ -589,13 +604,21 @@ class Orchestrator:
         wanted = req.diagram or ""
         for index, answer in enumerate(doc.changed_answers):
             if answer.created_at == req.question_at and answer.file == wanted:
-                del doc.changed_answers[index]
+                removed = doc.changed_answers.pop(index)
                 break
         else:
             raise EngineError("explanation_missing", "that answer is no longer under the changed files list")
+        root = str(req.project_root)
+        key = changed_store.answer_key(removed)
+        if changed_store.forget_from_store(self._cache, root, key):
+            # This explanation takes the store's answers again, which drops the copy that was removed.
+            store = changed_store.load(self._cache, root)
+            if store is not None:
+                changed_store.pull(self._cache, root, path, doc, store)
         text = render_document(doc)
         self._cache.put(path, text)
         self._forget_diagrams(req, previous, text)
+        changed_store.forget_in_others(self._cache, root, path, key)
         await emit(self._delete_message(req, path, text, doc, task=DELETE_CHANGED_ANSWER_TASK))
 
     async def _run_detail(self, req: ExplainRequest, emit: Emit) -> None:
@@ -677,18 +700,24 @@ class Orchestrator:
 
         self._registry.set_phase(req.id, "validating")
         await emit(protocol.progress(req.id, "validating", _elapsed(started), sum(chars.values()), steps=steps()))
-        # A whole-file detail works out the changed files when the explanation has no list yet. Git
-        # runs before the file is read again, because it is a wait too.
-        add_changed = req.task == DETAIL_TASK and doc.changed_files is None
-        found = await asyncio.to_thread(branch_changed_files, req.project_root) if add_changed else None
+        # A whole-file detail takes the changed files from the project's store, and works them out only
+        # when the store has no list yet. Git runs before the file is read again, because it is a wait too.
+        root = str(req.project_root)
+        whole = req.task == DETAIL_TASK
+        found = (await asyncio.to_thread(branch_changed_files, req.project_root)
+                 if whole and changed_store.needs_list(self._cache, root) else None)
         # The file is read again here, so a question or a refresh made meanwhile is kept.
         fresh = self._load(req, req.explanation_key or "")
         if fresh is None:
             raise EngineError("explanation_missing",
                               "this explanation was cleared while it was explained; press g to explain the file again")
         path, _text, current = fresh
-        if add_changed and current.changed_files is None:
-            _set_changed_files(current, found)
+        if whole:
+            store = changed_store.list_for(self._cache, root, found, refresh=False)
+            if store is not None:
+                changed_store.pull(self._cache, root, path, current, store)
+            elif current.changed_files is None:
+                _set_changed_files(current, None)
         by_group: dict[tuple[int, int], list[DetailLine]] = {}
         for piece, (entries, _call) in zip(pieces, outcomes):
             by_group.setdefault((piece.group_start, piece.group_end), []).extend(entries)
@@ -705,11 +734,12 @@ class Orchestrator:
                                         duration_ms=_elapsed(started)))
 
     async def _run_changed_files(self, req: ExplainRequest, emit: Emit) -> None:
-        """Work out the changed files again, from git, and store them in the saved explanation.
+        """Work out the changed files again, from git, into the project's store, and show them here.
 
-        No model is called. The list is replaced even when it is there already, which is how the
-        reader refreshes it.
+        No model is called. The store's list is replaced even when it is there already, which is how
+        the reader refreshes it. The other explanations take the new list when they are next worked out.
         """
+        root = str(req.project_root)
         found = await asyncio.to_thread(branch_changed_files, req.project_root)
         # Read again after git ran, so a question asked meanwhile is kept.
         stored = self._load(req, req.explanation_key or "")
@@ -717,7 +747,11 @@ class Orchestrator:
             raise EngineError("explanation_missing",
                               "this explanation is no longer cached; press g to explain the file again")
         path, _text, doc = stored
-        _set_changed_files(doc, found)
+        store = changed_store.list_for(self._cache, root, found, refresh=True)
+        if store is None:
+            _set_changed_files(doc, None)
+        else:
+            changed_store.pull(self._cache, root, path, doc, store)
         text = render_document(doc)
         self._cache.put(path, text)
         await emit(self._detail_message(req, path, text, doc, cost_usd=None, duration_ms=0))
@@ -783,46 +817,56 @@ class Orchestrator:
         }
 
     async def _run_changed_question(self, req: ExplainRequest, emit: Emit) -> None:
-        """Answer a question about the files the branch changed, and store it under the list.
+        """Answer a question about the files the branch changed, and keep the answer with the store.
 
-        The question is about the change as a whole, so the answer is not attached to a section.
-        Each diagram is stored beside the explanation, and gets a heading of its own in the Diagrams
-        group. These diagrams carry no code links: any link the model gives is dropped.
+        The question is about the change as a whole, so the answer is not attached to a section. The
+        answer and its diagrams go into the project's store first, and then this explanation takes
+        them. The diagrams carry no code links: any link the model gives is dropped.
         """
         stored = self._load(req, req.explanation_key or "")
         if stored is None:
             raise EngineError("explanation_missing",
                               "this explanation is no longer cached; press g to explain the file again")
-        _path, _text, doc = stored
-        if doc.changed_files is None:
+        path, _text, doc = stored
+        root = str(req.project_root)
+        store = changed_store.load(self._cache, root)
+        if store is None or store.changed_files is None:
             raise EngineError("explanation_missing",
-                              "the changed files are not listed in this explanation; press D first")
+                              "the changed files are not listed yet; press D first")
         ctx, call = await self._ask_model(req, emit, CHANGED_QUESTION_TASK, FOLLOW_UP_SCHEMA,
-                                          extra=_changed_question_values(doc, req.question or ""))
+                                          extra=_changed_question_values(store, req.question or ""))
         try:
             answer = normalize_answer(call.structured)
         except InvalidResponse as exc:
             raise EngineError("invalid_response", str(exc), retryable=True) from exc
+        store_folder = self._cache.project_folder_path(root)
         diagrams = self._write_diagrams(
-            req, _listed_file_links(doc, normalize_diagrams(call.structured, file_links=True)))
+            req, _listed_file_links(store, normalize_diagrams(call.structured, file_links=True)),
+            folder=store_folder)
         created_at = _timestamp()
         # Read again after the model ran, so an answer or a change to the list made meanwhile is kept.
+        store = changed_store.load(self._cache, root)
         stored = self._load(req, req.explanation_key or "")
-        if stored is None or stored[2].changed_files is None:
-            self._discard_diagrams(req, diagrams)
+        if stored is None or store is None or store.changed_files is None:
+            self._discard_diagrams(req, diagrams, folder=store_folder)
             raise EngineError("explanation_missing",
-                              "the changed files are no longer in this explanation; press D first")
+                              "the changed files are no longer listed; press D first")
         path, _text, doc = stored
-        doc.changed_answers.extend(_changed_answers(req.question or "", answer, diagrams, created_at))
-        text = render_document(doc)
+        store.changed_answers.extend(_changed_answers(req.question or "", answer, diagrams, created_at))
         try:
-            self._cache.put(path, text)
+            changed_store.save(self._cache, root, store)
         except Exception:
-            self._discard_diagrams(req, diagrams)
+            self._discard_diagrams(req, diagrams, folder=store_folder)
             raise
-        entry = Question(question=req.question or "", answer=with_links(answer, diagrams),
+        changed_store.pull(self._cache, root, path, doc, store)
+        text = render_document(doc)
+        self._cache.put(path, text)
+        # The diagrams as this explanation keeps them, under the names of its own copies.
+        shown = [Diagram(name=entry.file[:-len(DIAGRAM_SUFFIX)], title=entry.title, mermaid="")
+                 for entry in doc.changed_answers if entry.created_at == created_at and entry.file]
+        entry = Question(question=req.question or "", answer=with_links(answer, shown),
                          created_at=created_at, line=None, fingerprint="")
-        await emit(self._followup_message(req, ctx, entry, call, path, text, doc, diagrams))
+        await emit(self._followup_message(req, ctx, entry, call, path, text, doc, shown))
 
     def _followup_message(self, req: ExplainRequest, ctx: ContextPackage, entry: Question,
                           call: _CallResult, path: Path, text: str, doc: Document,
@@ -1042,12 +1086,6 @@ def _set_changed_files(doc: Document, found: ChangedFiles | None) -> None:
         return
     doc.changed_files = found.files
     doc.changed_base = found.base
-
-
-def _carry_changed_files(previous: Document, doc: Document) -> None:
-    """A full refresh keeps the changed files: they come from git, not from the model."""
-    doc.changed_files = previous.changed_files
-    doc.changed_base = previous.changed_base
 
 
 # Most files of the list that the prompt names. A branch with more still gets its question answered.

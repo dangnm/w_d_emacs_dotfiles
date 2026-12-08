@@ -333,7 +333,7 @@ The answer's diagram file goes with it.  It cannot be undone."
   (let ((view (code-reader-commands--existing-view))
         (answer (code-reader-ui-changed-answer-at-point)))
     (if answer
-        (if (y-or-n-p (format "Delete the answer \"%s\"? It is removed from the saved file, with its diagram, and cannot be undone. "
+        (if (y-or-n-p (format "Delete the answer \"%s\"? It is removed from every saved explanation of this project, with its diagram, and cannot be undone. "
                               (truncate-string-to-width (plist-get answer :title) 60 nil nil "...")))
             (code-reader-session-delete-changed-answer view (plist-get answer :created) (plist-get answer :file))
           (message "Code Reader: answer kept"))
