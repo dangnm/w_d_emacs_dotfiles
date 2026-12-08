@@ -876,22 +876,46 @@ The engine does the deleting, and the view takes the explanation it sends back."
     (setq request (plist-put request :explanation_key (code-reader-view-explanation-key view)))
     (setq request (plist-put request :question_at created))
     (setq request (plist-put request :view (format "%s#delete-%s" (code-reader-view-file view) id)))
-    (push (cons id view) code-reader-session--delete-requests)
-    (message "Code Reader: deleting the question")
-    (code-reader-transport-connect
-     (lambda (error-message)
-       (if error-message
-           (code-reader-session--delete-failed id error-message)
-         (condition-case err
-             (code-reader--send request)
-           (error (code-reader-session--delete-failed id (error-message-string err)))))))))
+    (code-reader-session--send-deletion view id request)))
+
+(defun code-reader-session-delete-changed-answer (view created file)
+  "Delete the answer under the Changed files list that was CREATED, with its
+diagram FILE. FILE is \"\" for an answer without a diagram.  The engine removes
+the answer and its diagram's file, and the view takes the explanation it
+sends back.  No model is called."
+  (unless (code-reader-view-explanation-key view)
+    (user-error "Code Reader: there is no explanation to change yet"))
+  (let* ((id (code-reader-session--new-id))
+         (request (with-current-buffer (code-reader-view-source-buffer view)
+                    (code-reader-session-build-request :id id :task "delete_changed_answer"
+                                                       :start-line 1 :end-line 1 :use-cache nil))))
+    (plist-put request :content "")
+    (plist-put request :explanation_key (code-reader-view-explanation-key view))
+    (plist-put request :question_at created)
+    (unless (string-empty-p file)
+      (plist-put request :diagram file))
+    (plist-put request :view (format "%s#delete-%s" (code-reader-view-file view) id))
+    (code-reader-session--send-deletion view id request)))
+
+(defun code-reader-session--send-deletion (view id request)
+  "Send the deletion REQUEST, with id ID, for VIEW's explanation, and wait for
+the engine."
+  (push (cons id view) code-reader-session--delete-requests)
+  (message "Code Reader: deleting")
+  (code-reader-transport-connect
+   (lambda (error-message)
+     (if error-message
+         (code-reader-session--delete-failed id error-message)
+       (condition-case err
+           (code-reader--send request)
+         (error (code-reader-session--delete-failed id (error-message-string err))))))))
 
 (defun code-reader-session--delete-failed (id message)
   "Report that the question deletion ID could not run, because of MESSAGE."
   (when (assoc id code-reader-session--delete-requests)
     (setq code-reader-session--delete-requests
           (cl-remove id code-reader-session--delete-requests :key #'car :test #'equal))
-    (message "Code Reader: could not delete the question: %s" message)))
+    (message "Code Reader: could not delete: %s" message)))
 
 (defun code-reader-session--delete-event (event)
   "Handle EVENT if it answers a question deletion.  Return non-nil when it did."
@@ -906,8 +930,10 @@ The engine does the deleting, and the view takes the explanation it sends back."
             (progn
               (code-reader-session-apply-result view event)
               (code-reader-ui-render view t)
-              (message "Code Reader: question deleted"))
-          (message "Code Reader: could not delete the question: %s"
+              (message (if (equal (plist-get event :task) "delete_changed_answer")
+                           "Code Reader: answer deleted"
+                         "Code Reader: question deleted")))
+          (message "Code Reader: could not delete: %s"
                    (or (plist-get event :message) (plist-get event :code) type)))
         t))))
 

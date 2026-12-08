@@ -156,7 +156,7 @@ def _numbered_on_line(number: int, element: str, source: str) -> bool:
     return any(token in line and _element_in(element, line) for line in source.splitlines())
 
 
-def _normalize_link(item: Any, source: str) -> Link | None:
+def _normalize_link(item: Any, source: str, file_links: bool = False) -> Link | None:
     if not isinstance(item, dict):
         return None
     # The element is stored without its number, as the reader's labels match it.
@@ -171,7 +171,7 @@ def _normalize_link(item: Any, source: str) -> Link | None:
         return None
     if isinstance(line, bool) or not isinstance(line, int) or line < 1:
         return None
-    if not symbol or len(symbol) > MAX_LINK_SYMBOL_CHARS:
+    if len(symbol) > MAX_LINK_SYMBOL_CHARS or (not symbol and not file_links):
         return None
     if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= MAX_LINK_NUMBER:
         return None
@@ -180,19 +180,20 @@ def _normalize_link(item: Any, source: str) -> Link | None:
     return Link(element=element, file=file.strip(), line=line, symbol=symbol, number=number)
 
 
-def _normalize_links(raw: Any, source: str) -> tuple[Link, ...]:
+def _normalize_links(raw: Any, source: str, file_links: bool = False) -> tuple[Link, ...]:
     """Return the well-formed links of a diagram, at most :data:`MAX_LINKS`.
 
     A number names one place in the code: links that share a number must share their file
     and line, and a link to another place with the same number is dropped.
-    Whether the file and line hold the symbol is checked later, against the project.
+    Whether the file and line hold the symbol is checked later, against the project. With
+    ``file_links``, a link names a whole file, so it needs no symbol.
     """
     if not isinstance(raw, list):
         return ()
     links: list[Link] = []
     places: dict[int, tuple[str, int]] = {}
     for item in raw:
-        link = _normalize_link(item, source) if len(links) < MAX_LINKS else None
+        link = _normalize_link(item, source, file_links) if len(links) < MAX_LINKS else None
         if link is None:
             continue
         place = (link.file, link.line)
@@ -203,7 +204,7 @@ def _normalize_links(raw: Any, source: str) -> tuple[Link, ...]:
     return tuple(links)
 
 
-def _normalize_one(item: Any) -> Diagram | None:
+def _normalize_one(item: Any, file_links: bool = False) -> Diagram | None:
     if not isinstance(item, dict) or not isinstance(item.get("mermaid"), str):
         return None
     source = _clean_source(item["mermaid"])
@@ -211,14 +212,15 @@ def _normalize_one(item: Any) -> Diagram | None:
         return None
     name = diagram_slug(item.get("name")) or diagram_slug(item.get("title")) or DEFAULT_NAME
     return Diagram(name=name, title=_title(item.get("title"), name), mermaid=source + "\n",
-                   links=_normalize_links(item.get("links"), source))
+                   links=_normalize_links(item.get("links"), source, file_links))
 
 
-def normalize_diagrams(structured: dict[str, Any]) -> list[Diagram]:
+def normalize_diagrams(structured: dict[str, Any], *, file_links: bool = False) -> list[Diagram]:
     """Return the valid diagrams of a follow-up answer, at most :data:`MAX_DIAGRAMS`.
 
     A missing or malformed ``diagrams`` field gives no diagrams, so the answer text
-    still stands. Invalid diagrams are dropped and logged.
+    still stands. Invalid diagrams are dropped and logged. With ``file_links``, the links
+    name files rather than code, so they need no symbol (see the changed-files question).
     """
     raw = structured.get("diagrams")
     if not isinstance(raw, list):
@@ -226,7 +228,7 @@ def normalize_diagrams(structured: dict[str, Any]) -> list[Diagram]:
     diagrams: list[Diagram] = []
     dropped = 0
     for item in raw:
-        diagram = _normalize_one(item) if len(diagrams) < MAX_DIAGRAMS else None
+        diagram = _normalize_one(item, file_links) if len(diagrams) < MAX_DIAGRAMS else None
         if diagram is None:
             dropped += 1
         else:

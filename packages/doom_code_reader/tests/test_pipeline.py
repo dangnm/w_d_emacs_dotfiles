@@ -1505,6 +1505,119 @@ class ChangedFilesPipelineTests(PipelineCase):
                          [("Is anything risky?", "")])
         self.assertEqual(list(Path(explained["cache_path"]).parent.glob("*.mmd")), [])
 
+    async def test_a_changed_question_links_its_numbered_boxes_to_the_listed_files(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="changed_links")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            emit = await self._ask_about_the_change(orchestrator, explained, "How do the files link?", "q-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["diagrams"], [{"file": "changed-flow.mmd", "title": "How the changed files link"}])
+        stored = (Path(explained["cache_path"]).parent / "changed-flow.mmd").read_text(encoding="utf-8")
+        # The listed file is linked by number at its first line, with no symbol.
+        self.assertIn('%% jump {"element":"A","file":"lisp/sample.el","line":1,"number":1}', stored)
+        self.assertIn('A["[1] sample.el"]', stored)
+        # The unlisted file has no link, so its number is taken off its box.
+        self.assertNotIn('"number":2', stored)
+        self.assertIn('B["elsewhere.el"]', stored)
+
+    async def _delete_answer(self, orchestrator, explained: dict, created: str, file: str,
+                             request_id: str) -> Collector:
+        extra = {"diagram": file} if file else {}
+        emit = Collector()
+        await orchestrator.handle_explain(
+            explain_message(self.project, self.source, task="delete_changed_answer", request_id=request_id,
+                            view=f"view-{request_id}", explanation_key=explained["explanation_key"],
+                            content="", question_at=created, **extra),
+            emit, "o")
+        return emit
+
+    async def test_deleting_a_diagram_answer_removes_its_entry_and_its_diagram_file(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            asked = await self._ask_about_the_change(orchestrator, explained, "How do they relate?", "q-1")
+            entry = parse_document(asked.of_type("result")[0]["document"]).changed_answers[0]
+            calls_before = len(self._calls())
+            emit = await self._delete_answer(orchestrator, explained, entry.created_at, entry.file, "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(len(self._calls()), calls_before, "deleting calls no model")
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "delete_changed_answer")
+        stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_answers, [])
+        self.assertEqual(stored.changed_files, ["lisp/sample.el"], "the list is kept")
+        self.assertNotIn("** Diagrams", result["document"])
+        self.assertFalse((Path(explained["cache_path"]).parent / entry.file).exists())
+
+    async def test_deleting_one_of_two_answers_keeps_the_other_and_its_file(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "First?", "q-1")
+            second = await self._ask_about_the_change(orchestrator, explained, "Second?", "q-2")
+            kept = parse_document(second.of_type("result")[0]["document"]).changed_answers
+            first = kept[0]
+            emit = await self._delete_answer(orchestrator, explained, first.created_at, first.file, "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        stored = parse_document(Path(emit.of_type("result")[0]["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual([(entry.question, entry.file) for entry in stored.changed_answers],
+                         [("Second?", "checkout-url-2.mmd")])
+        folder = Path(explained["cache_path"]).parent
+        self.assertFalse((folder / "checkout-url.mmd").exists())
+        self.assertTrue((folder / "checkout-url-2.mmd").exists())
+
+    async def test_deleting_a_text_answer_needs_no_diagram(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            asked = await self._ask_about_the_change(orchestrator, explained, "Is anything risky?", "q-1")
+            entry = parse_document(asked.of_type("result")[0]["document"]).changed_answers[0]
+            emit = await self._delete_answer(orchestrator, explained, entry.created_at, "", "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        stored = parse_document(Path(emit.of_type("result")[0]["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_answers, [])
+
+    async def test_an_answer_saved_with_the_earlier_file_property_is_deleted_too(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            asked = await self._ask_about_the_change(orchestrator, explained, "Saved before?", "q-1")
+            entry = parse_document(asked.of_type("result")[0]["document"]).changed_answers[0]
+            # Make the saved explanation look as an earlier version wrote it.
+            cache_file = Path(explained["cache_path"])
+            cache_file.write_text(cache_file.read_text(encoding="utf-8").replace(":DIAGRAM:", ":FILE:"),
+                                  encoding="utf-8")
+            emit = await self._delete_answer(orchestrator, explained, entry.created_at, "", "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        stored = parse_document(Path(emit.of_type("result")[0]["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_answers, [])
+        self.assertFalse((cache_file.parent / "checkout-url.mmd").exists(),
+                         "the diagram's file goes with its link")
+
+    async def test_an_answer_that_is_not_there_is_not_deleted(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "Kept?", "q-1")
+            before = Path(explained["cache_path"]).read_text(encoding="utf-8")
+            emit = await self._delete_answer(orchestrator, explained, "2000-01-01T00:00:00+00:00",
+                                             "checkout-url.mmd", "d-1")
+        self.assertEqual(emit.of_type("error")[0]["code"], "explanation_missing")
+        self.assertEqual(Path(explained["cache_path"]).read_text(encoding="utf-8"), before)
+
     async def test_a_question_needs_the_list_to_be_worked_out_first(self) -> None:
         self._start_feature_branch()
         with EnvPatch(fake_env(self.state_file, self.argv_log)):

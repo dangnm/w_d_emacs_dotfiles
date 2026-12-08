@@ -177,8 +177,9 @@ with a main branch, the list is left out and the warnings say why.
 
 **Asking about the change.** With point on the list, or under it, `a` opens the question box
 about the whole change, not about one file. The answer goes under the list, in a `Diagrams`
-heading: each diagram the agent draws gets its own heading, and `v` on its link line shows it.
-Adding a diagram folds every file of the list again, so the diagrams are in view.
+heading: each diagram the agent draws gets its own heading, and `v` on its link line shows it. The boxes for changed files are numbered, so typing a
+number opens that file, and each box shows only its file name.
+Adding a diagram folds every file of the list again, so the diagrams are in view. `d` on an answer, or on a diagram's heading, deletes it after a yes or no, with its diagram file.
 
 `M-x code-reader-explain-file` runs the same whole-file explanation without
 opening the layout.

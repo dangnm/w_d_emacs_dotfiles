@@ -22,13 +22,16 @@ from engine.config import (
 
 ALLOWED_TASKS = ("explain_file", "explain_block", "explain_function", "follow_up", "explain_section",
                  "delete_question", "explain_detail", "explain_detail_section", "follow_up_line",
-                 "modify_diagram", "changed_files", "changed_question")
+                 "modify_diagram", "changed_files", "changed_question", "delete_changed_answer")
 # Work out the files the branch changed again, from git, and store them in the explanation. No
 # model call. The source is not read, so the request's content may be empty.
 CHANGED_FILES_TASK = "changed_files"
 # A question about the files the branch changed, as a whole. The answer goes under the list, with
 # any diagram the answer draws. It is not about one section, so the source is not read either.
 CHANGED_QUESTION_TASK = "changed_question"
+# Remove one answer under the Changed files list, and its diagram's file. No model call. The answer
+# is found by its CREATED time (question_at) and its diagram's file name (diagram, when it has one).
+DELETE_CHANGED_ANSWER_TASK = "delete_changed_answer"
 DELETE_QUESTION_TASK = "delete_question"  # remove one question from an explanation; no model call
 FOLLOW_UP_TASK = "follow_up"
 # A question about one line of the target section, written under that line's detail entry.
@@ -49,7 +52,8 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,127}$")
 _EXPLANATION_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 # Tasks that change an explanation that already exists, so they need its key.
 _KEY_TASKS = (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK, SECTION_TASK, DELETE_QUESTION_TASK, DETAIL_TASK,
-              DETAIL_SECTION_TASK, MODIFY_DIAGRAM_TASK, CHANGED_FILES_TASK, CHANGED_QUESTION_TASK)
+              DETAIL_SECTION_TASK, MODIFY_DIAGRAM_TASK, CHANGED_FILES_TASK, CHANGED_QUESTION_TASK,
+              DELETE_CHANGED_ANSWER_TASK)
 
 
 class BadRequest(Exception):
@@ -90,9 +94,11 @@ class ExplainRequest:
     line: int | None = None
     # The cache key of the explanation a follow-up, section refresh or deletion changes.
     explanation_key: str | None = None
-    # The CREATED time of the question to delete (only for DELETE_QUESTION_TASK).
+    # The CREATED time of the question or answer to delete (DELETE_QUESTION_TASK and
+    # DELETE_CHANGED_ANSWER_TASK).
     question_at: str | None = None
-    # The diagram file that a modify_diagram request changes, such as checkout-url.mmd.
+    # The diagram file that a modify_diagram request changes, or that an answer under the list
+    # carries when it is deleted (delete_changed_answer), such as checkout-url.mmd.
     diagram: str | None = None
 
 
@@ -174,7 +180,7 @@ def parse_explain(msg: dict) -> ExplainRequest:
                     details={"reason": "file_too_large", "chars": len(content), "limit": MAX_FILE_CHARS},
                 )
             target = Target(start_line=1, end_line=total_lines)
-        elif task in (CHANGED_FILES_TASK, CHANGED_QUESTION_TASK):
+        elif task in (CHANGED_FILES_TASK, CHANGED_QUESTION_TASK, DELETE_CHANGED_ANSWER_TASK):
             target = Target(start_line=1, end_line=total_lines)
         else:
             target = parse_target(msg.get("target"), total_lines)
@@ -188,6 +194,10 @@ def parse_explain(msg: dict) -> ExplainRequest:
             diagram = _require_str(msg, "diagram", max_len=64).strip()
             if not _DIAGRAM_NAME_RE.match(diagram):
                 raise BadRequest("'diagram' is not the file name of a diagram")
+        if task == DELETE_CHANGED_ANSWER_TASK and msg.get("diagram"):
+            diagram = _require_str(msg, "diagram", max_len=64).strip()
+            if not _DIAGRAM_NAME_RE.match(diagram):
+                raise BadRequest("'diagram' is not the file name of a diagram")
 
         line = None
         if task == FOLLOW_UP_LINE_TASK:
@@ -196,7 +206,7 @@ def parse_explain(msg: dict) -> ExplainRequest:
                 raise BadRequest("'line' must be one of the lines of the target")
 
         question_at = None
-        if task == DELETE_QUESTION_TASK:
+        if task in (DELETE_QUESTION_TASK, DELETE_CHANGED_ANSWER_TASK):
             question_at = _require_str(msg, "question_at", max_len=64).strip()
 
         explanation_key = None

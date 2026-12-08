@@ -651,7 +651,7 @@ Binds `view', `source', `src-win' and `exp-win'."
     (should (string-match-p "r: refresh this section" text))
     (should (string-match-p "t / q: toggle the pane / close the reader" text))
     (should (string-match-p "p: copy the cache file path" text))
-    (should (string-match-p "d: delete the question at point" text))
+    (should (string-match-p "d: delete the question or answer at point" text))
     (should (string-match-p "s: explain this section in detail" text))
     (should (= (length (code-reader-guide--lines)) (+ 2 (length code-reader-guide-rows))))
     ;; The whole table fits in the bottom panel.
@@ -3182,7 +3182,7 @@ engine writes it."
                         "  :PROPERTIES:\n"
                         "  :KIND: changed_answer\n"
                         "  :QUESTION: How do the files relate?\n"
-                        (if file (format "  :FILE: %s\n" file) "")
+                        (if file (format "  :DIAGRAM: %s\n" file) "")
                         "  :CREATED: 2026-12-08T10:00:00\n"
                         "  :END:\n"
                         "  The change adds a retry.\n\n"
@@ -3317,6 +3317,50 @@ The diagram's link line is in view, so v can open it."
       (re-search-forward "The change adds a retry")
       (should (code-reader-ui-in-changed-section-p))
       (should-not (code-reader-ui-in-changed-files-p)))))
+
+(ert-deftest code-reader-test-d-on-a-changed-answer-deletes-it-after-a-yes-or-no ()
+  "d on an answer under the Changed files list asks yes or no.  No sends nothing.  Yes asks the
+engine to delete the answer and its diagram, and the answer leaves the pane once it is done."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (code-reader-test--deliver-changed-answer view "q-del"
+                                              (list (list :file "flow.mmd" :title "Flow of the change")))
+    (should (code-reader-test--answer-shown-p view))
+    (let ((sent nil))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (goto-char (point-min))
+        (re-search-forward "^\\*\\*\\* Flow of the change$")
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) nil))
+                  ((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-delete-question)))
+      (should-not sent)
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should (string-match-p "^\\*\\*\\* Flow of the change$" (buffer-string))))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (goto-char (point-min))
+        (re-search-forward "^\\*\\*\\* Flow of the change$")
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) t))
+                  ((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-delete-question)))
+      (should (equal (plist-get sent :task) "delete_changed_answer"))
+      (should (equal (plist-get sent :question_at) "2026-12-08T10:00:00"))
+      (should (equal (plist-get sent :diagram) "flow.mmd"))
+      (should (equal (plist-get sent :explanation_key) code-reader-test--key))
+      (should (= (length code-reader-session--delete-requests) 1))
+      (code-reader-session-handle-event
+       (list :type "result" :id (plist-get sent :id) :task "delete_changed_answer"
+             :explanation_key code-reader-test--key
+             :sections code-reader-test--window-sections
+             :document (code-reader-test--with-changed-files
+                        (code-reader-test--document code-reader-test--window-sections)
+                        '("lisp/changed.el") "main")))
+      (should-not code-reader-session--delete-requests)
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should-not (string-match-p "Flow of the change" (buffer-string)))
+        (should-not (string-match-p "\\*\\* Diagrams" (buffer-string)))
+        (should (string-match-p "^  - changed\\.el$" (buffer-string)))))))
 
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

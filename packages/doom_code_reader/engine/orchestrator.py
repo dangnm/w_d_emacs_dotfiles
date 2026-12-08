@@ -41,6 +41,7 @@ from engine.context.collector import ContextPackage, collect_context, split_line
 from engine.models.request import (
     CHANGED_FILES_TASK,
     CHANGED_QUESTION_TASK,
+    DELETE_CHANGED_ANSWER_TASK,
     DELETE_QUESTION_TASK,
     DETAIL_SECTION_TASK,
     DETAIL_TASK,
@@ -220,6 +221,9 @@ class Orchestrator:
             return
         if req.task == CHANGED_QUESTION_TASK:
             await self._run_changed_question(req, emit)
+            return
+        if req.task == DELETE_CHANGED_ANSWER_TASK:
+            await self._run_delete_changed_answer(req, emit)
             return
         started = time.monotonic()
         await emit(protocol.progress(req.id, "building_context", 0, 0))
@@ -566,6 +570,30 @@ class Orchestrator:
         path, text, doc, _section = self._edit_section(req, drop)
         await emit(self._delete_message(req, path, text, doc))
 
+    async def _run_delete_changed_answer(self, req: ExplainRequest, emit: Emit) -> None:
+        """Remove one answer from under the Changed files list, with its diagram's file. No model call.
+
+        The answer is found by its CREATED time and its diagram's file name ("" for an answer
+        without a diagram). The diagram file goes when no answer still links to it. When the answer
+        is not there, nothing is written and the request fails with ``explanation_missing``.
+        """
+        stored = self._load(req, req.explanation_key or "")
+        if stored is None:
+            raise EngineError("explanation_missing",
+                              "this explanation is no longer cached; press g to explain the file again")
+        path, previous, doc = stored
+        wanted = req.diagram or ""
+        for index, answer in enumerate(doc.changed_answers):
+            if answer.created_at == req.question_at and answer.file == wanted:
+                del doc.changed_answers[index]
+                break
+        else:
+            raise EngineError("explanation_missing", "that answer is no longer under the changed files list")
+        text = render_document(doc)
+        self._cache.put(path, text)
+        self._forget_diagrams(req, previous, text)
+        await emit(self._delete_message(req, path, text, doc, task=DELETE_CHANGED_ANSWER_TASK))
+
     async def _run_detail(self, req: ExplainRequest, emit: Emit) -> None:
         """Explain every lines group of a saved explanation line by line.
 
@@ -710,12 +738,13 @@ class Orchestrator:
             "duration_ms": duration_ms,
         }
 
-    def _delete_message(self, req: ExplainRequest, path: Path, text: str, doc: Document) -> dict[str, Any]:
+    def _delete_message(self, req: ExplainRequest, path: Path, text: str, doc: Document,
+                        task: str = DELETE_QUESTION_TASK) -> dict[str, Any]:
         return {
             "type": "result",
             "id": req.id,
             "view": req.view,
-            "task": DELETE_QUESTION_TASK,
+            "task": task,
             "file": req.file_relpath,
             "explain_language": req.explain_language,
             "target": {"start_line": req.target.start_line, "end_line": req.target.end_line},
@@ -771,7 +800,7 @@ class Orchestrator:
         except InvalidResponse as exc:
             raise EngineError("invalid_response", str(exc), retryable=True) from exc
         diagrams = self._write_diagrams(
-            req, [replace(diagram, links=()) for diagram in normalize_diagrams(call.structured)])
+            req, _listed_file_links(doc, normalize_diagrams(call.structured, file_links=True)))
         created_at = _timestamp()
         # Read again after the model ran, so an answer or a change to the list made meanwhile is kept.
         stored = self._load(req, req.explanation_key or "")
@@ -1032,6 +1061,31 @@ def _changed_question_values(doc: Document, question: str) -> dict[str, str]:
         "changed_files": "\n".join(listed) or "(git lists no changed files)",
         "question": question,
     }
+
+
+def _listed_file_links(doc: Document, diagrams: list[Diagram]) -> list[Diagram]:
+    """Keep only the links to the files that the branch changed, each at its first line.
+
+    A link may name a changed file by its path, or by its file name alone when only one
+    changed file has that name. Any other link is dropped, and so is its number on the diagram.
+    """
+    listed = list(doc.changed_files or [])
+    by_name: dict[str, list[str]] = {}
+    for path in listed:
+        by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+    checked: list[Diagram] = []
+    for diagram in diagrams:
+        kept: list[Link] = []
+        for link in diagram.links:
+            if link.file in listed:
+                path: str | None = link.file
+            else:
+                matches = by_name.get(link.file, [])
+                path = matches[0] if len(matches) == 1 else None
+            if path is not None:
+                kept.append(replace(link, file=path, line=1, symbol=""))
+        checked.append(complete_links(replace(diagram, links=tuple(kept))))
+    return checked
 
 
 def _changed_answers(question: str, answer: str, diagrams: list[Diagram],

@@ -11,7 +11,14 @@ import unittest
 from pathlib import Path
 
 from engine.changed_files import ChangedFiles, changed_files, default_branch
-from engine.models.request import BadRequest, CHANGED_FILES_TASK, CHANGED_QUESTION_TASK, parse_explain
+from engine.models.request import (
+    BadRequest,
+    CHANGED_FILES_TASK,
+    CHANGED_QUESTION_TASK,
+    DELETE_CHANGED_ANSWER_TASK,
+    parse_explain,
+)
+from engine.diagrams import normalize_diagrams
 from engine.org import ChangedAnswer, Document, parse, render
 from engine.prompts import build_user_prompt
 from tests.helpers import explain_message, make_project
@@ -89,7 +96,7 @@ class ChangedAnswersDocumentTests(unittest.TestCase):
         text = render(self._doc([answer]))
         self.assertLess(text.index("* Changed files"), text.index("** Diagrams\n*** Flow\n"))
         self.assertLess(text.index("** Diagrams"), text.index("* Notes"))
-        self.assertIn("  :FILE: flow.mmd\n", text)
+        self.assertIn("  :DIAGRAM: flow.mmd\n", text)
 
     def test_answers_survive_a_round_trip_in_order(self) -> None:
         answers = [
@@ -107,7 +114,7 @@ class ChangedAnswersDocumentTests(unittest.TestCase):
     def test_an_answer_without_a_diagram_has_no_file(self) -> None:
         text = render(self._doc([ChangedAnswer(title="Is it risky?", question="Is it risky?", answer="No.")]))
         self.assertIn("*** Is it risky?\n", text)
-        self.assertNotIn(":FILE:", text)
+        self.assertNotIn(":DIAGRAM:", text)
 
     def test_a_list_without_answers_has_no_diagrams_heading(self) -> None:
         text = render(self._doc([]))
@@ -130,6 +137,16 @@ class ChangedAnswersDocumentTests(unittest.TestCase):
         self.assertIn("- lib/b.el", prompt)
         self.assertIn("How do they relate?", prompt)
         self.assertNotIn("{{", prompt)
+
+
+class ChangedQuestionLinksTests(unittest.TestCase):
+    ITEM = {"name": "flow", "title": "Flow", "mermaid": 'flowchart LR\n    A["[1] sample.el"]\n',
+            "links": [{"element": "A", "file": "lisp/sample.el", "line": 1, "symbol": "", "number": 1}]}
+
+    def test_a_file_link_needs_no_symbol_only_for_a_changed_files_question(self) -> None:
+        structured = {"diagrams": [self.ITEM]}
+        self.assertEqual(normalize_diagrams(structured, file_links=True)[0].links[0].symbol, "")
+        self.assertEqual(normalize_diagrams(structured)[0].links, (), "a code link still needs its symbol")
 
 
 class ChangedFilesGitTests(unittest.TestCase):
@@ -229,6 +246,24 @@ class ChangedFilesRequestTests(unittest.TestCase):
                 with self.assertRaises(BadRequest):
                     parse_explain(explain_message(self.project, self.source, task=CHANGED_QUESTION_TASK,
                                                   content="", **kwargs))
+
+    def test_deleting_an_answer_needs_its_time_and_takes_an_optional_diagram(self) -> None:
+        request = parse_explain(explain_message(self.project, self.source, task=DELETE_CHANGED_ANSWER_TASK,
+                                                content="", explanation_key=KEY,
+                                                question_at="2026-12-08T10:00:00+00:00",
+                                                diagram="checkout-url.mmd"))
+        self.assertEqual((request.question_at, request.diagram), ("2026-12-08T10:00:00+00:00", "checkout-url.mmd"))
+        text_answer = parse_explain(explain_message(self.project, self.source, task=DELETE_CHANGED_ANSWER_TASK,
+                                                    content="", explanation_key=KEY,
+                                                    question_at="2026-12-08T10:00:00+00:00"))
+        self.assertIsNone(text_answer.diagram)
+        with self.assertRaises(BadRequest):
+            parse_explain(explain_message(self.project, self.source, task=DELETE_CHANGED_ANSWER_TASK,
+                                          content="", explanation_key=KEY, question_at="x",
+                                          diagram="../escape.mmd"))
+        with self.assertRaises(BadRequest):
+            parse_explain(explain_message(self.project, self.source, task=DELETE_CHANGED_ANSWER_TASK,
+                                          content="", explanation_key=KEY))
 
     def test_the_task_without_an_explanation_key_is_refused(self) -> None:
         message = explain_message(self.project, self.source, task=CHANGED_FILES_TASK, content="")

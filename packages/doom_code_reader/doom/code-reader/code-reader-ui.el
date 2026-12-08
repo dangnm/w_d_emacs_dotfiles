@@ -100,6 +100,18 @@ the change.  Only an explanation buffer can be in it."
                 (while (and (> (org-current-level) 1) (org-up-heading-safe)))
                 (equal (org-entry-get nil "KIND") "changed_files"))))))
 
+(defun code-reader-ui-changed-answer-at-point ()
+  "Return the answer under the Changed files list at point, as (:created :file
+:title), or nil.  Point is on the answer's heading, or in its text."
+  (and (derived-mode-p 'code-reader-explanation-mode)
+       (save-excursion
+         (and (ignore-errors (org-back-to-heading t) t)
+              (= (org-current-level) 3)
+              (equal (org-entry-get nil "KIND") code-reader-ui--answer-kind)
+              (list :created (or (org-entry-get nil "CREATED") "")
+                    :file (or (org-entry-get nil "DIAGRAM") "")
+                    :title (org-get-heading t t t t))))))
+
 (defun code-reader-ui--item-text (line indent)
   "Return the trimmed text of LINE if it is an item at INDENT, else nil."
   (when (string-match (format "\\`%s- \\(.+\\)\\'" (make-string indent ?\s)) line)
@@ -109,7 +121,7 @@ the change.  Only an explanation buffer can be in it."
 (defun code-reader-ui--answer-key ()
   "Return the key of the answer at point under the Changed files list: its file
 and its time."
-  (format "%s|%s" (or (org-entry-get nil "FILE") "") (or (org-entry-get nil "CREATED") "")))
+  (format "%s|%s" (or (org-entry-get nil "DIAGRAM") "") (or (org-entry-get nil "CREATED") "")))
 
 (defun code-reader-ui--closed-answer-keys ()
   "Return the keys of the answers under the Changed files list that are folded.

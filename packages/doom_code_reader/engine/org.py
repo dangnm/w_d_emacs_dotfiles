@@ -275,7 +275,7 @@ def _render_section(section: Section) -> list[str]:
 def _render_changed_answer(answer: ChangedAnswer) -> list[str]:
     props = [("KIND", CHANGED_ANSWER_KIND), ("QUESTION", answer.question)]
     if answer.file:
-        props.append(("FILE", answer.file))
+        props.append(("DIAGRAM", answer.file))
     props.append(("CREATED", answer.created_at))
     return [f"*** {_one_line(answer.title)}", *_drawer(props), *_body(answer.answer), ""]
 
@@ -573,7 +573,7 @@ def parse(text: str) -> Document:
                 title=block.heading[len("*** "):].strip(),
                 question=props.get("QUESTION", ""),
                 answer=_unindent(body),
-                file=props.get("FILE", ""),
+                file=props.get("DIAGRAM", ""),
                 created_at=props.get("CREATED", ""),
             ))
         else:
