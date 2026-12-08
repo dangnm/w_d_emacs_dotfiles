@@ -275,10 +275,13 @@ Point is on such a question when it is on the question's line, on its :ANSWER: l
         nil)))))
 
 (defun code-reader-explanation-tab ()
-  "TAB in the explanation pane: fold or unfold what point is on.
-A detail item is folded from the start of its line, because Org folds a list item only from
-there, and point stays where it was.  A question about a line is folded by its answer drawer,
-from anywhere in the question.  Anywhere else TAB is Org's own TAB."
+  "TAB in the explanation pane: fold or unfold what point is on.  A detail item
+is folded from the start of its line, because Org folds a list item only from
+there, and point stays where it was.  A question about a line is folded by
+its answer drawer, from anywhere in the question.  On the heading of the
+Changed files list, TAB opens or folds the list, and its files fold again
+when it opens, so that only their names show.  Anywhere else TAB is Org's own
+TAB."
   (interactive)
   (let ((answer (code-reader-ui--answer-drawer-pos)))
     (cond
@@ -290,7 +293,27 @@ from anywhere in the question.  Anywhere else TAB is Org's own TAB."
       (save-excursion
         (goto-char answer)
         (org-cycle)))
+     ((code-reader-ui--at-changed-files-heading-p)
+      (code-reader-ui--toggle-changed-files))
      (t (org-cycle)))))
+
+(defun code-reader-ui--at-changed-files-heading-p ()
+  "Return non-nil when point is on the heading of the Changed files list."
+  (and (org-at-heading-p)
+       (= (org-current-level) 1)
+       (equal (org-entry-get nil "KIND") code-reader-ui--changed-files-key)))
+
+(defun code-reader-ui--toggle-changed-files ()
+  "Fold the Changed files list, or open it again with its files folded and its
+answers open.  Org's own TAB counts the folds under the heading, so folding
+the list can take two presses when some of its files are folded.  This
+toggles the list itself."
+  (if (code-reader-ui--body-shown-p)
+      (org-fold-hide-subtree)
+    (org-fold-show-entry)
+    (org-fold-show-children)
+    (code-reader-ui--show-changed-answers nil)
+    (code-reader-ui--fold-changed-items nil t)))
 
 (defun code-reader-ui--item-folded-p ()
   "Return non-nil when point is on a detail item whose explanation is folded away."

@@ -168,7 +168,7 @@ because it is one section's worth of calls, and it replaces only that section's 
 the current branch changed, compared with the repository's main branch. The main branch is the
 remote's default (`origin/HEAD`), or a local `main` or `master`. The list is only the committed
 changes, as a pull request shows them, and deleted files are left out. Git makes the list, not
-Claude. Each file shows its name, with its full path folded under it: `TAB` opens the path.
+Claude. Each file shows its name, with its full path folded under it: `TAB` opens the path, and `TAB` on the list's heading opens or folds the whole list; its files fold again when it opens.
 `D` adds the list when the explanation has none yet, and the list is shown. `s` with point on
 the list works it out again and folds every path again. A full refresh (`g`) keeps the list and
 its open paths as they were. `RET` on a file's name or its path shows that file in the source

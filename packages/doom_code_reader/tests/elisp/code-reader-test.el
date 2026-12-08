@@ -3362,5 +3362,27 @@ engine to delete the answer and its diagram, and the answer leaves the pane once
         (should-not (string-match-p "\\*\\* Diagrams" (buffer-string)))
         (should (string-match-p "^  - changed\\.el$" (buffer-string)))))))
 
+(defun code-reader-test--tab-at (view regexp)
+  "Put point on the first line of VIEW's explanation that matches REGEXP, and press TAB there."
+  (let ((window (code-reader-ui-explanation-window view)))
+    (with-selected-window window
+      (goto-char (point-min))
+      (re-search-forward regexp)
+      (beginning-of-line)
+      (code-reader-explanation-tab))))
+
+(ert-deftest code-reader-test-unfolding-the-changed-files-folds-their-paths-again ()
+  "TAB on the Changed files heading folds the list, and unfolding it shows the files folded
+under their names, as they are when the list is worked out.  The paths stay folded."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (code-reader-test--open-changed-item view "changed.el")
+    (should (code-reader-test--changed-path-shown-p view "lisp/changed.el"))
+    (code-reader-test--tab-at view "^\\* Changed files")
+    (should-not (code-reader-test--changed-group-shown-p view))
+    (code-reader-test--tab-at view "^\\* Changed files")
+    (should (code-reader-test--changed-group-shown-p view))
+    (should-not (code-reader-test--changed-path-shown-p view "lisp/changed.el"))))
+
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here
