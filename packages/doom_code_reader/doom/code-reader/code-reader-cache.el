@@ -2,13 +2,14 @@
 
 ;;; Commentary:
 
-;; The engine stores each explanation as an Org file, in a folder for the project and
-;; the source file (see engine/cache.py).  Opening a file reads that file here, so the
-;; engine is not started when the explanation is already saved.  The engine runs only
-;; when the reader asks for something that needs Claude: a new explanation (g), a
-;; question, or a section refresh.
+;; The engine stores each explanation as an Org file, in a folder for the project, the
+;; source file, and the content of that file (see engine/cache.py).  The content is named
+;; by its git blob id, so the explanation of the text in the buffer is found by computing
+;; that id here.  Opening a file reads that explanation, so the engine is not started when
+;; it is already saved.  The engine runs only when the reader asks for something that needs
+;; Claude: a new explanation (g), a question, or a section refresh.
 ;;
-;; The folder and file names are computed the way the engine computes them.  If they
+;; The folder, file and blob names are computed the way the engine computes them.  If they
 ;; ever differ, nothing is found, and the engine runs as it did before.
 
 ;;; Code:
@@ -52,6 +53,12 @@ the root path, so that two projects with the same name do not share a folder."
                                         (expand-file-name "cache/"
                                                           (code-reader-transport-state-directory))))))
 
+(defun code-reader-cache--blob (text)
+  "Return git's blob id of TEXT, as the engine names the content of a file (engine/versions.py).
+TEXT is encoded as UTF-8, the way a request sends it, so the id is the same on both sides."
+  (let ((bytes (encode-coding-string text 'utf-8)))
+    (secure-hash 'sha1 (concat (format "blob %d\0" (length bytes)) bytes))))
+
 (defun code-reader-cache--read (path)
   "Return the text of PATH, or nil when it cannot be read."
   (condition-case nil
@@ -70,17 +77,22 @@ the root path, so that two projects with the same name do not share a folder."
   (file-attribute-modification-time (file-attributes path)))
 
 (defun code-reader-cache-find (view)
-  "Return the saved whole-file explanation of VIEW's file, or nil when there is none.
-The result is a plist with :text, :key, :path and :mtime.  Among the files for this
-file in the reader's language, the newest one made with the reader's model is taken.
-The model is read from the file's header, where the engine wrote it.  Nothing here
-checks the prompts: a saved explanation stays until the reader presses g."
-  (let* ((folder (code-reader-cache--folder view))
+  "Return the saved whole-file explanation of the text VIEW's buffer holds, or nil.
+The explanation is looked for in the folder of that text's blob id, so an edited file
+has no saved explanation until the engine makes one for the new text.  The result is a
+plist with :text, :key, :path and :mtime.  Among the files for this content in the
+reader's language, the newest one made with the reader's model is taken.  The model is
+read from the file's header, where the engine wrote it.  Nothing here checks the
+prompts: a saved explanation stays until the reader presses g."
+  (let* ((source (code-reader-view-source-buffer view))
+         (text (and (buffer-live-p source) (code-reader-session--buffer-text source)))
+         (folder (and text (expand-file-name (code-reader-cache--blob text)
+                                             (code-reader-cache--folder view))))
          (pattern (format "\\`whole-file-%s-[0-9a-f]\\{8\\}\\.org\\'"
                           (regexp-quote (code-reader-cache--language-part code-reader-explain-language))))
          (model (or code-reader-model "default"))
          (best nil))
-    (when (file-directory-p folder)
+    (when (and folder (file-directory-p folder))
       (dolist (path (directory-files folder t pattern t))
         (let* ((text (code-reader-cache--read path))
                (key (and text (code-reader-cache--header text "KEY")))

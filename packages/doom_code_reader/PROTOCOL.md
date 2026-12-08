@@ -48,6 +48,18 @@ Reply: `pong` (see below).
   - `explain_file` explains the whole file. The engine uses lines `1..total_lines`
     and ignores the client's `target`. Files over 300 000 characters are rejected
     with `bad_request` (`details.reason == "file_too_large"`).
+    The explanation is kept under the content of the file (its git blob id, the same
+    on every branch and commit). With `use_cache` true and no explanation for that content
+    yet, the nearest earlier version of the file that has one is the base: its sections whose
+    lines are all unchanged keep their explanation, questions and detail, at their new line
+    numbers. The lines that no kept section covers are explained again, in pieces of at most 60
+    lines, as sections of their own. The result has `carried_from` (the base's blob id) and a
+    warning, and its summary and lists are the base's. When less than half of the file survives,
+    or more than six pieces would be explained, the whole file is explained as usual. With
+    `use_cache` false the whole file is explained, and the base's questions and detail are kept
+    on the lines that did not change.
+  - `explain_section` and `explain_detail` are refused with `explanation_missing` when the
+    explanation was made from other content than the request's: press `g` first.
   - `explain_block` and `explain_function` explain only `target`.
 - `view`: identifies the explanation pane for the source buffer. A newer
   `explain` for the same `view` supersedes (cancels) the older active one.
@@ -144,7 +156,7 @@ Works out the files that the branch changed, compared with the repository's main
 
 The branch is compared with the main branch the way a pull request is: the committed changes since the branch left it, deleted files left out, paths relative to the project root. The main branch is the remote's default (`origin/HEAD`), else a local `main` or `master`. The result is a `result` event with `task: "changed_files"`, carrying `explanation_key`, `cache_path`, `document` and `sections`. If the explanation is not cached, the request fails with `explanation_missing`. If git cannot make the comparison, the result is still sent, without the group, and with a `changed_files` warning.
 
-The list and its answers are kept once for the project, in the store `changed_files.org` in the project's folder (`cache/<project folder>/changed_files.org`). A whole-file explanation takes the list from the store, and git is asked only when the store has no list. `changed_files` works the list out again and saves it to the store. An explanation takes the store's list and answers whenever its group is worked out (a new whole-file explanation, a full refresh, `explain_detail`, or `changed_files`). Each answer's diagram is copied into the explanation's folder, under a free name, and its link is changed to match. A copy that is already there keeps its name. An answer whose diagram file is missing from the store is left out. When the store is missing, it is made again from the answers the explanations hold.
+The list and its answers describe a commit, so they are kept in the store `changed_files.org` in that commit's folder (`cache/<project folder>/commits/<sha>/changed_files.org`). A whole-file explanation takes the list from the store, and git is asked only when the store has no list. `changed_files` works the list out again and saves it to the store. An explanation takes the store's list and answers whenever its group is worked out (a new whole-file explanation, a full refresh, `explain_detail`, or `changed_files`). Each answer's diagram is copied into the explanation's folder, under a free name, and its link is changed to match. A copy that is already there keeps its name. An answer whose diagram file is missing from the store is left out. When the store is missing, it is made again from the answers of the explanations recorded at that commit.
 
 ### `explain` with task `changed_question`
 
@@ -204,7 +216,7 @@ Reply: `session_reset`. Forgets the Claude session for that project.
 ```json
 {"type": "clear_cache"}
 ```
-Reply: `cache_cleared` with `removed`, the number of files deleted: explanations, diagram files and entries of earlier layouts.
+Reply: `cache_cleared` with `removed`, the number of files deleted: explanations, diagram files, source texts, indexes, version lists and entries of earlier layouts.
 
 ### `status`
 ```json
@@ -374,10 +386,12 @@ An explanation is one Org-mode document. It is the cache entry on disk, and the
 - Body text is indented by two spaces, so text from the model cannot start a heading
   or a drawer.
 
-Files are stored under `cache/<project folder>/<file path in the project>/`, as
-`<scope>-<language>-<8 key chars>.org`, where the scope is `whole-file` or `lines-A-B`.
-A lookup finds the file by its name, then checks the `#+KEY:` line. Entries written in
-earlier layouts (JSON, or hash-named folders) are never read. `clear_cache` removes them.
+Files are stored under `cache/<project folder>/<file path in the project>/<blob>/`, as
+`<scope>-<language>-<8 key chars>.org`, where the scope is `whole-file` or `lines-A-B`. The
+blob is git's id of the file's content (the same on every branch and commit), and the folder
+also holds `source.txt`, the content itself. A lookup finds the file by its name, then checks
+the `#+KEY:` line. Entries written in earlier layouts (JSON, hash-named folders, or explanations
+directly in a file's folder) are never read. `clear_cache` removes them.
 
 ### Diagrams in answers
 
