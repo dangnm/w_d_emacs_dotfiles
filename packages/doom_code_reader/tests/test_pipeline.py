@@ -1306,5 +1306,579 @@ class SubprocessEngineTests(unittest.TestCase):
                     proc.wait()
 
 
+def _git_in(root: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+class ChangedFilesPipelineTests(PipelineCase):
+    """The Changed files list through the orchestrator: a whole-file detail adds it, s works it out again."""
+
+    def _start_feature_branch(self) -> None:
+        """Make the project a repository with main, and a feature branch that changes the source."""
+        _git_in(self.project, "init", "-q", "-b", "main")
+        _git_in(self.project, "add", "-A")
+        _git_in(self.project, "commit", "-q", "-m", "base")
+        _git_in(self.project, "checkout", "-q", "-b", "feature")
+        self.source.write_text(self.source.read_text(encoding="utf-8") + "\n;; changed\n", encoding="utf-8")
+        _git_in(self.project, "commit", "-q", "-am", "change the source")
+
+    def _commit_new_file(self, name: str) -> None:
+        (self.project / name).write_text("new\n", encoding="utf-8")
+        _git_in(self.project, "add", "-A")
+        _git_in(self.project, "commit", "-q", "-m", f"add {name}")
+
+    async def _explain(self, orchestrator, request_id: str = "g-1", source: Path | None = None,
+                       **overrides) -> dict:
+        emit = Collector()
+        await orchestrator.handle_explain(explain_message(self.project, source or self.source,
+                                                          request_id=request_id, **overrides), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        return emit.of_type("result")[0]
+
+    async def _send(self, orchestrator, explained: dict, *, task: str, request_id: str,
+                    content: str | None = None, source: Path | None = None) -> Collector:
+        emit = Collector()
+        await orchestrator.handle_explain(
+            explain_message(self.project, source or self.source, task=task, request_id=request_id,
+                            view=f"view-{request_id}", explanation_key=explained["explanation_key"],
+                            content=content, target=(1, 1)),
+            emit, "o")
+        return emit
+
+    async def test_a_new_explanation_lists_the_changed_files_at_once(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+        doc = parse_document(explained["document"])
+        self.assertEqual(doc.changed_files, ["lisp/sample.el"])
+        self.assertEqual(doc.changed_base, "main")
+        self.assertIn("* Changed files · compared with main", explained["document"])
+        stored = parse_document(Path(explained["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_files, ["lisp/sample.el"])
+
+    async def test_a_full_refresh_adds_the_changed_files_to_an_explanation_that_has_none(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            self.assertIsNone(parse_document(explained["document"]).changed_files)
+            self._start_feature_branch()
+            refreshed = await self._explain(orchestrator, request_id="g-2", use_cache=False)
+        self.assertEqual(parse_document(refreshed["document"]).changed_files, ["lisp/sample.el"])
+
+    async def test_a_whole_file_detail_works_out_the_changed_files_when_there_is_no_list(self) -> None:
+        # The explanation is made before the project is a repository, so it has no list yet.
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            self.assertIsNone(parse_document(explained["document"]).changed_files)
+            self._start_feature_branch()
+            emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        doc = parse_document(result["document"])
+        self.assertEqual(doc.changed_files, ["lisp/sample.el"])
+        self.assertEqual(doc.changed_base, "main")
+        stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_files, ["lisp/sample.el"])
+
+    async def test_a_whole_file_detail_keeps_a_list_that_is_already_there(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+            self._commit_new_file("extra.txt")
+            emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-2")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        doc = parse_document(emit.of_type("result")[0]["document"])
+        self.assertEqual(doc.changed_files, ["lisp/sample.el"])
+
+    async def test_s_on_the_list_works_it_out_again_and_asks_claude_nothing(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+            self._commit_new_file("extra.txt")
+            calls_before = len(self._calls())
+            emit = await self._send(orchestrator, explained, task="changed_files", request_id="c-1", content="")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(len(self._calls()), calls_before)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "changed_files")
+        self.assertEqual(parse_document(result["document"]).changed_files, ["extra.txt", "lisp/sample.el"])
+        stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_files, ["extra.txt", "lisp/sample.el"])
+
+    async def test_a_full_refresh_keeps_the_changed_files(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+            refreshed = await self._explain(orchestrator, request_id="g-2", use_cache=False)
+        self.assertEqual(parse_document(refreshed["document"]).changed_files, ["lisp/sample.el"])
+
+    async def test_without_git_the_list_is_left_out_and_one_warning_says_why(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+            emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-2")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        doc = parse_document(emit.of_type("result")[0]["document"])
+        self.assertIsNone(doc.changed_files)
+        self.assertEqual([entry["code"] for entry in doc.warnings if entry["code"] == "changed_files"],
+                         ["changed_files"])
+
+    async def test_a_branch_with_no_changes_shows_an_empty_list(self) -> None:
+        _git_in(self.project, "init", "-q", "-b", "main")
+        _git_in(self.project, "add", "-A")
+        _git_in(self.project, "commit", "-q", "-m", "base")
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(parse_document(result["document"]).changed_files, [])
+        self.assertIn("* Changed files · compared with main", result["document"])
+
+    async def test_the_list_needs_the_explanation_on_disk(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            calls_before = len(self._calls())
+            emit = Collector()
+            await orchestrator.handle_explain(
+                explain_message(self.project, self.source, task="changed_files", request_id="c-1",
+                                content="", explanation_key="b" * 64),
+                emit, "o")
+        self.assertEqual(emit.of_type("error")[0]["code"], "explanation_missing")
+        self.assertEqual(len(self._calls()), calls_before)
+
+
+    async def _ask_about_the_change(self, orchestrator, explained: dict, question: str,
+                                    request_id: str) -> Collector:
+        emit = Collector()
+        await orchestrator.handle_explain(
+            explain_message(self.project, self.source, task="changed_question", request_id=request_id,
+                            view=f"view-{request_id}", explanation_key=explained["explanation_key"],
+                            content="", question=question),
+            emit, "o")
+        return emit
+
+    async def _list_the_changes(self, orchestrator, explained: dict) -> None:
+        emit = await self._send(orchestrator, explained, task="changed_files", request_id="c-1", content="")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+
+    async def test_a_question_about_the_change_is_stored_under_the_list_with_its_diagram(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            emit = await self._ask_about_the_change(orchestrator, explained, "How do the changed files relate?",
+                                                    "q-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "changed_question")
+        self.assertEqual(result["diagrams"],
+                         [{"file": "checkout-url.mmd", "title": "Sequence diagram of checkoutUrl"}])
+        stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_files, ["lisp/sample.el"], "the list is kept")
+        self.assertEqual(len(stored.changed_answers), 1)
+        entry = stored.changed_answers[0]
+        self.assertEqual((entry.title, entry.file, entry.question),
+                         ("Sequence diagram of checkoutUrl", "checkout-url.mmd", "How do the changed files relate?"))
+        self.assertIn("Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]", entry.answer)
+        document = Path(result["cache_path"]).read_text(encoding="utf-8")
+        self.assertIn("** Diagrams\n*** Sequence diagram of checkoutUrl\n", document)
+        self.assertEqual(stored.sections[0].followups, [], "the question is not about a section")
+        stored_diagram = Path(explained["cache_path"]).parent / "checkout-url.mmd"
+        self.assertIn("sequenceDiagram", stored_diagram.read_text(encoding="utf-8"))
+        self.assertNotIn("%% jump", stored_diagram.read_text(encoding="utf-8"))
+
+    async def test_a_second_diagram_gets_its_own_file_and_entry(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "First?", "q-1")
+            emit = await self._ask_about_the_change(orchestrator, explained, "Second?", "q-2")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        stored = parse_document(Path(emit.of_type("result")[0]["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual([(entry.question, entry.file) for entry in stored.changed_answers],
+                         [("First?", "checkout-url.mmd"), ("Second?", "checkout-url-2.mmd")])
+
+    async def test_an_answer_without_a_diagram_is_headed_by_the_question(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            emit = await self._ask_about_the_change(orchestrator, explained, "Is anything risky?", "q-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["diagrams"], [])
+        stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual([(entry.title, entry.file) for entry in stored.changed_answers],
+                         [("Is anything risky?", "")])
+        self.assertEqual(list(Path(explained["cache_path"]).parent.glob("*.mmd")), [])
+
+    async def test_a_changed_question_links_its_numbered_boxes_to_the_listed_files(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="changed_links")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            emit = await self._ask_about_the_change(orchestrator, explained, "How do the files link?", "q-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["diagrams"], [{"file": "changed-flow.mmd", "title": "How the changed files link"}])
+        stored = (Path(explained["cache_path"]).parent / "changed-flow.mmd").read_text(encoding="utf-8")
+        # The listed file is linked by number at its first line, with no symbol.
+        self.assertIn('%% jump {"element":"A","file":"lisp/sample.el","line":1,"number":1}', stored)
+        self.assertIn('A["[1] sample.el"]', stored)
+        # The unlisted file has no link, so its number is taken off its box.
+        self.assertNotIn('"number":2', stored)
+        self.assertIn('B["elsewhere.el"]', stored)
+
+    async def _delete_answer(self, orchestrator, explained: dict, created: str, file: str,
+                             request_id: str) -> Collector:
+        extra = {"diagram": file} if file else {}
+        emit = Collector()
+        await orchestrator.handle_explain(
+            explain_message(self.project, self.source, task="delete_changed_answer", request_id=request_id,
+                            view=f"view-{request_id}", explanation_key=explained["explanation_key"],
+                            content="", question_at=created, **extra),
+            emit, "o")
+        return emit
+
+    async def test_deleting_a_diagram_answer_removes_its_entry_and_its_diagram_file(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            asked = await self._ask_about_the_change(orchestrator, explained, "How do they relate?", "q-1")
+            entry = parse_document(asked.of_type("result")[0]["document"]).changed_answers[0]
+            calls_before = len(self._calls())
+            emit = await self._delete_answer(orchestrator, explained, entry.created_at, entry.file, "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(len(self._calls()), calls_before, "deleting calls no model")
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "delete_changed_answer")
+        stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_answers, [])
+        self.assertEqual(stored.changed_files, ["lisp/sample.el"], "the list is kept")
+        self.assertNotIn("** Diagrams", result["document"])
+        self.assertFalse((Path(explained["cache_path"]).parent / entry.file).exists())
+
+    async def test_deleting_one_of_two_answers_keeps_the_other_and_its_file(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "First?", "q-1")
+            second = await self._ask_about_the_change(orchestrator, explained, "Second?", "q-2")
+            kept = parse_document(second.of_type("result")[0]["document"]).changed_answers
+            first = kept[0]
+            emit = await self._delete_answer(orchestrator, explained, first.created_at, first.file, "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        stored = parse_document(Path(emit.of_type("result")[0]["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual([(entry.question, entry.file) for entry in stored.changed_answers],
+                         [("Second?", "checkout-url-2.mmd")])
+        folder = Path(explained["cache_path"]).parent
+        self.assertFalse((folder / "checkout-url.mmd").exists())
+        self.assertTrue((folder / "checkout-url-2.mmd").exists())
+
+    async def test_deleting_a_text_answer_needs_no_diagram(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            asked = await self._ask_about_the_change(orchestrator, explained, "Is anything risky?", "q-1")
+            entry = parse_document(asked.of_type("result")[0]["document"]).changed_answers[0]
+            emit = await self._delete_answer(orchestrator, explained, entry.created_at, "", "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        stored = parse_document(Path(emit.of_type("result")[0]["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_answers, [])
+
+    async def test_an_answer_saved_with_the_earlier_file_property_is_deleted_too(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            asked = await self._ask_about_the_change(orchestrator, explained, "Saved before?", "q-1")
+            entry = parse_document(asked.of_type("result")[0]["document"]).changed_answers[0]
+            # Make the saved explanation look as an earlier version wrote it.
+            cache_file = Path(explained["cache_path"])
+            cache_file.write_text(cache_file.read_text(encoding="utf-8").replace(":DIAGRAM:", ":FILE:"),
+                                  encoding="utf-8")
+            emit = await self._delete_answer(orchestrator, explained, entry.created_at, "", "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        stored = parse_document(Path(emit.of_type("result")[0]["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_answers, [])
+        self.assertFalse((cache_file.parent / "checkout-url.mmd").exists(),
+                         "the diagram's file goes with its link")
+
+    async def test_an_answer_that_is_not_there_is_not_deleted(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "Kept?", "q-1")
+            before = Path(explained["cache_path"]).read_text(encoding="utf-8")
+            emit = await self._delete_answer(orchestrator, explained, "2000-01-01T00:00:00+00:00",
+                                             "checkout-url.mmd", "d-1")
+        self.assertEqual(emit.of_type("error")[0]["code"], "explanation_missing")
+        self.assertEqual(Path(explained["cache_path"]).read_text(encoding="utf-8"), before)
+
+    async def test_a_question_needs_the_list_to_be_worked_out_first(self) -> None:
+        # The explanation is made before the project is a repository, so it has no list yet.
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            self._start_feature_branch()
+            calls_before = len(self._calls())
+            emit = await self._ask_about_the_change(orchestrator, explained, "How?", "q-1")
+        self.assertEqual(emit.of_type("error")[0]["code"], "explanation_missing")
+        self.assertEqual(len(self._calls()), calls_before, "no model call without the list")
+
+    def _add_other_file(self, relpath: str) -> Path:
+        """Make another source file in the project, with the sample's text."""
+        path = self.project / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.source.read_text(encoding="utf-8"), encoding="utf-8")
+        return path
+
+    def _diagram_names(self, result: dict) -> list[str]:
+        return sorted(path.name for path in Path(result["cache_path"]).parent.glob("*.mmd"))
+
+    async def test_a_new_explanation_collects_the_answers_of_the_other_explanations(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "How do they relate?", "q-1")
+            other = self._add_other_file("lisp/other.el")
+            created = await self._explain(orchestrator, request_id="g-2", source=other)
+        doc = parse_document(created["document"])
+        self.assertEqual([(entry.question, entry.file) for entry in doc.changed_answers],
+                         [("How do they relate?", "checkout-url.mmd")])
+        self.assertIn("[[file:checkout-url.mmd]", created["document"])
+        self.assertEqual(self._diagram_names(created), ["checkout-url.mmd"])
+        copied = (Path(created["cache_path"]).parent / "checkout-url.mmd").read_text(encoding="utf-8")
+        original = (Path(explained["cache_path"]).parent / "checkout-url.mmd").read_text(encoding="utf-8")
+        self.assertEqual(copied, original)
+
+    async def test_s_and_d_on_the_list_collect_the_answers_asked_in_another_explanation(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            other = self._add_other_file("lisp/other.el")
+            elsewhere = await self._explain(orchestrator, request_id="g-2", source=other)
+            self.assertEqual(parse_document(elsewhere["document"]).changed_answers, [])
+            await self._ask_about_the_change(orchestrator, explained, "Asked first?", "q-1")
+            detailed = await self._send(orchestrator, elsewhere, task="explain_detail", request_id="d-1",
+                                        source=other)
+            self.assertEqual(detailed.of_type("error"), [], detailed.messages)
+            await self._ask_about_the_change(orchestrator, explained, "Asked second?", "q-2")
+            listed = await self._send(orchestrator, elsewhere, task="changed_files", request_id="c-1",
+                                      content="", source=other)
+        self.assertEqual(listed.of_type("error"), [], listed.messages)
+        self.assertEqual([entry.question for entry in parse_document(detailed.of_type("result")[0]["document"])
+                          .changed_answers], ["Asked first?"])
+        self.assertEqual([entry.question for entry in parse_document(listed.of_type("result")[0]["document"])
+                          .changed_answers], ["Asked first?", "Asked second?"])
+        stored = parse_document(Path(elsewhere["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual([entry.question for entry in stored.changed_answers], ["Asked first?", "Asked second?"])
+
+    async def test_a_copied_diagram_takes_a_free_name_in_the_folder_and_its_link_follows(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "First?", "q-1")
+            english = await self._explain(orchestrator, request_id="g-2", explain_language="English")
+        self.assertNotEqual(english["explanation_key"], explained["explanation_key"])
+        doc = parse_document(english["document"])
+        self.assertEqual([(entry.question, entry.file) for entry in doc.changed_answers],
+                         [("First?", "checkout-url-2.mmd")])
+        self.assertIn("[[file:checkout-url-2.mmd]", english["document"])
+        self.assertNotIn("[[file:checkout-url.mmd]", english["document"])
+        self.assertEqual(self._diagram_names(english), ["checkout-url-2.mmd", "checkout-url.mmd"])
+
+    async def test_an_answer_without_a_diagram_is_collected_too(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "Only text?", "q-1")
+            other = self._add_other_file("lisp/other.el")
+            created = await self._explain(orchestrator, request_id="g-2", source=other)
+        doc = parse_document(created["document"])
+        self.assertEqual([(entry.question, entry.file) for entry in doc.changed_answers], [("Only text?", "")])
+
+    async def test_an_answer_whose_diagram_file_is_missing_is_left_out(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "Lost?", "q-1")
+            (self._store_path().parent / "checkout-url.mmd").unlink()
+            other = self._add_other_file("lisp/other.el")
+            created = await self._explain(orchestrator, request_id="g-2", source=other)
+        self.assertEqual(parse_document(created["document"]).changed_answers, [])
+        self.assertEqual(self._diagram_names(created), [])
+
+    def _store_path(self) -> Path:
+        """The project's Changed files store: the file in the project's own folder of the cache."""
+        return self.state / "cache" / project_folder(str(self.project)) / "changed_files.org"
+
+    async def test_deleting_an_answer_removes_its_copies_from_the_other_explanations(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            asked = await self._ask_about_the_change(orchestrator, explained, "How?", "q-1")
+            entry = parse_document(asked.of_type("result")[0]["document"]).changed_answers[0]
+            other = self._add_other_file("lisp/other.el")
+            elsewhere = await self._explain(orchestrator, request_id="g-2", source=other)
+            copy_folder = Path(elsewhere["cache_path"]).parent
+            self.assertTrue((copy_folder / entry.file).exists())
+            emit = await self._delete_answer(orchestrator, explained, entry.created_at, entry.file, "d-1")
+            self.assertEqual(emit.of_type("error"), [], emit.messages)
+            detailed = await self._send(orchestrator, elsewhere, task="explain_detail", request_id="d-2",
+                                        source=other)
+        self.assertEqual(detailed.of_type("error"), [], detailed.messages)
+        stored = parse_document(Path(elsewhere["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_answers, [])
+        self.assertFalse((copy_folder / entry.file).exists())
+        self.assertEqual(parse_document(detailed.of_type("result")[0]["document"]).changed_answers, [])
+
+    async def test_a_full_refresh_keeps_the_answers_under_the_list(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "Kept?", "q-1")
+            refreshed = await self._explain(orchestrator, request_id="g-2", use_cache=False)
+        self.assertEqual([entry.question for entry in parse_document(refreshed["document"]).changed_answers],
+                         ["Kept?"])
+        self.assertEqual(self._diagram_names(refreshed), ["checkout-url.mmd"])
+
+    def _store_diagram_names(self) -> list[str]:
+        return sorted(path.name for path in self._store_path().parent.glob("*.mmd"))
+
+    async def test_the_list_and_its_answers_are_kept_in_a_store_beside_the_explanations(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "Where?", "q-1")
+        store = parse_document(self._store_path().read_text(encoding="utf-8"))
+        self.assertEqual(store.changed_files, ["lisp/sample.el"])
+        self.assertEqual([(entry.question, entry.file) for entry in store.changed_answers],
+                         [("Where?", "checkout-url.mmd")])
+        self.assertEqual(self._store_diagram_names(), ["checkout-url.mmd"])
+        self.assertEqual(self._diagram_names(explained), ["checkout-url.mmd"], "the explanation has its copy")
+        cache = ExplanationCache(self.state / "cache")
+        self.assertNotIn(self._store_path(), cache.project_documents(str(self.project)))
+
+    async def test_a_new_explanation_takes_the_list_from_the_store_without_working_it_out_again(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            await self._explain(orchestrator)
+            self._commit_new_file("extra.txt")
+            other = self._add_other_file("lisp/other.el")
+            created = await self._explain(orchestrator, request_id="g-2", source=other)
+        self.assertEqual(parse_document(created["document"]).changed_files, ["lisp/sample.el"])
+        self.assertEqual(parse_document(self._store_path().read_text(encoding="utf-8")).changed_files,
+                         ["lisp/sample.el"])
+
+    async def test_s_updates_the_store_and_another_explanation_takes_the_list_at_its_next_detail(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            other = self._add_other_file("lisp/other.el")
+            elsewhere = await self._explain(orchestrator, request_id="g-2", source=other)
+            (self.project / "extra.txt").write_text("new\n", encoding="utf-8")
+            _git_in(self.project, "add", "extra.txt")
+            _git_in(self.project, "commit", "-q", "-m", "add extra.txt")
+            listed = await self._send(orchestrator, explained, task="changed_files", request_id="c-1", content="")
+            detailed = await self._send(orchestrator, elsewhere, task="explain_detail", request_id="d-1",
+                                        source=other)
+        self.assertEqual(listed.of_type("error"), [], listed.messages)
+        self.assertEqual(detailed.of_type("error"), [], detailed.messages)
+        expected = ["extra.txt", "lisp/sample.el"]
+        self.assertEqual(parse_document(self._store_path().read_text(encoding="utf-8")).changed_files, expected)
+        self.assertEqual(parse_document(listed.of_type("result")[0]["document"]).changed_files, expected)
+        self.assertEqual(parse_document(detailed.of_type("result")[0]["document"]).changed_files, expected)
+
+    async def test_a_later_detail_keeps_the_copied_diagram_under_its_name(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "Once?", "q-1")
+            detailed = await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+        self.assertEqual(detailed.of_type("error"), [], detailed.messages)
+        result = detailed.of_type("result")[0]
+        self.assertEqual(self._diagram_names(result), ["checkout-url.mmd"])
+        self.assertEqual(self._store_diagram_names(), ["checkout-url.mmd"])
+        self.assertEqual([(entry.question, entry.file) for entry in parse_document(result["document"]).changed_answers],
+                         [("Once?", "checkout-url.mmd")])
+
+    async def test_a_missing_store_is_made_again_with_the_answers_the_explanations_hold(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "Kept?", "q-1")
+            self._store_path().unlink()
+            other = self._add_other_file("lisp/other.el")
+            created = await self._explain(orchestrator, request_id="g-2", source=other)
+        store = parse_document(self._store_path().read_text(encoding="utf-8"))
+        self.assertEqual(store.changed_files, ["lisp/sample.el"])
+        self.assertEqual([entry.question for entry in store.changed_answers], ["Kept?"])
+        self.assertEqual([entry.question for entry in parse_document(created["document"]).changed_answers],
+                         ["Kept?"])
+
+    async def test_deleting_an_answer_removes_it_from_the_store_with_its_diagram(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            asked = await self._ask_about_the_change(orchestrator, explained, "Gone?", "q-1")
+            entry = parse_document(asked.of_type("result")[0]["document"]).changed_answers[0]
+            emit = await self._delete_answer(orchestrator, explained, entry.created_at, entry.file, "d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(parse_document(self._store_path().read_text(encoding="utf-8")).changed_answers, [])
+        self.assertEqual(self._store_diagram_names(), [])
+        self.assertEqual(parse_document(Path(explained["cache_path"]).read_text(encoding="utf-8")).changed_answers,
+                         [])
+
+
 if __name__ == "__main__":
     unittest.main()

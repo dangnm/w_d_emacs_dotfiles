@@ -243,11 +243,13 @@ cancels it."
   "Explain the highlighted section in detail, line by line.
 Only that section's lines are asked about, and the rest of the explanation is kept.
 It starts without a question, because it is only one section's worth of calls.  `c'
-cancels it."
+cancels it.  With point on the Changed files list, it works that list out
+again from git, and asks Claude nothing."
   (interactive)
-  (let* ((view (code-reader-commands--existing-view))
-         (section (code-reader-session-highlighted-section view)))
-    (code-reader-session-explain-detail view section)))
+  (let ((view (code-reader-commands--existing-view)))
+    (if (code-reader-ui-in-changed-files-p)
+        (code-reader-session-refresh-changed-files view)
+      (code-reader-session-explain-detail view (code-reader-session-highlighted-section view)))))
 
 (defun code-reader-copy-cache-path ()
   "Show the cache file of the explanation on screen, and copy its path.
@@ -323,20 +325,28 @@ That is a \"** Question:\" heading, or a question about a line of the detail exp
       (code-reader-commands--line-question-at-point)))
 
 (defun code-reader-delete-question ()
-  "Delete the question at point from the explanation and its saved file, after asking.
-Point must be on a \"** Question:\" heading, or in its text.  It cannot be undone."
+  "Delete the question at point, or the answer under the Changed files list at
+point, after asking.  Point must be on a \"** Question:\" heading or in its
+text, or on an answer's heading or in its text under the Changed files list.
+The answer's diagram file goes with it.  It cannot be undone."
   (interactive)
-  (let* ((view (code-reader-commands--existing-view))
-         (question (code-reader-commands--question-at-point)))
-    (unless question
-      (user-error "Code Reader: point is not on a question"))
-    (let ((section (code-reader-session-section-by-id view (plist-get question :section))))
-      (unless section
-        (user-error "Code Reader: that question's section is no longer in the explanation"))
-      (if (y-or-n-p (format "Delete the question \"%s\"? It is removed from the saved file, and cannot be undone. "
-                            (truncate-string-to-width (plist-get question :text) 60 nil nil "...")))
-          (code-reader-session-delete-question view section (plist-get question :created))
-        (message "Code Reader: question kept")))))
+  (let ((view (code-reader-commands--existing-view))
+        (answer (code-reader-ui-changed-answer-at-point)))
+    (if answer
+        (if (y-or-n-p (format "Delete the answer \"%s\"? It is removed from every saved explanation of this project, with its diagram, and cannot be undone. "
+                              (truncate-string-to-width (plist-get answer :title) 60 nil nil "...")))
+            (code-reader-session-delete-changed-answer view (plist-get answer :created) (plist-get answer :file))
+          (message "Code Reader: answer kept"))
+      (let ((question (code-reader-commands--question-at-point)))
+        (unless question
+          (user-error "Code Reader: point is not on a question or an answer"))
+        (let ((section (code-reader-session-section-by-id view (plist-get question :section))))
+          (unless section
+            (user-error "Code Reader: that question's section is no longer in the explanation"))
+          (if (y-or-n-p (format "Delete the question \"%s\"? It is removed from the saved file, and cannot be undone. "
+                                (truncate-string-to-width (plist-get question :text) 60 nil nil "...")))
+              (code-reader-session-delete-question view section (plist-get question :created))
+            (message "Code Reader: question kept")))))))
 
 (defun code-reader-toggle-panel ()
   "Show or hide the explanation pane.  The explanation is kept while hidden."

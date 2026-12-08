@@ -25,7 +25,8 @@
 (defvar code-reader-timeout)
 (defvar code-reader-model)
 
-(declare-function code-reader-ui-render "code-reader-ui" (view &optional keep-top reveal-id show-details))
+(declare-function code-reader-ui-render "code-reader-ui"
+                  (view &optional keep-top reveal-id show-details fold-changed-files))
 (declare-function code-reader-ui-update-header "code-reader-ui" (view))
 (declare-function code-reader-sync-place-view "code-reader-sync" (view))
 (declare-function code-reader-sync-refresh-highlight "code-reader-sync" (view))
@@ -791,6 +792,70 @@ source cursor is selected without moving the pane."
           (code-reader-session--set-detail-failure view (code-reader-session--detail-error-text event))))
         t))))
 
+;;; Changed files
+
+(defvar code-reader-session--changed-requests nil
+  "Alist of (REQUEST-ID . VIEW) for changed-files refreshes.
+The engine has not answered these yet.")
+
+(defun code-reader-session--changed-request (view id)
+  "Return the changed_files request for VIEW's explanation.
+It names the explanation and sends no source: the engine does not read it
+for this task.  The explanation changes only on the engine's side."
+  (let ((request (with-current-buffer (code-reader-view-source-buffer view)
+                   (code-reader-session-build-request :id id :task "changed_files"
+                                                      :start-line 1 :end-line 1 :use-cache nil))))
+    (plist-put request :content "")
+    (plist-put request :explanation_key (code-reader-view-explanation-key view))
+    (plist-put request :view (format "%s#changed-%s" (code-reader-view-file view) id))
+    request))
+
+(defun code-reader-session--changed-failed (id message)
+  "Report that the changed-files refresh ID could not run, because of MESSAGE."
+  (when (assoc id code-reader-session--changed-requests)
+    (setq code-reader-session--changed-requests
+          (cl-remove id code-reader-session--changed-requests :key #'car :test #'equal))
+    (message "Code Reader: could not work out the changed files: %s" message)))
+
+(defun code-reader-session-refresh-changed-files (view)
+  "Work out again the files VIEW's branch changed, against its main branch.
+The engine asks git, not Claude, and stores the list in the explanation.
+The rest of the explanation stays."
+  (unless (code-reader-view-explanation-key view)
+    (user-error "Code Reader: there is no explanation yet"))
+  (let* ((id (code-reader-session--new-id))
+         (request (code-reader-session--changed-request view id)))
+    (push (cons id view) code-reader-session--changed-requests)
+    (message "Code Reader: working out the changed files")
+    (code-reader-transport-connect
+     (lambda (error-message)
+       (if error-message
+           (code-reader-session--changed-failed id error-message)
+         (condition-case err
+             (code-reader--send request)
+           (error (code-reader-session--changed-failed id (error-message-string err)))))))))
+
+(defun code-reader-session--changed-event (event)
+  "Handle EVENT if it answers a changed-files refresh.
+Return non-nil when it did."
+  (let* ((id (plist-get event :id))
+         (entry (and (stringp id) (assoc id code-reader-session--changed-requests))))
+    (when entry
+      (let ((view (cdr entry))
+            (type (plist-get event :type)))
+        (setq code-reader-session--changed-requests
+              (cl-remove id code-reader-session--changed-requests :key #'car :test #'equal))
+        (if (equal type "result")
+            (progn
+              ;; The engine has put the new list in the document it sends back. The list
+              ;; has just been worked out, so it starts folded.
+              (code-reader-session-apply-result view event)
+              (code-reader-ui-render view t nil nil t)
+              (message "Code Reader: changed files refreshed"))
+          (message "Code Reader: could not work out the changed files: %s"
+                   (or (plist-get event :message) (plist-get event :code) type))))
+      t)))
+
 ;;; Deleting a question
 
 (defvar code-reader-session--delete-requests nil
@@ -811,22 +876,46 @@ The engine does the deleting, and the view takes the explanation it sends back."
     (setq request (plist-put request :explanation_key (code-reader-view-explanation-key view)))
     (setq request (plist-put request :question_at created))
     (setq request (plist-put request :view (format "%s#delete-%s" (code-reader-view-file view) id)))
-    (push (cons id view) code-reader-session--delete-requests)
-    (message "Code Reader: deleting the question")
-    (code-reader-transport-connect
-     (lambda (error-message)
-       (if error-message
-           (code-reader-session--delete-failed id error-message)
-         (condition-case err
-             (code-reader--send request)
-           (error (code-reader-session--delete-failed id (error-message-string err)))))))))
+    (code-reader-session--send-deletion view id request)))
+
+(defun code-reader-session-delete-changed-answer (view created file)
+  "Delete the answer under the Changed files list that was CREATED, with its
+diagram FILE. FILE is \"\" for an answer without a diagram.  The engine removes
+the answer and its diagram's file, and the view takes the explanation it
+sends back.  No model is called."
+  (unless (code-reader-view-explanation-key view)
+    (user-error "Code Reader: there is no explanation to change yet"))
+  (let* ((id (code-reader-session--new-id))
+         (request (with-current-buffer (code-reader-view-source-buffer view)
+                    (code-reader-session-build-request :id id :task "delete_changed_answer"
+                                                       :start-line 1 :end-line 1 :use-cache nil))))
+    (plist-put request :content "")
+    (plist-put request :explanation_key (code-reader-view-explanation-key view))
+    (plist-put request :question_at created)
+    (unless (string-empty-p file)
+      (plist-put request :diagram file))
+    (plist-put request :view (format "%s#delete-%s" (code-reader-view-file view) id))
+    (code-reader-session--send-deletion view id request)))
+
+(defun code-reader-session--send-deletion (view id request)
+  "Send the deletion REQUEST, with id ID, for VIEW's explanation, and wait for
+the engine."
+  (push (cons id view) code-reader-session--delete-requests)
+  (message "Code Reader: deleting")
+  (code-reader-transport-connect
+   (lambda (error-message)
+     (if error-message
+         (code-reader-session--delete-failed id error-message)
+       (condition-case err
+           (code-reader--send request)
+         (error (code-reader-session--delete-failed id (error-message-string err))))))))
 
 (defun code-reader-session--delete-failed (id message)
   "Report that the question deletion ID could not run, because of MESSAGE."
   (when (assoc id code-reader-session--delete-requests)
     (setq code-reader-session--delete-requests
           (cl-remove id code-reader-session--delete-requests :key #'car :test #'equal))
-    (message "Code Reader: could not delete the question: %s" message)))
+    (message "Code Reader: could not delete: %s" message)))
 
 (defun code-reader-session--delete-event (event)
   "Handle EVENT if it answers a question deletion.  Return non-nil when it did."
@@ -841,8 +930,10 @@ The engine does the deleting, and the view takes the explanation it sends back."
             (progn
               (code-reader-session-apply-result view event)
               (code-reader-ui-render view t)
-              (message "Code Reader: question deleted"))
-          (message "Code Reader: could not delete the question: %s"
+              (message (if (equal (plist-get event :task) "delete_changed_answer")
+                           "Code Reader: answer deleted"
+                         "Code Reader: question deleted")))
+          (message "Code Reader: could not delete: %s"
                    (or (plist-get event :message) (plist-get event :code) type)))
         t))))
 
@@ -850,6 +941,7 @@ The engine does the deleting, and the view takes the explanation it sends back."
   "Dispatch one engine EVENT: a question, a section refresh, a deletion, or an explanation event."
   (unless (or (code-reader-chat-handle-event event)
               (code-reader-session--section-event event)
+              (code-reader-session--changed-event event)
               (code-reader-session--delete-event event)
               (code-reader-session--detail-event event))
     (code-reader-session--dispatch event)))

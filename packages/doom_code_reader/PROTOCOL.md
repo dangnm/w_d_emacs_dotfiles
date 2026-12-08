@@ -136,6 +136,33 @@ Adds a line-by-line explanation to one lines group only: the highlighted section
 
 Only that group's pieces are explained, so one request is one model call for a section of up to 40 lines. The other sections keep their details. The result is a `result` event with `task: "explain_detail_section"`, with the same fields as `explain_detail`. If the explanation has no section with exactly that target, the request fails with `explanation_missing` and no model call is made.
 
+### `explain` with task `changed_files`
+
+Works out the files that the branch changed, compared with the repository's main branch, and stores them in the explanation as its `Changed files` group. No model is called.
+
+- `task`: `"changed_files"`. `explanation_key` is required, and `view` is as for `explain_detail`. `content` is sent empty and `target` is ignored, because the source is not read.
+
+The branch is compared with the main branch the way a pull request is: the committed changes since the branch left it, deleted files left out, paths relative to the project root. The main branch is the remote's default (`origin/HEAD`), else a local `main` or `master`. The result is a `result` event with `task: "changed_files"`, carrying `explanation_key`, `cache_path`, `document` and `sections`. If the explanation is not cached, the request fails with `explanation_missing`. If git cannot make the comparison, the result is still sent, without the group, and with a `changed_files` warning.
+
+The list and its answers are kept once for the project, in the store `changed_files.org` in the project's folder (`cache/<project folder>/changed_files.org`). A whole-file explanation takes the list from the store, and git is asked only when the store has no list. `changed_files` works the list out again and saves it to the store. An explanation takes the store's list and answers whenever its group is worked out (a new whole-file explanation, a full refresh, `explain_detail`, or `changed_files`). Each answer's diagram is copied into the explanation's folder, under a free name, and its link is changed to match. A copy that is already there keeps its name. An answer whose diagram file is missing from the store is left out. When the store is missing, it is made again from the answers the explanations hold.
+
+### `explain` with task `changed_question`
+
+Answers a question about the whole change, from the files the branch changed. The answer goes under the `* Changed files` group, in its `** Diagrams` heading. Each diagram gets its own `***` heading, with the answer's text under the first one. An answer without a diagram gets one entry, headed by the question. No section is changed.
+
+- `task`: `"changed_question"`. `explanation_key` and `question` are required. `content` is sent empty and `target` is ignored, because the source is not read. The model is given the list of changed files and the question, and it may read the project's files with its read-only tools.
+- The model may return up to three diagrams. Each is stored beside the store, `changed_files.org`, and then copied into the explanation, as in a follow-up. Each diagram's boxes for changed files are numbered, and each numbered box links to its file at line 1 (no symbol is needed). A link to a file the branch did not change is dropped, with its number. The reader types the number to open the file.
+
+The result is a `result` event with `task: "changed_question"`, carrying `explanation_key`, `cache_path`, `document`, `sections`, `question`, `answer`, `created_at` and `diagrams` (the `file` and `title` of each stored diagram, as in a follow-up). A non-empty `diagrams` means the reader's files should be folded again. If the explanation is not cached, the request fails with `explanation_missing`. The same happens when the list has not been worked out yet (`changed_files` or a whole-file detail first), and then no model is called.
+
+### `explain` with task `delete_changed_answer`
+
+Removes one answer from under the `* Changed files` group, and its diagram's file. No model is called. The answer is found by its `question_at` (its CREATED time) and by `diagram` (its diagram's file name, such as `checkout-url.mmd`), which is left out for an answer without a diagram. The answer is removed from the store first, and then from this explanation. The same answer is removed from the project's other explanations, with its copied diagram files, so that none of them brings it back. A diagram's file is removed when no answer still links to it.
+
+- `task`: `"delete_changed_answer"`. `explanation_key` and `question_at` are required. `content` is sent empty and `target` is ignored.
+
+The result is a `result` event with `task: "delete_changed_answer"`, carrying `explanation_key`, `cache_path`, `document` and `sections`. If no answer matches, the request fails with `explanation_missing` and nothing is written.
+
 ### `explain` with task `modify_diagram`
 
 Changes one diagram of an explanation, as the reader asks, and records the question in the
@@ -318,8 +345,15 @@ An explanation is one Org-mode document. It is the cache entry on disk, and the
   and `#+MODEL:` the model the request asked for (`default` when none). The client reads
   the file in the cache directly, and checks the model before showing it.
 - `* Summary` comes first, then one heading per section in file order:
-  `* Lines A–B · title`. Then `* Dependencies`, `* Data flow`, `* Notes` and
-  `* Warnings`, each present only when it has items.
+  `* Lines A–B · title`. Then `* Dependencies`, `* Data flow`, `* Changed files`, `* Notes` and
+  `* Warnings`, each present only when it has items. `* Changed files` is present once it has been
+  worked out, even with no items, and its drawer has `:BASE:`, the main branch's name. Each file is
+  `  - NAME`, its file name, with its full path from the project root nested under it as
+  `    - PATH`. An item with no path nested under it is the path itself, as an explanation written
+  before the names were shown has it. The answers to questions about the change follow the list,
+  under `** Diagrams`. Each answer is a `*** ` heading with `:KIND: changed_answer`, `:QUESTION:`,
+  `:DIAGRAM:` (for a diagram, its file name) and `:CREATED:`. Its body is the answer's text, with the
+  diagram's link line under it.
 - Each heading has a property drawer. A section's drawer has `:KIND: section`,
   `:SECTION_ID:` and `:LINES: A-B`, plus `:REFRESHED:` after a section refresh.
 - A question about the section is a `** Question: ...` heading under its section, with `:KIND: question`

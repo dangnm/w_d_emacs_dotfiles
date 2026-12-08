@@ -34,7 +34,7 @@
     (("v" . "show the diagram on this line") . ("c" . "cancel the running request"))
     (("C-w h" . "go back to the source") . ("t / q" . "toggle the pane / close the reader"))
     (("C-w j" . "go to the question box") . ("p" . "copy the cache file path"))
-    (("d" . "delete the question at point") . ("D" . "explain the whole file in detail"))
+    (("d" . "delete the question or answer at point") . ("D" . "explain the whole file in detail"))
     (("C" . "collapse all sections") . ("s" . "explain this section in detail")))
   "Rows of the key guide.
 Each row is (LEFT . RIGHT), and each cell is (KEY . TEXT), or nil for an empty cell.")

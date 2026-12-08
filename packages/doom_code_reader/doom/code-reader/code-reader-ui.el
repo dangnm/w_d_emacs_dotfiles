@@ -41,6 +41,7 @@
 (declare-function code-reader-refresh-section "code-reader-commands" ())
 (declare-function code-reader-explain-detail "code-reader-commands" ())
 (declare-function code-reader-explain-section-detail "code-reader-commands" ())
+(declare-function code-reader-sync-show-file "code-reader-sync" (view file))
 (declare-function code-reader-collapse-all "code-reader-commands" ())
 
 ;;; Window lookup
@@ -53,6 +54,203 @@
   "Return the window showing VIEW's explanation buffer, or nil."
   (let ((buffer (code-reader-view-explanation-buffer view)))
     (and (buffer-live-p buffer) (get-buffer-window buffer))))
+
+(defun code-reader-ui-left-window (view)
+  "Return the window of VIEW's source pane, or nil.
+The source pane is the window showing VIEW's source.  When a file from the
+Changed files list has taken that pane, it is the window left of the
+explanation."
+  (or (code-reader-ui-source-window view)
+      (let ((explanation (code-reader-ui-explanation-window view)))
+        (and explanation (window-in-direction 'left explanation)))))
+
+;;; Changed files
+;;
+;; The Changed files list is a top-level group of the explanation.  Each file
+;; is an item `  - NAME' (its file name), and the item nested under it,
+;; `    - PATH', is the full path from the project root.  Each PATH is folded
+;; under its name, as TAB leaves it.  All of them fold again when the list is
+;; worked out again (see `code-reader-ui--fold-changed-items').
+
+(defconst code-reader-ui--changed-files-key "changed_files"
+  "The heading key of the Changed files list, which is its KIND.")
+
+(defconst code-reader-ui--answer-kind "changed_answer"
+  "The KIND of an answer to a question about the Changed files list, under its
+Diagrams.")
+
+(defun code-reader-ui-in-changed-files-p (&optional position)
+  "Return non-nil when POSITION (default: point) is in the Changed files list.
+Only an explanation buffer can be in it."
+  (and (derived-mode-p 'code-reader-explanation-mode)
+       (save-excursion
+         (goto-char (or position (point)))
+         (and (ignore-errors (org-back-to-heading t) t)
+              (equal (org-entry-get nil "KIND") "changed_files")))))
+
+(defun code-reader-ui-in-changed-section-p (&optional position)
+  "Return non-nil when POSITION (default: point) is in the Changed files list or
+under it.  Under the list are its Diagrams and the answers to questions about
+the change.  Only an explanation buffer can be in it."
+  (and (derived-mode-p 'code-reader-explanation-mode)
+       (save-excursion
+         (goto-char (or position (point)))
+         (and (ignore-errors (org-back-to-heading t) t)
+              (progn
+                (while (and (> (org-current-level) 1) (org-up-heading-safe)))
+                (equal (org-entry-get nil "KIND") "changed_files"))))))
+
+(defun code-reader-ui-changed-answer-at-point ()
+  "Return the answer under the Changed files list at point, as (:created :file
+:title), or nil.  Point is on the answer's heading, or in its text."
+  (and (derived-mode-p 'code-reader-explanation-mode)
+       (save-excursion
+         (and (ignore-errors (org-back-to-heading t) t)
+              (= (org-current-level) 3)
+              (equal (org-entry-get nil "KIND") code-reader-ui--answer-kind)
+              (list :created (or (org-entry-get nil "CREATED") "")
+                    :file (or (org-entry-get nil "DIAGRAM") "")
+                    :title (org-get-heading t t t t))))))
+
+(defun code-reader-ui--item-text (line indent)
+  "Return the trimmed text of LINE if it is an item at INDENT, else nil."
+  (when (string-match (format "\\`%s- \\(.+\\)\\'" (make-string indent ?\s)) line)
+    (let ((text (string-trim (match-string 1 line))))
+      (and (not (string-empty-p text)) text))))
+
+(defun code-reader-ui--answer-key ()
+  "Return the key of the answer at point under the Changed files list: its file
+and its time."
+  (format "%s|%s" (or (org-entry-get nil "DIAGRAM") "") (or (org-entry-get nil "CREATED") "")))
+
+(defun code-reader-ui--closed-answer-keys ()
+  "Return the keys of the answers under the Changed files list that are folded.
+They are kept only while the list is shown.  An answer is open unless it was
+closed."
+  (let ((group (code-reader-ui--changed-files-heading))
+        (keys nil))
+    (when (and group (save-excursion (goto-char group) (code-reader-ui--body-shown-p)))
+      (save-excursion
+        (goto-char group)
+        (org-map-entries
+         (lambda ()
+           (when (and (equal (org-entry-get nil "KIND") code-reader-ui--answer-kind)
+                      (not (code-reader-ui--body-shown-p)))
+             (push (concat "closed:" (code-reader-ui--answer-key)) keys)))
+         "LEVEL=3" 'tree)))
+    keys))
+
+(defun code-reader-ui--show-changed-answers (expanded)
+  "Open the Diagrams heading under the Changed files list, and each answer under
+it.  This is done only when the list is shown.  An answer stays closed when
+EXPANDED records that it was closed."
+  (let ((group (code-reader-ui--changed-files-heading)))
+    (when (and group (save-excursion (goto-char group) (code-reader-ui--body-shown-p)))
+      (save-excursion
+        (goto-char group)
+        (org-map-entries
+         (lambda ()
+           (cond
+            ((= (org-current-level) 2) (org-fold-show-children))
+            ((and (= (org-current-level) 3)
+                  (equal (org-entry-get nil "KIND") code-reader-ui--answer-kind)
+                  (not (member (concat "closed:" (code-reader-ui--answer-key)) expanded)))
+             (org-fold-show-entry))))
+         "LEVEL>1" 'tree)))))
+
+(defun code-reader-ui--changed-files-heading ()
+  "Return the position of the Changed files heading in the explanation buffer,
+or nil."
+  (save-excursion
+    (goto-char (point-min))
+    (catch 'found
+      (org-map-entries
+       (lambda ()
+         (when (equal (org-entry-get nil "KIND") code-reader-ui--changed-files-key)
+           (throw 'found (point))))
+       "LEVEL=1")
+      nil)))
+
+(defun code-reader-ui--item-key (path)
+  "Return the key that records whether the file at PATH is open in the Changed
+files list."
+  (concat "item:" path))
+
+(defun code-reader-ui--line-text ()
+  "Return the text of the line at point, without its properties."
+  (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
+
+(defun code-reader-ui--changed-items-end (heading)
+  "Return the end of the file items under the Changed files HEADING. The items
+end at the Diagrams heading, or at the end of the group when there is none,
+so text under the answers is never taken for a file."
+  (save-excursion
+    (goto-char heading)
+    (let ((group-end (save-excursion (org-end-of-subtree t t) (point))))
+      (forward-line 1)
+      (if (re-search-forward "^\\*\\*+ " group-end t)
+          (line-beginning-position)
+          group-end))))
+
+(defun code-reader-ui--changed-items ()
+  "Return the items of the Changed files list in the current buffer, in order.
+Each item is (PATH NAME-END CHILD-START CHILD-END OPEN).  PATH is the file's
+full path, from the line nested under its name.  NAME-END is the end of the
+name line, CHILD-START and CHILD-END bound the path line, and OPEN is non-nil
+when that line is shown.  An item with no path nested under it is left out."
+  (let ((heading (code-reader-ui--changed-files-heading))
+        (items nil))
+    (when heading
+      (save-excursion
+        (goto-char heading)
+        (let ((end (code-reader-ui--changed-items-end heading)))
+          (forward-line 1)
+          (while (< (point) end)
+            (if (not (code-reader-ui--item-text (code-reader-ui--line-text) 2))
+                (forward-line 1)
+              (let ((name-end (line-end-position)))
+                (forward-line 1)
+                (let ((path (and (< (point) end)
+                                 (code-reader-ui--item-text (code-reader-ui--line-text) 4))))
+                  (when path
+                    (push (list path name-end (line-beginning-position) (line-end-position)
+                                (not (invisible-p (line-beginning-position))))
+                          items)
+                    (forward-line 1)))))))))
+    (nreverse items)))
+
+(defun code-reader-ui--fold-changed-items (expanded fold-all)
+  "Fold the path under each file of the Changed files list, so that only its
+name shows.  An item whose key is in EXPANDED stays open, unless FOLD-ALL is
+non-nil, which folds every item, as when the list has just been worked out
+again.  An item is only opened while the list itself is shown, so no text
+shows under a folded list.  The fold is the one TAB makes on an item."
+  (let* ((heading (code-reader-ui--changed-files-heading))
+         (shown (and heading
+                     (save-excursion (goto-char heading) (code-reader-ui--body-shown-p)))))
+    (dolist (item (code-reader-ui--changed-items))
+      (pcase-let ((`(,path ,name-end ,_child-start ,child-end ,_open) item))
+        (if (and (not fold-all) (member (code-reader-ui--item-key path) expanded))
+            (when shown (org-fold-region name-end child-end nil 'outline))
+          (org-fold-region name-end child-end t 'outline))))))
+
+(defun code-reader-ui-changed-file-at-point ()
+  "Return the project path of the Changed files item at point, or nil.
+On a path line, that path is returned.  On a name line, the path nested under
+it is returned.  An item with no path under it is itself the path, as an
+earlier explanation wrote it."
+  (save-excursion
+    (beginning-of-line)
+    (let* ((here (buffer-substring-no-properties (point) (line-end-position)))
+           (path (or (code-reader-ui--item-text here 4)
+                     (let ((name (code-reader-ui--item-text here 2)))
+                       (and name
+                            (let ((below (save-excursion
+                                           (forward-line 1)
+                                           (buffer-substring-no-properties
+                                            (point) (line-end-position)))))
+                              (or (code-reader-ui--item-text below 4) name)))))))
+      (and path (code-reader-ui-in-changed-files-p) path))))
 
 ;;; Explanation mode
 
@@ -77,10 +275,13 @@ Point is on such a question when it is on the question's line, on its :ANSWER: l
         nil)))))
 
 (defun code-reader-explanation-tab ()
-  "TAB in the explanation pane: fold or unfold what point is on.
-A detail item is folded from the start of its line, because Org folds a list item only from
-there, and point stays where it was.  A question about a line is folded by its answer drawer,
-from anywhere in the question.  Anywhere else TAB is Org's own TAB."
+  "TAB in the explanation pane: fold or unfold what point is on.  A detail item
+is folded from the start of its line, because Org folds a list item only from
+there, and point stays where it was.  A question about a line is folded by
+its answer drawer, from anywhere in the question.  On the heading of the
+Changed files list, TAB opens or folds the list, and its files fold again
+when it opens, so that only their names show.  Anywhere else TAB is Org's own
+TAB."
   (interactive)
   (let ((answer (code-reader-ui--answer-drawer-pos)))
     (cond
@@ -92,7 +293,27 @@ from anywhere in the question.  Anywhere else TAB is Org's own TAB."
       (save-excursion
         (goto-char answer)
         (org-cycle)))
+     ((code-reader-ui--at-changed-files-heading-p)
+      (code-reader-ui--toggle-changed-files))
      (t (org-cycle)))))
+
+(defun code-reader-ui--at-changed-files-heading-p ()
+  "Return non-nil when point is on the heading of the Changed files list."
+  (and (org-at-heading-p)
+       (= (org-current-level) 1)
+       (equal (org-entry-get nil "KIND") code-reader-ui--changed-files-key)))
+
+(defun code-reader-ui--toggle-changed-files ()
+  "Fold the Changed files list, or open it again with its files folded and its
+answers open.  Org's own TAB counts the folds under the heading, so folding
+the list can take two presses when some of its files are folded.  This
+toggles the list itself."
+  (if (code-reader-ui--body-shown-p)
+      (org-fold-hide-subtree)
+    (org-fold-show-entry)
+    (org-fold-show-children)
+    (code-reader-ui--show-changed-answers nil)
+    (code-reader-ui--fold-changed-items nil t)))
 
 (defun code-reader-ui--item-folded-p ()
   "Return non-nil when point is on a detail item whose explanation is folded away."
@@ -131,9 +352,12 @@ from anywhere in the question.  Anywhere else TAB is Org's own TAB."
   "Major mode for the Code Reader explanation pane: an Org document.
 Each section is a heading.  TAB folds and unfolds it, and the questions asked
 about it are nested under it.  RET or mouse-1 on a section jumps to its source
-lines.  g refreshes the explanation, r refreshes the highlighted section, D explains
-the whole file in detail (after a yes or no), s explains the highlighted section in
-detail, C collapses every section, a asks about the highlighted line or section,
+lines.  RET on a file of the Changed files list shows that file in the source
+pane.  g refreshes the explanation, r refreshes the highlighted section, D
+explains the whole file in detail (after a yes or no), s explains the
+highlighted section in detail, or works out the Changed files list again when
+point is on it, C collapses every section, a asks about the highlighted line or
+section,
 v shows the diagram that the answer on this line links to, q goes back from it,
 c cancels a running request,
 t toggles the panel and q closes the view.
@@ -523,8 +747,12 @@ has a detail explanation."
     (code-reader-ui--heading-key)))
 
 (defun code-reader-ui--expanded-keys ()
-  "Return the keys of the top-level headings whose text is shown, and of the open detail explanations.
-A buffer with no headings yet gets the default: the summary open, the rest folded."
+  "Return the keys of what is open: the top-level headings whose text is shown,
+the open detail explanations, and the open files of the Changed files list.
+The Changed files list is open by default when it first appears, so its key
+is kept while the explanation has no such heading yet.  A buffer with no
+headings yet gets the default: the summary open, the Changed files list open
+too, the rest folded."
   (let ((keys nil)
         (headings 0))
     (when (derived-mode-p 'org-mode)
@@ -538,8 +766,14 @@ A buffer with no headings yet gets the default: the summary open, the rest folde
        (lambda ()
          (when (and (equal (org-entry-get nil "KIND") "detail") (code-reader-ui--body-shown-p))
            (push (code-reader-ui--detail-key (code-reader-ui--parent-key)) keys)))
-       "LEVEL=2"))
-    (if (zerop headings) '("summary") keys)))
+       "LEVEL=2")
+      (unless (code-reader-ui--changed-files-heading)
+        (push code-reader-ui--changed-files-key keys))
+      (setq keys (append (code-reader-ui--closed-answer-keys) keys))
+      (dolist (item (code-reader-ui--changed-items))
+        (when (nth 4 item)
+          (push (code-reader-ui--item-key (car item)) keys))))
+    (if (zerop headings) (cons "summary" keys) keys)))
 
 (defun code-reader-ui--restore-folds (expanded reveal-id &optional show-details)
   "Fold every top-level heading, then open those named in EXPANDED.
@@ -562,13 +796,18 @@ A detail explanation is opened when it was open before, or always when SHOW-DETA
                   (or show-details
                       (member (code-reader-ui--detail-key (code-reader-ui--parent-key)) expanded)))
          (org-fold-show-entry)))
-     "LEVEL=2")))
+     "LEVEL=2")
+    (code-reader-ui--show-changed-answers expanded)))
 
 (defun code-reader-ui--heading-of (id)
   "Return the position where section ID starts in the explanation buffer, or nil.
-The ids are compared with `equal': each render makes new strings, and
-`text-property-any' compares with `eq'."
-  (when (stringp id)
+ID is a section id, or `code-reader-ui--changed-files-key' for the Changed files
+list, which has no section id.  The ids are compared with `equal': each render
+makes new strings, and `text-property-any' compares with `eq'."
+  (cond
+   ((equal id code-reader-ui--changed-files-key)
+    (code-reader-ui--changed-files-heading))
+   ((stringp id)
     (let ((pos (point-min))
           (found nil))
       (while (and (not found) (< pos (point-max)))
@@ -576,7 +815,7 @@ The ids are compared with `equal': each render makes new strings, and
             (setq found pos)
           (setq pos (or (next-single-property-change pos 'code-reader-section-id nil (point-max))
                         (point-max)))))
-      found)))
+      found))))
 
 (defun code-reader-ui--reapply-active-marks (view)
   "Mark VIEW's active detail line, or else its active section, after a redraw.
@@ -601,9 +840,12 @@ and the detail line is forgotten."
 (defun code-reader-ui--anchor (position)
   "Return an anchor for POSITION in the explanation buffer, one that a redraw keeps.
 The anchor is the id of the section at POSITION, the number of lines from that
-section's heading to POSITION, and the column.  Outside every section, the lines
-count from the top of the buffer."
-  (let* ((id (get-text-property position 'code-reader-section-id))
+section's heading to POSITION, and the column.  Inside the Changed files list, the
+id is the list's key.  Outside every section, the lines count from the top of the
+buffer."
+  (let* ((id (or (get-text-property position 'code-reader-section-id)
+                 (and (code-reader-ui-in-changed-section-p position)
+                      code-reader-ui--changed-files-key)))
          (origin (or (and id (code-reader-ui--heading-of id)) (point-min))))
     (save-excursion
       (goto-char position)
@@ -649,16 +891,21 @@ records the new state, so the move is not taken for a scroll of the explanation.
     (set-window-point window start))))
 
 (defun code-reader-ui--anchor-position (anchor)
-  "Return the position in the explanation buffer that ANCHOR names.
-When that line is hidden by a fold, the section's heading is used instead."
+  "Return the position in the explanation buffer that ANCHOR names.  When that
+line is hidden by a fold, the section's heading is used instead.  A column at
+the edge of a fold, such as the end of a folded list item's line, is hidden
+too, so the start of a line that is shown is used in its place."
   (let* ((id (nth 0 anchor))
          (origin (or (and id (code-reader-ui--heading-of id)) (point-min)))
          (position (save-excursion
                      (goto-char origin)
                      (forward-line (nth 1 anchor))
                      (min (+ (line-beginning-position) (nth 2 anchor))
-                          (line-end-position)))))
-    (if (invisible-p position) origin position)))
+                          (line-end-position))))
+         (line-start (save-excursion (goto-char position) (line-beginning-position))))
+    (cond ((not (invisible-p position)) position)
+          ((not (invisible-p line-start)) line-start)
+          (t origin))))
 
 (defun code-reader-ui-collapse-all (view)
   "Fold every section of VIEW's explanation, so that only the section headings show.
@@ -673,14 +920,17 @@ in text that is now folded, it moves to the heading of its section."
         (when (and (markerp heading) (marker-position heading))
           (goto-char (marker-position heading)))))))
 
-(defun code-reader-ui-render (view &optional keep-top reveal-id show-details)
+(defun code-reader-ui-render (view &optional keep-top reveal-id show-details fold-changed-files)
   "Redraw VIEW's explanation buffer from its state, and refresh its header.
-With KEEP-TOP, each window keeps its place: the line at its top and the cursor
-stay on the same lines, so a redraw after a new answer does not scroll the
-explanation back to the start or move the cursor.  Sections keep their open or
-folded state, and so do their detail explanations.  REVEAL-ID, a section id, is
-opened so that its questions, including a new one, are in view.  SHOW-DETAILS
-opens every detail explanation."
+With KEEP-TOP, each window keeps its place: the line at its top and the
+cursor stay on the same lines, so a redraw after a new answer does not scroll
+the explanation back to the start or move the cursor.  Sections keep their
+open or folded state, and so do their detail explanations.  REVEAL-ID, a
+section id, is opened so that its questions, including a new one, are in
+view.  SHOW-DETAILS opens every detail explanation.  The path under each file
+of the Changed files list stays open or folded as it was, unless
+FOLD-CHANGED-FILES, which folds them all, as when the list has just been
+worked out again."
   (let ((buffer (code-reader-ui-explanation-buffer view)))
     (with-current-buffer buffer
       (let* ((inhibit-read-only t)
@@ -703,7 +953,8 @@ opens every detail explanation."
         (setq header-line-format (code-reader-ui-header-string view))
         (when organised
           (code-reader-ui--index-sections view)
-          (code-reader-ui--restore-folds expanded reveal-id show-details))
+          (code-reader-ui--restore-folds expanded reveal-id show-details)
+          (code-reader-ui--fold-changed-items expanded fold-changed-files))
         (dolist (place places)
           (let* ((window (nth 0 place))
                  (start (if (nth 1 place) (code-reader-ui--anchor-position (nth 1 place)) (point-min)))

@@ -139,6 +139,18 @@ def _answer_structured(mode: str) -> dict:
                 {"element": "Service", "file": "../outside.el", "line": 1, "symbol": "greet", "number": 3},
             ],
         }]
+    elif mode == "changed_links":
+        # A changed file is linked by its path at a line that is not its first, with no symbol. A
+        # second box names a file the branch did not change: its link is dropped, and its number.
+        answer["diagrams"] = [{
+            "name": "changed flow",
+            "title": "How the changed files link",
+            "mermaid": 'flowchart LR\n    A["[1] sample.el"] --> B["[2] elsewhere.el"]\n',
+            "links": [
+                {"element": "A", "file": "lisp/sample.el", "line": 5, "symbol": "", "number": 1},
+                {"element": "B", "file": "lisp/elsewhere.el", "line": 1, "symbol": "", "number": 2},
+            ],
+        }]
     else:
         answer["diagrams"] = []
     return answer

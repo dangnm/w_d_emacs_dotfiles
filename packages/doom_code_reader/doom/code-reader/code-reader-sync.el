@@ -414,6 +414,32 @@ line is marked."
 
 ;;; D: click or RET in the explanation pane
 
+(defun code-reader-sync--source-window (view)
+  "Return the window of VIEW's source pane.
+When a file of the Changed files list took the pane, the source is shown there
+again.  Return nil when there is no such pane."
+  (or (code-reader-ui-source-window view)
+      (let ((window (code-reader-ui-left-window view)))
+        (when (window-live-p window)
+          (set-window-buffer window (code-reader-view-source-buffer view))
+          window))))
+
+(defun code-reader-sync-show-file (view file)
+  "Show FILE, a Changed files item of VIEW's project, in the source pane.
+The explanation keeps its own file, and a jump to a section shows that file
+again."
+  (let* ((root (code-reader-view-project-root view))
+         (path (expand-file-name file root))
+         (window (code-reader-ui-left-window view)))
+    (unless (and (file-in-directory-p path root) (file-readable-p path))
+      (user-error "Code Reader: %s is not in the working tree" file))
+    (unless (window-live-p window)
+      (user-error "Code Reader: there is no source pane to show %s in" file))
+    (set-window-buffer window (find-file-noselect path))
+    (set-window-point window (point-min))
+    (set-window-start window (point-min) t)
+    (message "Code Reader: showing %s" file)))
+
 (defun code-reader-sync-jump (view id &optional entry-line)
   "D: move the source point to section ID of VIEW and highlight its lines.
 With ENTRY-LINE, a detail line of that section, the point goes to that source line and
@@ -428,7 +454,7 @@ only that line is highlighted.  The layout is kept, and focus stays in the expla
                         (marker-position (plist-get section :end-marker)))))
          (start (car range))
          (end (cdr range))
-         (window (get-buffer-window source)))
+         (window (code-reader-sync--source-window view)))
     (with-current-buffer source
       (goto-char start))
     (when window
@@ -457,12 +483,15 @@ only that line is highlighted.  The layout is kept, and focus stays in the expla
 (defun code-reader-sync-jump-at-point ()
   "Jump to the source lines of the explanation section at point.
 On a detail line, jump to that source line alone.  On a detail item whose explanation is
-folded, open it instead, and the next RET jumps."
+folded, open it instead, and the next RET jumps.  On a file of the
+Changed files list, show that file in the source pane."
   (interactive)
   (let* ((view (or (code-reader-session-view-of (current-buffer))
                    (user-error "Code Reader: not an explanation buffer")))
-         (id (get-text-property (point) 'code-reader-section-id)))
+         (id (get-text-property (point) 'code-reader-section-id))
+         (file (code-reader-ui-changed-file-at-point)))
     (cond
+     (file (code-reader-sync-show-file view file))
      ((code-reader-ui--item-folded-p) (code-reader-explanation-tab))
      (id
       (let* ((section (code-reader-session-section-by-id view id))

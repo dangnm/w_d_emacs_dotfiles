@@ -85,6 +85,8 @@ Inside it, the folder tree follows the source file's path in the project:
 ```
 cache/
 └── dotfiles-3f9a2c/                          project folder: name + short hash of its root path
+    ├── changed_files.org                     the Changed files store of the project
+    ├── changed-flow.mmd                      a diagram of an answer in the store
     └── packages/doom_code_reader/engine/
         └── protocol.py/                      the source file, at its path in the project
             ├── whole-file-English-a1b2c3d4.org
@@ -92,7 +94,9 @@ cache/
             └── lines-12-20-English-9e8f7a6b.org
 ```
 
-Each `.org` file is one explanation, as an Org document. Its header names the project
+The Changed files list and its answers belong to the project, so they are kept once, in
+`changed_files.org` in the project folder (see "Shared across the project" under the
+changed files section below). Each `.org` file is one explanation, as an Org document. Its header names the project
 (`#+PROJECT:`) and the full cache key (`#+KEY:`). The eight characters in the file name
 are the start of that key. The engine checks the full key before it uses a file.
 A `.mmd` file is a Mermaid diagram. It sits in the same folder as the explanations, and
@@ -164,14 +168,39 @@ none of its lines changed, and drops it when one did.
 `s` explains only the highlighted section in detail. It starts without a question,
 because it is one section's worth of calls, and it replaces only that section's detail.
 
+**Changed files.** Between `Data flow` and `Notes`, the explanation can list the files that
+the current branch changed, compared with the repository's main branch. The main branch is the
+remote's default (`origin/HEAD`), or a local `main` or `master`. The list is only the committed
+changes, as a pull request shows them, and deleted files are left out. Git makes the list, not
+Claude. Each file shows its name, with its full path folded under it: `TAB` opens the path, and `TAB` on the list's heading opens or folds the whole list; its files fold again when it opens.
+`D` adds the list when the explanation has none yet, and the list is shown. `s` with point on
+the list works it out again and folds every path again. A full refresh (`g`) keeps the list and
+its open paths as they were. `RET` on a file's name or its path shows that file in the source
+pane, and a jump to a section brings the explained file back. When git cannot compare the branch
+with a main branch, the list is left out and the warnings say why.
+
+**Asking about the change.** With point on the list, or under it, `a` opens the question box
+about the whole change, not about one file. The answer goes under the list, in a `Diagrams`
+heading: each diagram the agent draws gets its own heading, and `v` on its link line shows it. The boxes for changed files are numbered, so typing a
+number opens that file, and each box shows only its file name.
+Adding a diagram folds every file of the list again, so the diagrams are in view. `d` on an answer, or on a diagram's heading, deletes it after a yes or no, with its diagram file.
+
+**Shared across the project.** The list and its answers are the same whichever file was explained,
+so they are kept once for the project, in `changed_files.org` in the project folder. A new
+explanation takes the list from that store, and git is asked only when the store has no list. A
+question or a diagram goes into the store first, and then into the explanation that asked. `D` and
+`s` update the store and bring the explanation up to date from it. Other explanations take the
+store's answers the next time they are worked out (a new explanation, a full refresh, `D`, or `s`).
+`d` removes the answer from the store and from every explanation, so that it does not come back.
+
 `M-x code-reader-explain-file` runs the same whole-file explanation without
 opening the layout.
 
-In the explanation pane: `RET` or click jumps to the source (on a folded detail item, `RET` opens it instead), `TAB` folds or
+In the explanation pane: `RET` or click jumps to the source (on a folded detail item, `RET` opens it instead; on a file of Changed files, it shows that file in the source pane), `TAB` folds or
 unfolds a section, `g` refreshes (bypasses the cache; it asks yes or no first, because it replaces the saved file), `r` refreshes only the
 highlighted section (the lines the question box is about) and leaves the rest of
 the explanation as it is, `c` cancels, `p` shows the explanation's cache file and copies its path, `d` deletes the question
-at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail, `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `C` collapses every section (only the headings show), `t` toggles
+at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `C` collapses every section (only the headings show), `t` toggles
 the pane, `q` closes it. A
 section refresh is kept with its section, so it survives later explanations until a
 full refresh (`g`) replaces the whole explanation. It also resets the section: its
@@ -369,6 +398,7 @@ engine/            Python daemon (protocol, orchestration, CLI adapter, cache, o
   models/          request validation, response validation, JSON schema
   prompts/         Markdown prompt templates (read-only charter + per-task)
   diagrams.py      Mermaid diagrams in answers: checks, file names, links
+  changed_files.py Files the branch changed, compared with the main branch (git)
 doom/code-reader/  Emacs Lisp frontend
   code-reader-diagram.el  shows a linked diagram (v), renders it with mmdc, back with q
 tests/             Python unit and pipeline tests, fake CLI, ERT tests
