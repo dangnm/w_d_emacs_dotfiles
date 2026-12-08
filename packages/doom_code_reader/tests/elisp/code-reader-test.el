@@ -3173,5 +3173,150 @@ engine sends it."
             (should-not (code-reader-test--changed-path-shown-p view "lisp/changed.el")))
         (setq code-reader-session--changed-requests nil)))))
 
+(defun code-reader-test--with-changed-answer (document &optional file)
+  "Return DOCUMENT with a Diagrams heading and one answer, before Notes.
+With FILE, the answer has that diagram, and its link line.  The answer is written as the
+engine writes it."
+  (let ((answer (concat "** Diagrams\n"
+                        "*** Flow of the change\n"
+                        "  :PROPERTIES:\n"
+                        "  :KIND: changed_answer\n"
+                        "  :QUESTION: How do the files relate?\n"
+                        (if file (format "  :FILE: %s\n" file) "")
+                        "  :CREATED: 2026-12-08T10:00:00\n"
+                        "  :END:\n"
+                        "  The change adds a retry.\n\n"
+                        (if file
+                            (format "  Diagram: [[file:%s][Flow of the change]]\n\n" file)
+                          ""))))
+    (let ((at (string-match "^\\* Notes$" document)))
+      (concat (substring document 0 at) answer (substring document at)))))
+
+(defun code-reader-test--deliver-changed-answer (view id diagrams)
+  "Deliver the answer ID to VIEW's Changed files list, with DIAGRAMS, as the engine sends it.
+The question is first recorded as in flight, as the question box records it."
+  (push (cons id view) code-reader-chat--pending)
+  (push (cons id (list :changed-files t)) code-reader-chat--subjects)
+  (code-reader-session-handle-event
+   (list :type "result" :id id :task "changed_question"
+         :explanation_key code-reader-test--key
+         :sections code-reader-test--window-sections
+         :document (code-reader-test--with-changed-answer
+                    (code-reader-test--with-changed-files
+                     (code-reader-test--document code-reader-test--window-sections)
+                     '("lisp/changed.el") "main")
+                    (and diagrams "flow.mmd"))
+         :diagrams diagrams)))
+
+(defun code-reader-test--answer-shown-p (view)
+  "Return non-nil when the text of the answer under VIEW's Changed files list is shown."
+  (with-current-buffer (code-reader-view-explanation-buffer view)
+    (save-excursion
+      (goto-char (point-min))
+      (re-search-forward "^\\*\\*\\* Flow of the change$")
+      (code-reader-ui--body-shown-p))))
+
+(defun code-reader-test--fold-answer (view)
+  "Fold the answer under VIEW's Changed files list, as TAB does on its heading."
+  (with-current-buffer (code-reader-view-explanation-buffer view)
+    (goto-char (point-min))
+    (re-search-forward "^\\*\\*\\* Flow of the change$")
+    (org-fold-hide-entry)))
+
+(ert-deftest code-reader-test-a-on-the-changed-files-list-asks-about-the-change ()
+  "a on the Changed files list, or under it, opens the question box about the whole change."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (with-current-buffer (code-reader-view-explanation-buffer view)
+      (goto-char (point-min))
+      (re-search-forward "^  - changed\\.el$")
+      (code-reader-chat-focus))
+    (should (equal (code-reader-chat--subject view) (list :changed-files t)))
+    (should (equal (code-reader-chat--target-key view) (list 'changed-files)))))
+
+(ert-deftest code-reader-test-a-elsewhere-asks-about-the-section-as-before ()
+  "a outside the Changed files list asks about the section, as it did before."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (with-current-buffer (code-reader-view-explanation-buffer view)
+      (goto-char (point-min))
+      (re-search-forward "^\\* Lines")
+      (code-reader-chat-focus))
+    (should-not (code-reader-chat--subject view))))
+
+(ert-deftest code-reader-test-a-question-about-the-change-is-sent-as-changed-question ()
+  "RET in the question box of the Changed files list sends the question for the whole change."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (let ((sent nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                    ((symbol-function 'code-reader--send) (lambda (request) (setq sent request)))
+                    ((symbol-function 'y-or-n-p) (lambda (_prompt) (error "must not ask"))))
+            (with-current-buffer (code-reader-view-explanation-buffer view)
+              (goto-char (point-min))
+              (re-search-forward "^  - changed\\.el$")
+              (code-reader-chat-focus))
+            (with-current-buffer (code-reader-chat--buffer-of view)
+              (erase-buffer)
+              (insert "How do the files relate?")
+              (code-reader-chat-send))
+            (should (equal (plist-get sent :task) "changed_question"))
+            (should (equal (plist-get sent :question) "How do the files relate?"))
+            (should (equal (plist-get sent :explanation_key) code-reader-test--key))
+            (should (equal (plist-get sent :content) ""))
+            (should (= (length code-reader-chat--pending) 1)))
+        (setq code-reader-chat--pending nil
+              code-reader-chat--subjects nil)))))
+
+(ert-deftest code-reader-test-a-changed-answer-with-a-diagram-folds-every-file-and-shows-the-diagram ()
+  "An answer with a new diagram folds every file of the list, and the answer is shown under it.
+The diagram's link line is in view, so v can open it."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (code-reader-test--open-changed-item view "changed.el")
+    (should (code-reader-test--changed-path-shown-p view "lisp/changed.el"))
+    (code-reader-test--deliver-changed-answer view "q-diagram"
+                                              (list (list :file "flow.mmd" :title "Flow of the change")))
+    (should (code-reader-test--changed-group-shown-p view))
+    (should-not (code-reader-test--changed-path-shown-p view "lisp/changed.el"))
+    (should (code-reader-test--answer-shown-p view))
+    (with-current-buffer (code-reader-view-explanation-buffer view)
+      (goto-char (point-min))
+      (re-search-forward "Diagram: \\[\\[file:flow\\.mmd\\]")
+      (should-not (invisible-p (line-beginning-position))))))
+
+(ert-deftest code-reader-test-a-changed-answer-without-a-diagram-leaves-the-files-as-they-were ()
+  "An answer without a diagram is shown under the list, and the files stay as the reader left them."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (code-reader-test--open-changed-item view "changed.el")
+    (code-reader-test--deliver-changed-answer view "q-text" nil)
+    (should (code-reader-test--changed-path-shown-p view "lisp/changed.el"))
+    (should (code-reader-test--answer-shown-p view))))
+
+(ert-deftest code-reader-test-an-answer-closed-by-the-reader-stays-closed-on-a-redraw ()
+  "A diagram's answer that the reader folds stays folded when the explanation is drawn again."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (code-reader-test--deliver-changed-answer view "q-closed"
+                                              (list (list :file "flow.mmd" :title "Flow of the change")))
+    (should (code-reader-test--answer-shown-p view))
+    (code-reader-test--fold-answer view)
+    (code-reader-ui-render view t)
+    (should-not (code-reader-test--answer-shown-p view))))
+
+(ert-deftest code-reader-test-the-answer-is-under-the-list-but-its-text-is-not-a-file ()
+  "Point in an answer under the list is in the list's section, but not on one of its files."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (code-reader-test--deliver-changed-answer view "q-where"
+                                              (list (list :file "flow.mmd" :title "Flow of the change")))
+    (with-current-buffer (code-reader-view-explanation-buffer view)
+      (goto-char (point-min))
+      (re-search-forward "The change adds a retry")
+      (should (code-reader-ui-in-changed-section-p))
+      (should-not (code-reader-ui-in-changed-files-p)))))
+
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

@@ -180,10 +180,12 @@ takes the whole column the rest of the time.  The question box's text is kept."
   (interactive)
   (let* ((view (or (code-reader-session-view-of (current-buffer))
                    (user-error "Code Reader: no explanation here")))
-         (explanation (code-reader-ui-explanation-window view)))
-    ;; A question from the explanation asks about the section again, not about a diagram.
+         (explanation (code-reader-ui-explanation-window view))
+         ;; On the Changed files list, or under it, the question is about the change as a whole.
+         (subject (and (code-reader-ui-in-changed-section-p) (list :changed-files t))))
+    ;; Any other question from the explanation asks about the section again, not about a diagram.
     (with-current-buffer (code-reader-chat--ensure-buffer view)
-      (setq code-reader-chat--subject nil))
+      (setq code-reader-chat--subject subject))
     (code-reader-chat-show view explanation)
     (let ((window (code-reader-chat-panel-window)))
       (unless window
@@ -227,14 +229,16 @@ detail entry, the question is about the section, as before."
          line)))
 
 (defun code-reader-chat--target-key (view)
-  "Return the question box's target as a key: (START END LINE) for a section, (diagram NAME)
-for a diagram, or nil when there is neither."
+  "Return the question box's target as a key: (START END LINE) for a section,
+(diagram NAME) for a diagram, (changed-files) for the Changed files list, or
+nil when there is none."
   (let ((subject (code-reader-chat--subject view)))
-    (if subject
-        (list 'diagram (plist-get subject :diagram))
-      (let ((section (code-reader-chat--target view)))
-        (and section (list (plist-get section :start-line) (plist-get section :end-line)
-                           (code-reader-chat--line-target view)))))))
+    (cond
+     ((and subject (plist-get subject :changed-files)) (list 'changed-files))
+     (subject (list 'diagram (plist-get subject :diagram)))
+     (t (let ((section (code-reader-chat--target view)))
+          (and section (list (plist-get section :start-line) (plist-get section :end-line)
+                             (code-reader-chat--line-target view))))))))
 
 (defun code-reader-chat--range-text (start end)
   "Return START..END as text for a header."
@@ -243,11 +247,23 @@ for a diagram, or nil when there is neither."
     (format "lines %d–%d" start end)))
 
 (defun code-reader-chat--header (view)
-  "Return the header line of VIEW's question box: the diagram it asks about, or the section."
+  "Return the header line of VIEW's question box: the list, the diagram, or the
+section."
   (let ((subject (code-reader-chat--subject view)))
-    (if subject
-        (code-reader-chat--subject-header subject)
-      (code-reader-chat--section-header view))))
+    (cond
+     ((and subject (plist-get subject :changed-files)) (code-reader-chat--changed-subject-header))
+     (subject (code-reader-chat--subject-header subject))
+     (t (code-reader-chat--section-header view)))))
+
+(defun code-reader-chat--changed-subject-header ()
+  "Return the header line of a question box that asks about the files the branch
+changed."
+  (let ((status (and code-reader-chat--status
+                     (equal (car code-reader-chat--status) (list 'changed-files))
+                     (cdr code-reader-chat--status))))
+    (concat " " (propertize "Ask about the changed files" 'face 'bold)
+            (if status (concat "  —  " status) "")
+            "   RET sends")))
 
 (defun code-reader-chat--subject-header (subject)
   "Return the header line of a question box that asks the agent to change a diagram."
@@ -325,17 +341,21 @@ It names the explanation that the answer is added to."
     (if line (plist-put request :line line) request)))
 
 (defun code-reader-chat-send ()
-  "Send the question typed in the box.
-In the box of a diagram, the question asks the agent to change that diagram.  Otherwise
-it asks about the highlighted line, or else the highlighted section."
+  "Send the question typed in the box.  In the box of the Changed files list,
+the question asks about the change as a whole.  In the box of a diagram, it
+asks the agent to change that diagram.  Otherwise it asks about the
+highlighted line, or else the highlighted section."
   (interactive)
-  (let ((view (or code-reader-chat--view (user-error "Code Reader: this is not a question box"))))
-    (if (code-reader-chat--subject view)
-        (let ((question (string-trim (code-reader-chat--input-text))))
-          (when (string-empty-p question)
-            (user-error "Code Reader: type a question first"))
-          (code-reader-chat--send-change view (code-reader-chat--subject view) question))
-      (code-reader-chat--send-section))))
+  (let* ((view (or code-reader-chat--view (user-error "Code Reader: this is not a question box")))
+         (subject (code-reader-chat--subject view)))
+    (if (null subject)
+        (code-reader-chat--send-section)
+      (let ((question (string-trim (code-reader-chat--input-text))))
+        (when (string-empty-p question)
+          (user-error "Code Reader: type a question first"))
+        (if (plist-get subject :changed-files)
+            (code-reader-chat--send-changed view subject question)
+          (code-reader-chat--send-change view subject question))))))
 
 (defun code-reader-chat--send-section ()
   "Send the question typed in the box about the highlighted line, or else the highlighted section."
@@ -406,7 +426,49 @@ has a view id of its own, so that it never supersedes the explanation."
              (code-reader--send request)
            (error (code-reader-chat--failed id (error-message-string err)))))))))
 
+(defun code-reader-chat--changed-request (view id question)
+  "Return the changed_question request that asks QUESTION about the files the
+branch changed.  It names the explanation that the answer goes under, and
+sends no source.  It has a view id of its own, so it never supersedes the
+explanation."
+  (unless (code-reader-view-explanation-key view)
+    (user-error "Code Reader: there is no explanation to ask about yet"))
+  (let ((request (with-current-buffer (code-reader-view-source-buffer view)
+                   (code-reader-session-build-request :id id :task "changed_question"
+                                                      :start-line 1 :end-line 1 :use-cache nil))))
+    (plist-put request :content "")
+    (plist-put request :explanation_key (code-reader-view-explanation-key view))
+    (plist-put request :question question)
+    (plist-put request :view (format "%s#changed-question-%s" (code-reader-view-file view) id))
+    request))
+
+(defun code-reader-chat--send-changed (view subject question)
+  "Send QUESTION about the files the branch changed, and show the answer under
+the list."
+  (let* ((id (code-reader-session--new-id))
+         (request (code-reader-chat--changed-request view id question)))
+    (push (cons id view) code-reader-chat--pending)
+    (push (cons id subject) code-reader-chat--subjects)
+    (erase-buffer)
+    (code-reader-chat--set-status view "asking Claude about the changed files…")
+    (code-reader-transport-connect
+     (lambda (error-message)
+       (if error-message
+           (code-reader-chat--failed id error-message)
+         (condition-case err
+             (code-reader--send request)
+           (error (code-reader-chat--failed id (error-message-string err)))))))))
+
 ;;; Answers
+
+(defun code-reader-chat--on-changed-answer (view event)
+  "Show the answer in EVENT under the Changed files list, in VIEW. The list is
+shown, so the answer is in view.  When the answer has a diagram, every file
+of the list is folded again, as when the list is worked out again."
+  (code-reader-session-apply-result view event)
+  (code-reader-ui-render view t code-reader-ui--changed-files-key nil
+                         (and (plist-get event :diagrams) t))
+  (code-reader-chat--set-status view "answered"))
 
 (defun code-reader-chat--on-answer (view event)
   "Show the answer in EVENT as a question nested under its section, in VIEW.
@@ -432,9 +494,11 @@ Return non-nil when the event was for such a question, so the caller skips it."
         (cond
          ((equal type "result")
           (code-reader-chat--forget id)
-          (code-reader-chat--on-answer view event)
-          (when subject
-            (funcall (plist-get subject :after) event)))
+          (if (and subject (plist-get subject :changed-files))
+              (code-reader-chat--on-changed-answer view event)
+            (code-reader-chat--on-answer view event))
+          (let ((after (and subject (plist-get subject :after))))
+            (when after (funcall after event))))
          ((equal type "error")
           (code-reader-chat--forget id)
           (code-reader-chat--set-status

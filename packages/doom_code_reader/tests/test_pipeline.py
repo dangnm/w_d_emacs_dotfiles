@@ -1436,5 +1436,85 @@ class ChangedFilesPipelineTests(PipelineCase):
         self.assertEqual(len(self._calls()), calls_before)
 
 
+    async def _ask_about_the_change(self, orchestrator, explained: dict, question: str,
+                                    request_id: str) -> Collector:
+        emit = Collector()
+        await orchestrator.handle_explain(
+            explain_message(self.project, self.source, task="changed_question", request_id=request_id,
+                            view=f"view-{request_id}", explanation_key=explained["explanation_key"],
+                            content="", question=question),
+            emit, "o")
+        return emit
+
+    async def _list_the_changes(self, orchestrator, explained: dict) -> None:
+        emit = await self._send(orchestrator, explained, task="changed_files", request_id="c-1", content="")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+
+    async def test_a_question_about_the_change_is_stored_under_the_list_with_its_diagram(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            emit = await self._ask_about_the_change(orchestrator, explained, "How do the changed files relate?",
+                                                    "q-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "changed_question")
+        self.assertEqual(result["diagrams"],
+                         [{"file": "checkout-url.mmd", "title": "Sequence diagram of checkoutUrl"}])
+        stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_files, ["lisp/sample.el"], "the list is kept")
+        self.assertEqual(len(stored.changed_answers), 1)
+        entry = stored.changed_answers[0]
+        self.assertEqual((entry.title, entry.file, entry.question),
+                         ("Sequence diagram of checkoutUrl", "checkout-url.mmd", "How do the changed files relate?"))
+        self.assertIn("Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]", entry.answer)
+        document = Path(result["cache_path"]).read_text(encoding="utf-8")
+        self.assertIn("** Diagrams\n*** Sequence diagram of checkoutUrl\n", document)
+        self.assertEqual(stored.sections[0].followups, [], "the question is not about a section")
+        stored_diagram = Path(explained["cache_path"]).parent / "checkout-url.mmd"
+        self.assertIn("sequenceDiagram", stored_diagram.read_text(encoding="utf-8"))
+        self.assertNotIn("%% jump", stored_diagram.read_text(encoding="utf-8"))
+
+    async def test_a_second_diagram_gets_its_own_file_and_entry(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            await self._ask_about_the_change(orchestrator, explained, "First?", "q-1")
+            emit = await self._ask_about_the_change(orchestrator, explained, "Second?", "q-2")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        stored = parse_document(Path(emit.of_type("result")[0]["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual([(entry.question, entry.file) for entry in stored.changed_answers],
+                         [("First?", "checkout-url.mmd"), ("Second?", "checkout-url-2.mmd")])
+
+    async def test_an_answer_without_a_diagram_is_headed_by_the_question(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            emit = await self._ask_about_the_change(orchestrator, explained, "Is anything risky?", "q-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["diagrams"], [])
+        stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual([(entry.title, entry.file) for entry in stored.changed_answers],
+                         [("Is anything risky?", "")])
+        self.assertEqual(list(Path(explained["cache_path"]).parent.glob("*.mmd")), [])
+
+    async def test_a_question_needs_the_list_to_be_worked_out_first(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            calls_before = len(self._calls())
+            emit = await self._ask_about_the_change(orchestrator, explained, "How?", "q-1")
+        self.assertEqual(emit.of_type("error")[0]["code"], "explanation_missing")
+        self.assertEqual(len(self._calls()), calls_before, "no model call without the list")
+
+
 if __name__ == "__main__":
     unittest.main()

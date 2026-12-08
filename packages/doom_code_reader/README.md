@@ -171,9 +171,14 @@ changes, as a pull request shows them, and deleted files are left out. Git makes
 Claude. Each file shows its name, with its full path folded under it: `TAB` opens the path.
 `D` adds the list when the explanation has none yet, and the list is shown. `s` with point on
 the list works it out again and folds every path again. A full refresh (`g`) keeps the list and
-its open paths as they were. `RET` on a file's name or its path shows that file in the source pane, and a
-jump to a section brings the explained file back. When git cannot compare the branch with a
-main branch, the list is left out and the warnings say why.
+its open paths as they were. `RET` on a file's name or its path shows that file in the source
+pane, and a jump to a section brings the explained file back. When git cannot compare the branch
+with a main branch, the list is left out and the warnings say why.
+
+**Asking about the change.** With point on the list, or under it, `a` opens the question box
+about the whole change, not about one file. The answer goes under the list, in a `Diagrams`
+heading: each diagram the agent draws gets its own heading, and `v` on its link line shows it.
+Adding a diagram folds every file of the list again, so the diagrams are in view.
 
 `M-x code-reader-explain-file` runs the same whole-file explanation without
 opening the layout.

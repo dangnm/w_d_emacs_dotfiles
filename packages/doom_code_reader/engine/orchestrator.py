@@ -32,6 +32,7 @@ from engine.diagrams import (
     Diagram,
     Link,
     complete_links,
+    link_line,
     linked_files,
     normalize_diagrams,
     with_links,
@@ -39,6 +40,7 @@ from engine.diagrams import (
 from engine.context.collector import ContextPackage, collect_context, split_lines
 from engine.models.request import (
     CHANGED_FILES_TASK,
+    CHANGED_QUESTION_TASK,
     DELETE_QUESTION_TASK,
     DETAIL_SECTION_TASK,
     DETAIL_TASK,
@@ -62,7 +64,7 @@ from engine.models.response import (
     parse_structured,
 )
 from engine.models.schema import DETAIL_SCHEMA, EXPLANATION_SCHEMA, FOLLOW_UP_SCHEMA, SECTION_EXPLANATION_SCHEMA
-from engine.org import Document, DocumentError, DetailLine, Question, Section, code_text, document_from_payload
+from engine.org import ChangedAnswer, Document, DocumentError, DetailLine, Question, Section, code_text, document_from_payload
 from engine.org import parse as parse_document
 from engine.org import render as render_document
 from engine.prompts import build_system_prompt, build_user_prompt, prompt_fingerprint
@@ -215,6 +217,9 @@ class Orchestrator:
             return
         if req.task == CHANGED_FILES_TASK:
             await self._run_changed_files(req, emit)
+            return
+        if req.task == CHANGED_QUESTION_TASK:
+            await self._run_changed_question(req, emit)
             return
         started = time.monotonic()
         await emit(protocol.progress(req.id, "building_context", 0, 0))
@@ -744,6 +749,48 @@ class Orchestrator:
             "duration_ms": call.duration_ms,
         }
 
+    async def _run_changed_question(self, req: ExplainRequest, emit: Emit) -> None:
+        """Answer a question about the files the branch changed, and store it under the list.
+
+        The question is about the change as a whole, so the answer is not attached to a section.
+        Each diagram is stored beside the explanation, and gets a heading of its own in the Diagrams
+        group. These diagrams carry no code links: any link the model gives is dropped.
+        """
+        stored = self._load(req, req.explanation_key or "")
+        if stored is None:
+            raise EngineError("explanation_missing",
+                              "this explanation is no longer cached; press g to explain the file again")
+        _path, _text, doc = stored
+        if doc.changed_files is None:
+            raise EngineError("explanation_missing",
+                              "the changed files are not listed in this explanation; press D first")
+        ctx, call = await self._ask_model(req, emit, CHANGED_QUESTION_TASK, FOLLOW_UP_SCHEMA,
+                                          extra=_changed_question_values(doc, req.question or ""))
+        try:
+            answer = normalize_answer(call.structured)
+        except InvalidResponse as exc:
+            raise EngineError("invalid_response", str(exc), retryable=True) from exc
+        diagrams = self._write_diagrams(
+            req, [replace(diagram, links=()) for diagram in normalize_diagrams(call.structured)])
+        created_at = _timestamp()
+        # Read again after the model ran, so an answer or a change to the list made meanwhile is kept.
+        stored = self._load(req, req.explanation_key or "")
+        if stored is None or stored[2].changed_files is None:
+            self._discard_diagrams(req, diagrams)
+            raise EngineError("explanation_missing",
+                              "the changed files are no longer in this explanation; press D first")
+        path, _text, doc = stored
+        doc.changed_answers.extend(_changed_answers(req.question or "", answer, diagrams, created_at))
+        text = render_document(doc)
+        try:
+            self._cache.put(path, text)
+        except Exception:
+            self._discard_diagrams(req, diagrams)
+            raise
+        entry = Question(question=req.question or "", answer=with_links(answer, diagrams),
+                         created_at=created_at, line=None, fingerprint="")
+        await emit(self._followup_message(req, ctx, entry, call, path, text, doc, diagrams))
+
     def _followup_message(self, req: ExplainRequest, ctx: ContextPackage, entry: Question,
                           call: _CallResult, path: Path, text: str, doc: Document,
                           diagrams: list[Diagram]) -> dict[str, Any]:
@@ -968,6 +1015,39 @@ def _carry_changed_files(previous: Document, doc: Document) -> None:
     """A full refresh keeps the changed files: they come from git, not from the model."""
     doc.changed_files = previous.changed_files
     doc.changed_base = previous.changed_base
+
+
+# Most files of the list that the prompt names. A branch with more still gets its question answered.
+MAX_LISTED_FILES = 300
+
+
+def _changed_question_values(doc: Document, question: str) -> dict[str, str]:
+    """The prompt values that only a question about the changed files has."""
+    files = doc.changed_files or []
+    listed = [f"- {path}" for path in files[:MAX_LISTED_FILES]]
+    if len(files) > MAX_LISTED_FILES:
+        listed.append(f"- ... and {len(files) - MAX_LISTED_FILES} more")
+    return {
+        "base": doc.changed_base or "the main branch",
+        "changed_files": "\n".join(listed) or "(git lists no changed files)",
+        "question": question,
+    }
+
+
+def _changed_answers(question: str, answer: str, diagrams: list[Diagram],
+                     created_at: str) -> list[ChangedAnswer]:
+    """Return the entries for one answer: one per diagram, with the answer's text under the first.
+
+    An answer without a diagram is one entry, headed by the question.
+    """
+    if not diagrams:
+        return [ChangedAnswer(title=question, question=question, answer=answer, created_at=created_at)]
+    entries: list[ChangedAnswer] = []
+    for index, diagram in enumerate(diagrams):
+        text = with_links(answer, [diagram]) if index == 0 else link_line(diagram)
+        entries.append(ChangedAnswer(title=diagram.title, question=question, answer=text,
+                                     file=diagram.file_name, created_at=created_at))
+    return entries
 
 
 def _section_linking(doc: Document, file_name: str) -> Section | None:

@@ -11,8 +11,9 @@ import unittest
 from pathlib import Path
 
 from engine.changed_files import ChangedFiles, changed_files, default_branch
-from engine.models.request import BadRequest, CHANGED_FILES_TASK, parse_explain
-from engine.org import Document, parse, render
+from engine.models.request import BadRequest, CHANGED_FILES_TASK, CHANGED_QUESTION_TASK, parse_explain
+from engine.org import ChangedAnswer, Document, parse, render
+from engine.prompts import build_user_prompt
 from tests.helpers import explain_message, make_project
 
 KEY = "a" * 64
@@ -74,6 +75,61 @@ class ChangedFilesDocumentTests(unittest.TestCase):
         text = render(self._doc(changed_files=["a.el"]))
         self.assertIn("\n* Changed files\n", text)
         self.assertEqual(parse(text).changed_base, "")
+
+
+class ChangedAnswersDocumentTests(unittest.TestCase):
+    def _doc(self, answers: list[ChangedAnswer], files: list[str] | None = None) -> Document:
+        return Document(file="sample.el", summary="What it is.", notes=["a note"],
+                        changed_files=["lib/a.el"] if files is None else files, changed_base="main",
+                        changed_answers=answers)
+
+    def test_answers_sit_under_the_list_in_a_diagrams_heading(self) -> None:
+        answer = ChangedAnswer(title="Flow", question="How do they relate?", answer="It flows.",
+                               file="flow.mmd", created_at="2026-12-08T10:00:00")
+        text = render(self._doc([answer]))
+        self.assertLess(text.index("* Changed files"), text.index("** Diagrams\n*** Flow\n"))
+        self.assertLess(text.index("** Diagrams"), text.index("* Notes"))
+        self.assertIn("  :FILE: flow.mmd\n", text)
+
+    def test_answers_survive_a_round_trip_in_order(self) -> None:
+        answers = [
+            ChangedAnswer(title="Flow", question="How?", answer="It flows.\n\nDiagram: [[file:flow.mmd][Flow]]",
+                          file="flow.mmd", created_at="2026-12-08T10:00:00"),
+            ChangedAnswer(title="Who calls whom", question="How?", answer="Diagram: [[file:calls.mmd][Who]]",
+                          file="calls.mmd", created_at="2026-12-08T10:00:00"),
+            ChangedAnswer(title="Is it risky?", question="Is it risky?", answer="No.",
+                          created_at="2026-12-08T10:05:00"),
+        ]
+        again = parse(render(self._doc(answers)))
+        self.assertEqual(again.changed_answers, answers)
+        self.assertEqual(again.changed_files, ["lib/a.el"])
+
+    def test_an_answer_without_a_diagram_has_no_file(self) -> None:
+        text = render(self._doc([ChangedAnswer(title="Is it risky?", question="Is it risky?", answer="No.")]))
+        self.assertIn("*** Is it risky?\n", text)
+        self.assertNotIn(":FILE:", text)
+
+    def test_a_list_without_answers_has_no_diagrams_heading(self) -> None:
+        text = render(self._doc([]))
+        self.assertNotIn("Diagrams", text)
+        self.assertEqual(parse(text).changed_answers, [])
+
+    def test_text_under_the_answers_is_not_read_as_files(self) -> None:
+        answer = ChangedAnswer(title="Flow", question="How?", answer="- not a file\n- another point",
+                               file="flow.mmd")
+        again = parse(render(self._doc([answer])))
+        self.assertEqual(again.changed_files, ["lib/a.el"])
+        self.assertEqual(again.changed_answers[0].answer, "- not a file\n- another point")
+
+    def test_the_question_prompt_names_the_files_and_the_question_only(self) -> None:
+        prompt = build_user_prompt("changed_question", {
+            "project_root": "/work/app", "base": "staging", "changed_files": "- lib/a.el\n- lib/b.el",
+            "question": "How do they relate?",
+        })
+        self.assertIn("compared with staging", prompt)
+        self.assertIn("- lib/b.el", prompt)
+        self.assertIn("How do they relate?", prompt)
+        self.assertNotIn("{{", prompt)
 
 
 class ChangedFilesGitTests(unittest.TestCase):
@@ -158,6 +214,21 @@ class ChangedFilesRequestTests(unittest.TestCase):
         self.assertEqual(request.task, CHANGED_FILES_TASK)
         self.assertEqual(request.content, "")
         self.assertEqual(request.explanation_key, KEY)
+
+    def test_the_question_task_needs_the_question_and_the_explanation(self) -> None:
+        message = explain_message(self.project, self.source, task=CHANGED_QUESTION_TASK, content="",
+                                  explanation_key=KEY, question="How do they relate?")
+        request = parse_explain(message)
+        self.assertEqual(request.task, CHANGED_QUESTION_TASK)
+        self.assertEqual(request.question, "How do they relate?")
+        self.assertEqual(request.explanation_key, KEY)
+        for missing in ("question", "explanation_key"):
+            with self.subTest(missing=missing):
+                kwargs = {"explanation_key": KEY, "question": "How?"}
+                kwargs.pop(missing)
+                with self.assertRaises(BadRequest):
+                    parse_explain(explain_message(self.project, self.source, task=CHANGED_QUESTION_TASK,
+                                                  content="", **kwargs))
 
     def test_the_task_without_an_explanation_key_is_refused(self) -> None:
         message = explain_message(self.project, self.source, task=CHANGED_FILES_TASK, content="")

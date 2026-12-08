@@ -75,6 +75,10 @@ explanation."
 (defconst code-reader-ui--changed-files-key "changed_files"
   "The heading key of the Changed files list, which is its KIND.")
 
+(defconst code-reader-ui--answer-kind "changed_answer"
+  "The KIND of an answer to a question about the Changed files list, under its
+Diagrams.")
+
 (defun code-reader-ui-in-changed-files-p (&optional position)
   "Return non-nil when POSITION (default: point) is in the Changed files list.
 Only an explanation buffer can be in it."
@@ -84,11 +88,63 @@ Only an explanation buffer can be in it."
          (and (ignore-errors (org-back-to-heading t) t)
               (equal (org-entry-get nil "KIND") "changed_files")))))
 
+(defun code-reader-ui-in-changed-section-p (&optional position)
+  "Return non-nil when POSITION (default: point) is in the Changed files list or
+under it.  Under the list are its Diagrams and the answers to questions about
+the change.  Only an explanation buffer can be in it."
+  (and (derived-mode-p 'code-reader-explanation-mode)
+       (save-excursion
+         (goto-char (or position (point)))
+         (and (ignore-errors (org-back-to-heading t) t)
+              (progn
+                (while (and (> (org-current-level) 1) (org-up-heading-safe)))
+                (equal (org-entry-get nil "KIND") "changed_files"))))))
+
 (defun code-reader-ui--item-text (line indent)
   "Return the trimmed text of LINE if it is an item at INDENT, else nil."
   (when (string-match (format "\\`%s- \\(.+\\)\\'" (make-string indent ?\s)) line)
     (let ((text (string-trim (match-string 1 line))))
       (and (not (string-empty-p text)) text))))
+
+(defun code-reader-ui--answer-key ()
+  "Return the key of the answer at point under the Changed files list: its file
+and its time."
+  (format "%s|%s" (or (org-entry-get nil "FILE") "") (or (org-entry-get nil "CREATED") "")))
+
+(defun code-reader-ui--closed-answer-keys ()
+  "Return the keys of the answers under the Changed files list that are folded.
+They are kept only while the list is shown.  An answer is open unless it was
+closed."
+  (let ((group (code-reader-ui--changed-files-heading))
+        (keys nil))
+    (when (and group (save-excursion (goto-char group) (code-reader-ui--body-shown-p)))
+      (save-excursion
+        (goto-char group)
+        (org-map-entries
+         (lambda ()
+           (when (and (equal (org-entry-get nil "KIND") code-reader-ui--answer-kind)
+                      (not (code-reader-ui--body-shown-p)))
+             (push (concat "closed:" (code-reader-ui--answer-key)) keys)))
+         "LEVEL=3" 'tree)))
+    keys))
+
+(defun code-reader-ui--show-changed-answers (expanded)
+  "Open the Diagrams heading under the Changed files list, and each answer under
+it.  This is done only when the list is shown.  An answer stays closed when
+EXPANDED records that it was closed."
+  (let ((group (code-reader-ui--changed-files-heading)))
+    (when (and group (save-excursion (goto-char group) (code-reader-ui--body-shown-p)))
+      (save-excursion
+        (goto-char group)
+        (org-map-entries
+         (lambda ()
+           (cond
+            ((= (org-current-level) 2) (org-fold-show-children))
+            ((and (= (org-current-level) 3)
+                  (equal (org-entry-get nil "KIND") code-reader-ui--answer-kind)
+                  (not (member (concat "closed:" (code-reader-ui--answer-key)) expanded)))
+             (org-fold-show-entry))))
+         "LEVEL>1" 'tree)))))
 
 (defun code-reader-ui--changed-files-heading ()
   "Return the position of the Changed files heading in the explanation buffer,
@@ -112,6 +168,18 @@ files list."
   "Return the text of the line at point, without its properties."
   (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
 
+(defun code-reader-ui--changed-items-end (heading)
+  "Return the end of the file items under the Changed files HEADING. The items
+end at the Diagrams heading, or at the end of the group when there is none,
+so text under the answers is never taken for a file."
+  (save-excursion
+    (goto-char heading)
+    (let ((group-end (save-excursion (org-end-of-subtree t t) (point))))
+      (forward-line 1)
+      (if (re-search-forward "^\\*\\*+ " group-end t)
+          (line-beginning-position)
+          group-end))))
+
 (defun code-reader-ui--changed-items ()
   "Return the items of the Changed files list in the current buffer, in order.
 Each item is (PATH NAME-END CHILD-START CHILD-END OPEN).  PATH is the file's
@@ -123,7 +191,7 @@ when that line is shown.  An item with no path nested under it is left out."
     (when heading
       (save-excursion
         (goto-char heading)
-        (let ((end (save-excursion (org-end-of-subtree t t) (point))))
+        (let ((end (code-reader-ui--changed-items-end heading)))
           (forward-line 1)
           (while (< (point) end)
             (if (not (code-reader-ui--item-text (code-reader-ui--line-text) 2))
@@ -665,6 +733,7 @@ headings yet gets the default: the summary open, the rest folded."
        "LEVEL=2")
       (unless (code-reader-ui--changed-files-heading)
         (push code-reader-ui--changed-files-key keys))
+      (setq keys (append (code-reader-ui--closed-answer-keys) keys))
       (dolist (item (code-reader-ui--changed-items))
         (when (nth 4 item)
           (push (code-reader-ui--item-key (car item)) keys))))
@@ -691,7 +760,8 @@ A detail explanation is opened when it was open before, or always when SHOW-DETA
                   (or show-details
                       (member (code-reader-ui--detail-key (code-reader-ui--parent-key)) expanded)))
          (org-fold-show-entry)))
-     "LEVEL=2")))
+     "LEVEL=2")
+    (code-reader-ui--show-changed-answers expanded)))
 
 (defun code-reader-ui--heading-of (id)
   "Return the position where section ID starts in the explanation buffer, or nil.
@@ -738,7 +808,7 @@ section's heading to POSITION, and the column.  Inside the Changed files list, t
 id is the list's key.  Outside every section, the lines count from the top of the
 buffer."
   (let* ((id (or (get-text-property position 'code-reader-section-id)
-                 (and (code-reader-ui-in-changed-files-p position)
+                 (and (code-reader-ui-in-changed-section-p position)
                       code-reader-ui--changed-files-key)))
          (origin (or (and id (code-reader-ui--heading-of id)) (point-min))))
     (save-excursion
