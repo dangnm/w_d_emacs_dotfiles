@@ -136,6 +136,14 @@ Adds a line-by-line explanation to one lines group only: the highlighted section
 
 Only that group's pieces are explained, so one request is one model call for a section of up to 40 lines. The other sections keep their details. The result is a `result` event with `task: "explain_detail_section"`, with the same fields as `explain_detail`. If the explanation has no section with exactly that target, the request fails with `explanation_missing` and no model call is made.
 
+### `explain` with task `changed_files`
+
+Works out the files that the branch changed, compared with the repository's main branch, and stores them in the explanation as its `Changed files` group. No model is called.
+
+- `task`: `"changed_files"`. `explanation_key` is required, and `view` is as for `explain_detail`. `content` is sent empty and `target` is ignored, because the source is not read.
+
+The branch is compared with the main branch the way a pull request is: the committed changes since the branch left it, deleted files left out, paths relative to the project root. The main branch is the remote's default (`origin/HEAD`), else a local `main` or `master`. The result is a `result` event with `task: "changed_files"`, carrying `explanation_key`, `cache_path`, `document` and `sections`. If the explanation is not cached, the request fails with `explanation_missing`. If git cannot make the comparison, the result is still sent, without the group, and with a `changed_files` warning.
+
 ### `explain` with task `modify_diagram`
 
 Changes one diagram of an explanation, as the reader asks, and records the question in the
@@ -318,8 +326,12 @@ An explanation is one Org-mode document. It is the cache entry on disk, and the
   and `#+MODEL:` the model the request asked for (`default` when none). The client reads
   the file in the cache directly, and checks the model before showing it.
 - `* Summary` comes first, then one heading per section in file order:
-  `* Lines A–B · title`. Then `* Dependencies`, `* Data flow`, `* Notes` and
-  `* Warnings`, each present only when it has items.
+  `* Lines A–B · title`. Then `* Dependencies`, `* Data flow`, `* Changed files`, `* Notes` and
+  `* Warnings`, each present only when it has items. `* Changed files` is present once it has been
+  worked out, even with no items, and its drawer has `:BASE:`, the main branch's name. Each file is
+  `  - NAME`, its file name, with its full path from the project root nested under it as
+  `    - PATH`. An item with no path nested under it is the path itself, as an explanation written
+  before the names were shown has it.
 - Each heading has a property drawer. A section's drawer has `:KIND: section`,
   `:SECTION_ID:` and `:LINES: A-B`, plus `:REFRESHED:` after a section refresh.
 - A question about the section is a `** Question: ...` heading under its section, with `:KIND: question`

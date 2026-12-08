@@ -110,6 +110,37 @@ under the line's item by default.  Its answer is in an :ANSWER: drawer, indented
           "* Notes\n  :PROPERTIES:\n  :KIND: notes\n  :END:\n  - a note\n\n"
           "* Warnings\n  :PROPERTIES:\n  :KIND: warnings\n  :END:\n  - [context_truncated] context was cut\n\n"))
 
+(defun code-reader-test--with-changed-files (document files base)
+  "Return DOCUMENT with a Changed files group for FILES compared with BASE, before Notes.
+The group is written as the engine writes it."
+  (let ((group (concat (format "* Changed files · compared with %s\n  :PROPERTIES:\n  :KIND: changed_files\n  :BASE: %s\n  :END:\n"
+                               base base)
+                       (mapconcat (lambda (file)
+                                    (format "  - %s\n    - %s\n"
+                                            (file-name-nondirectory file) file))
+                                  files "")
+                       "\n"))
+        (at (string-match "^\\* Notes$" document)))
+    (concat (substring document 0 at) group (substring document at))))
+
+(defun code-reader-test--with-changed-file (project relative)
+  "Make PROJECT's file RELATIVE, with one line of text, and return its absolute name."
+  (let ((file (expand-file-name relative project)))
+    (make-directory (file-name-directory file) t)
+    (with-temp-file file (insert "(message \"changed\")\n"))
+    file))
+
+(defun code-reader-test--with-changed-files-in-pane (view files)
+  "Give VIEW a Changed files group for FILES, and draw the explanation again."
+  (setf (code-reader-view-document view)
+        (code-reader-test--with-changed-files (code-reader-view-document view) files "main"))
+  (code-reader-ui-render view))
+
+(defun code-reader-test--kill-file-buffer (file)
+  "Kill the buffer visiting FILE, if there is one."
+  (let ((buffer (find-buffer-visiting file)))
+    (when buffer (kill-buffer buffer))))
+
 (defun code-reader-test--with-followup (sections id question answer)
   "Return SECTIONS with QUESTION and ANSWER nested under the section with ID."
   (mapcar (lambda (section)
@@ -2953,6 +2984,194 @@ binds its own a there too.  The diagram has no text to select."
   (let ((buffer (generate-new-buffer " *cr-diagram-gone*")))
     (kill-buffer buffer)
     (should-not (code-reader-diagram--after-change buffer (list :answer "Done." :diagrams nil)))))
+
+;;; Changed files
+
+(ert-deftest code-reader-test-RET-on-a-changed-file-shows-it-in-the-source-pane ()
+  "RET on a file of the Changed files list shows that file in the source pane.
+It works on the file's name and on the full path nested under it.  The
+explanation stays on the file it explains."
+  (let* ((project (file-name-as-directory (make-temp-file "code-reader-project" t)))
+         (file (code-reader-test--with-changed-file project "lisp/changed.el")))
+    (unwind-protect
+        (code-reader-test--with-panes 200 code-reader-test--window-sections
+          (setf (code-reader-view-project-root view) project)
+          (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+          (dolist (line '("^  - changed\\.el$" "^    - lisp/changed\\.el$"))
+            (with-current-buffer (code-reader-view-explanation-buffer view)
+              (goto-char (point-min))
+              (re-search-forward line)
+              (code-reader-sync-jump-at-point))
+            (should (equal (buffer-file-name (window-buffer src-win)) file)))
+          (should (eq (window-buffer exp-win) (code-reader-view-explanation-buffer view))))
+      (code-reader-test--kill-file-buffer file)
+      (delete-directory project t))))
+
+(ert-deftest code-reader-test-an-earlier-changed-file-item-is-its-own-path ()
+  "A Changed files item with no path nested under it is the path itself, as an
+explanation written before the names were shown has it."
+  (with-temp-buffer
+    (code-reader-explanation-mode)
+    (let ((inhibit-read-only t))
+      (insert "* Changed files\n  :PROPERTIES:\n  :KIND: changed_files\n  :END:\n"
+              "  - lisp/old.el\n  - new.el\n    - lisp/other/new.el\n"))
+    (goto-char (point-min))
+    (re-search-forward "^  - lisp/old\\.el$")
+    (should (equal (code-reader-ui-changed-file-at-point) "lisp/old.el"))
+    (re-search-forward "^  - new\\.el$")
+    (should (equal (code-reader-ui-changed-file-at-point) "lisp/other/new.el"))))
+
+(ert-deftest code-reader-test-a-section-jump-after-a-changed-file-puts-the-explained-file-back ()
+  "After a changed file took the source pane, a jump to a section shows the explained file again."
+  (let* ((project (file-name-as-directory (make-temp-file "code-reader-project" t)))
+         (file (code-reader-test--with-changed-file project "lisp/changed.el")))
+    (unwind-protect
+        (code-reader-test--with-panes 200 code-reader-test--window-sections
+          (setf (code-reader-view-project-root view) project)
+          (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+          (code-reader-sync-show-file view "lisp/changed.el")
+          (should (equal (buffer-file-name (window-buffer src-win)) file))
+          (code-reader-sync-jump view "w-s2")
+          (should (eq (window-buffer src-win) source)))
+      (code-reader-test--kill-file-buffer file)
+      (delete-directory project t))))
+
+(ert-deftest code-reader-test-s-on-the-changed-files-list-works-it-out-again-and-asks-nothing ()
+  "s with point on the Changed files list sends one changed_files request, and no section is detailed."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (let ((sent nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                    ((symbol-function 'code-reader--send) (lambda (request) (setq sent request)))
+                    ((symbol-function 'y-or-n-p) (lambda (_prompt) (error "must not ask"))))
+            (with-current-buffer (code-reader-view-explanation-buffer view)
+              (goto-char (point-min))
+              (re-search-forward "^  - changed\\.el$")
+              (code-reader-explain-section-detail))
+            (should (equal (plist-get sent :task) "changed_files"))
+            (should (equal (plist-get sent :explanation_key) code-reader-test--key))
+            (should (= (length code-reader-session--changed-requests) 1))
+            (should-not code-reader-session--detail-requests))
+        (setq code-reader-session--changed-requests nil)))))
+
+(ert-deftest code-reader-test-a-changed-files-result-redraws-the-list ()
+  "The result of a changed_files refresh replaces the list in the explanation pane."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (push (cons "c-result" view) code-reader-session--changed-requests)
+    (code-reader-session-handle-event
+     (list :type "result" :id "c-result" :task "changed_files"
+           :explanation_key code-reader-test--key
+           :sections code-reader-test--window-sections
+           :document (code-reader-test--with-changed-files
+                      (code-reader-test--document code-reader-test--window-sections) '("lisp/new.el") "main")))
+    (should-not code-reader-session--changed-requests)
+    (with-current-buffer (code-reader-view-explanation-buffer view)
+      (should (string-match-p "^  - new\\.el$" (buffer-string)))
+      (should (string-match-p "^    - lisp/new\\.el$" (buffer-string)))
+      (should-not (string-match-p "lisp/changed\\.el" (buffer-string))))))
+
+(defun code-reader-test--changed-path-shown-p (view path)
+  "Return non-nil when the path nested under the Changed files item for PATH is shown."
+  (with-current-buffer (code-reader-view-explanation-buffer view)
+    (save-excursion
+      (goto-char (point-min))
+      (re-search-forward (format "^    - %s$" (regexp-quote path)))
+      (not (invisible-p (line-beginning-position))))))
+
+(defun code-reader-test--changed-group-shown-p (view)
+  "Return non-nil when the text under VIEW's Changed files heading is shown."
+  (with-current-buffer (code-reader-view-explanation-buffer view)
+    (save-excursion
+      (goto-char (code-reader-ui--changed-files-heading))
+      (code-reader-ui--body-shown-p))))
+
+(defun code-reader-test--open-changed-item (view name)
+  "Open the Changed files item NAME in VIEW's explanation with TAB, as the reader does.
+TAB runs in the explanation window, which is where the reader's point is."
+  (let ((window (code-reader-ui-explanation-window view)))
+    (with-selected-window window
+      (goto-char (point-min))
+      (re-search-forward (format "^  - %s$" (regexp-quote name)))
+      (code-reader-explanation-tab))))
+
+(ert-deftest code-reader-test-a-new-changed-files-list-is-shown-with-its-files-folded ()
+  "A Changed files list that is added is shown, and each file's path is folded under its name."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (should (code-reader-test--changed-group-shown-p view))
+    (should-not (code-reader-test--changed-path-shown-p view "lisp/changed.el"))))
+
+(ert-deftest code-reader-test-TAB-on-a-changed-file-opens-its-path ()
+  "TAB on a file of the Changed files list shows the path folded under it."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (code-reader-test--open-changed-item view "changed.el")
+    (should (code-reader-test--changed-path-shown-p view "lisp/changed.el"))))
+
+(ert-deftest code-reader-test-a-plain-redraw-keeps-an-opened-changed-file-open ()
+  "A redraw that does not work the list out again keeps a path that TAB opened."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (code-reader-test--open-changed-item view "changed.el")
+    (code-reader-ui-render view t)
+    (should (code-reader-test--changed-group-shown-p view))
+    (should (code-reader-test--changed-path-shown-p view "lisp/changed.el"))))
+
+(ert-deftest code-reader-test-a-changed-files-list-worked-out-again-folds-every-path ()
+  "When the Changed files list is worked out again, every path folds again, even one TAB
+opened.  The list stays shown, and a cursor on a file's name stays on that name."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (code-reader-test--open-changed-item view "changed.el")
+    (with-current-buffer (code-reader-view-explanation-buffer view)
+      (goto-char (point-min))
+      (re-search-forward "^  - changed\\.el$")
+      (set-window-point exp-win (point)))
+    (push (cons "c-fold" view) code-reader-session--changed-requests)
+    (code-reader-session-handle-event
+     (list :type "result" :id "c-fold" :task "changed_files"
+           :explanation_key code-reader-test--key
+           :sections code-reader-test--window-sections
+           :document (code-reader-test--with-changed-files
+                      (code-reader-test--document code-reader-test--window-sections)
+                      '("lisp/changed.el") "main")))
+    (should (code-reader-test--changed-group-shown-p view))
+    (should-not (code-reader-test--changed-path-shown-p view "lisp/changed.el"))
+    (with-current-buffer (window-buffer exp-win)
+      (should (equal (save-excursion
+                       (goto-char (window-point exp-win))
+                       (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
+                     "  - changed.el")))))
+
+(ert-deftest code-reader-test-s-on-an-open-changed-files-list-folds-it-through-its-request ()
+  "s on an open file of the Changed files list folds every path again when the result
+for the request it sent comes back.  The result carries the request's own id, as the
+engine sends it."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-test--with-changed-files-in-pane view '("lisp/changed.el"))
+    (code-reader-test--open-changed-item view "changed.el")
+    (let ((sent nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                    ((symbol-function 'code-reader--send) (lambda (request) (setq sent request)))
+                    ((symbol-function 'y-or-n-p) (lambda (_prompt) (error "must not ask"))))
+            (with-current-buffer (code-reader-view-explanation-buffer view)
+              (goto-char (point-min))
+              (re-search-forward "^  - changed\\.el$")
+              (set-window-point exp-win (point))
+              (code-reader-explain-section-detail))
+            (should (equal (plist-get sent :task) "changed_files"))
+            (code-reader-session-handle-event
+             (list :type "result" :id (plist-get sent :id) :task "changed_files"
+                   :explanation_key code-reader-test--key
+                   :sections code-reader-test--window-sections
+                   :document (code-reader-test--with-changed-files
+                              (code-reader-test--document code-reader-test--window-sections)
+                              '("lisp/changed.el") "main")))
+            (should (code-reader-test--changed-group-shown-p view))
+            (should-not (code-reader-test--changed-path-shown-p view "lisp/changed.el")))
+        (setq code-reader-session--changed-requests nil)))))
 
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

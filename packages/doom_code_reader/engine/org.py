@@ -61,9 +61,13 @@ QUESTION_KIND = "question"
 # The line-by-line explanation of a section: a subsection, shown before its questions.
 DETAIL_KIND = "detail"
 DETAIL_TITLE = "Detail explanation"
-# Group headings, in the order they are shown. Each holds a list of strings,
-# except "warnings", which holds code and message pairs.
-LIST_GROUPS = (("dependencies", "Dependencies"), ("data_flow", "Data flow"), ("notes", "Notes"))
+# Group headings, in the order they are shown. Each holds a list of strings, except "warnings",
+# which holds code and message pairs, and "changed_files", which is absent (None) until it is
+# worked out, and is then a list that may be empty (see engine/changed_files.py).
+CHANGED_FILES_KIND = "changed_files"
+CHANGED_FILES_TITLE = "Changed files"
+LIST_GROUPS = (("dependencies", "Dependencies"), ("data_flow", "Data flow"),
+               (CHANGED_FILES_KIND, CHANGED_FILES_TITLE), ("notes", "Notes"))
 WARNINGS_KIND = "warnings"
 WARNINGS_TITLE = "Warnings"
 
@@ -150,6 +154,10 @@ class Document:
     dependencies: list[str] = field(default_factory=list)
     data_flow: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # The files the branch changed, compared with its main branch, and that branch's name. None
+    # when the list is not in the explanation. It comes from git, not from Claude.
+    changed_files: list[str] | None = None
+    changed_base: str = ""
     # Each warning is a dict with "code", "message" and "section_id" (always None here).
     warnings: list[dict[str, Any]] = field(default_factory=list)
 
@@ -242,6 +250,25 @@ def _render_section(section: Section) -> list[str]:
     return lines
 
 
+def _render_changed_files(doc: Document) -> list[str]:
+    """The changed files group. It is written when the list is there, even when it is empty, so
+    that a branch with no changes still shows what it was compared with."""
+    if doc.changed_files is None:
+        return []
+    base = _one_line(doc.changed_base)
+    heading = f"* {CHANGED_FILES_TITLE}" + (f" · compared with {base}" if base else "")
+    props = [("KIND", CHANGED_FILES_KIND)] + ([("BASE", base)] if base else [])
+    # Each file shows its name, and its full path is the item nested under the name. A path keeps
+    # its spaces exactly, because the reader opens the file by that name. Only line breaks, which
+    # a path cannot show in one line, are replaced.
+    lines = [heading, *_drawer(props)]
+    for path in doc.changed_files:
+        path = str(path).replace("\r", " ").replace("\n", " ")
+        lines.append(f"{INDENT}- {path.rsplit('/', 1)[-1]}")
+        lines.append(f"{INDENT * 2}- {path}")
+    return [*lines, ""]
+
+
 def render(doc: Document) -> str:
     """Return the Org text of ``doc``. Empty groups are left out."""
     out: list[str] = [f"#+TITLE: {_one_line(doc.file) or 'Explanation'}"]
@@ -257,6 +284,9 @@ def render(doc: Document) -> str:
     for section in doc.sections:
         out += _render_section(section)
     for attr, title in LIST_GROUPS:
+        if attr == CHANGED_FILES_KIND:
+            out += _render_changed_files(doc)
+            continue
         items = getattr(doc, attr)
         if items:
             out += [f"* {title}", *_drawer([("KIND", attr)]),
@@ -342,6 +372,29 @@ def _items(lines: list[str]) -> list[str]:
         if stripped.startswith("- ") and stripped[2:].strip():
             items.append(stripped[2:].strip())
     return items
+
+
+def _changed_paths(lines: list[str]) -> list[str]:
+    """The full paths of a Changed files group. Each file is `  - NAME`, and its full path is the
+    item nested under it, `    - PATH`. An item with nothing nested under it is the path itself,
+    as an explanation written before the names were shown."""
+    paths: list[str] = []
+    name: str | None = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("- ") or not stripped[2:].strip():
+            continue
+        text = stripped[2:].strip()
+        if line.startswith(INDENT * 2) and name is not None:
+            paths.append(text)
+            name = None
+        else:
+            if name is not None:
+                paths.append(name)
+            name = text
+    if name is not None:
+        paths.append(name)
+    return paths
 
 
 def _parse_detail(body: list[str]) -> tuple[list[DetailLine], list[Question]]:
@@ -456,6 +509,9 @@ def parse(text: str) -> Document:
                 doc.sections.append(section)
             elif kind == WARNINGS_KIND:
                 doc.warnings = [_parse_warning(item) for item in _items(body)]
+            elif kind == CHANGED_FILES_KIND:
+                doc.changed_files = _changed_paths(body)
+                doc.changed_base = props.get("BASE", "")
             elif kind in {attr for attr, _ in LIST_GROUPS}:
                 setattr(doc, kind, _items(body))
             else:

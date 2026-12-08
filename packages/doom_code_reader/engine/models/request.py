@@ -22,7 +22,10 @@ from engine.config import (
 
 ALLOWED_TASKS = ("explain_file", "explain_block", "explain_function", "follow_up", "explain_section",
                  "delete_question", "explain_detail", "explain_detail_section", "follow_up_line",
-                 "modify_diagram")
+                 "modify_diagram", "changed_files")
+# Work out the files the branch changed again, from git, and store them in the explanation. No
+# model call. The source is not read, so the request's content may be empty.
+CHANGED_FILES_TASK = "changed_files"
 DELETE_QUESTION_TASK = "delete_question"  # remove one question from an explanation; no model call
 FOLLOW_UP_TASK = "follow_up"
 # A question about one line of the target section, written under that line's detail entry.
@@ -43,7 +46,7 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,127}$")
 _EXPLANATION_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 # Tasks that change an explanation that already exists, so they need its key.
 _KEY_TASKS = (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK, SECTION_TASK, DELETE_QUESTION_TASK, DETAIL_TASK,
-              DETAIL_SECTION_TASK, MODIFY_DIAGRAM_TASK)
+              DETAIL_SECTION_TASK, MODIFY_DIAGRAM_TASK, CHANGED_FILES_TASK)
 
 
 class BadRequest(Exception):
@@ -167,6 +170,8 @@ def parse_explain(msg: dict) -> ExplainRequest:
                     "explain a block or function instead",
                     details={"reason": "file_too_large", "chars": len(content), "limit": MAX_FILE_CHARS},
                 )
+            target = Target(start_line=1, end_line=total_lines)
+        elif task == CHANGED_FILES_TASK:
             target = Target(start_line=1, end_line=total_lines)
         else:
             target = parse_target(msg.get("target"), total_lines)

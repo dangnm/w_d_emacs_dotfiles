@@ -1306,5 +1306,135 @@ class SubprocessEngineTests(unittest.TestCase):
                     proc.wait()
 
 
+def _git_in(root: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+class ChangedFilesPipelineTests(PipelineCase):
+    """The Changed files list through the orchestrator: a whole-file detail adds it, s works it out again."""
+
+    def _start_feature_branch(self) -> None:
+        """Make the project a repository with main, and a feature branch that changes the source."""
+        _git_in(self.project, "init", "-q", "-b", "main")
+        _git_in(self.project, "add", "-A")
+        _git_in(self.project, "commit", "-q", "-m", "base")
+        _git_in(self.project, "checkout", "-q", "-b", "feature")
+        self.source.write_text(self.source.read_text(encoding="utf-8") + "\n;; changed\n", encoding="utf-8")
+        _git_in(self.project, "commit", "-q", "-am", "change the source")
+
+    def _commit_new_file(self, name: str) -> None:
+        (self.project / name).write_text("new\n", encoding="utf-8")
+        _git_in(self.project, "add", "-A")
+        _git_in(self.project, "commit", "-q", "-m", f"add {name}")
+
+    async def _explain(self, orchestrator, request_id: str = "g-1", **overrides) -> dict:
+        emit = Collector()
+        await orchestrator.handle_explain(explain_message(self.project, self.source, request_id=request_id,
+                                                          **overrides), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        return emit.of_type("result")[0]
+
+    async def _send(self, orchestrator, explained: dict, *, task: str, request_id: str,
+                    content: str | None = None) -> Collector:
+        emit = Collector()
+        await orchestrator.handle_explain(
+            explain_message(self.project, self.source, task=task, request_id=request_id,
+                            view=f"view-{request_id}", explanation_key=explained["explanation_key"],
+                            content=content, target=(1, 1)),
+            emit, "o")
+        return emit
+
+    async def test_a_whole_file_detail_works_out_the_changed_files_when_there_is_no_list(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            self.assertIsNone(parse_document(explained["document"]).changed_files)
+            emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        doc = parse_document(result["document"])
+        self.assertEqual(doc.changed_files, ["lisp/sample.el"])
+        self.assertEqual(doc.changed_base, "main")
+        stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_files, ["lisp/sample.el"])
+
+    async def test_a_whole_file_detail_keeps_a_list_that_is_already_there(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+            self._commit_new_file("extra.txt")
+            emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-2")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        doc = parse_document(emit.of_type("result")[0]["document"])
+        self.assertEqual(doc.changed_files, ["lisp/sample.el"])
+
+    async def test_s_on_the_list_works_it_out_again_and_asks_claude_nothing(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+            self._commit_new_file("extra.txt")
+            calls_before = len(self._calls())
+            emit = await self._send(orchestrator, explained, task="changed_files", request_id="c-1", content="")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(len(self._calls()), calls_before)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "changed_files")
+        self.assertEqual(parse_document(result["document"]).changed_files, ["extra.txt", "lisp/sample.el"])
+        stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored.changed_files, ["extra.txt", "lisp/sample.el"])
+
+    async def test_a_full_refresh_keeps_the_changed_files(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+            refreshed = await self._explain(orchestrator, request_id="g-2", use_cache=False)
+        self.assertEqual(parse_document(refreshed["document"]).changed_files, ["lisp/sample.el"])
+
+    async def test_without_git_the_list_is_left_out_and_one_warning_says_why(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+            emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-2")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        doc = parse_document(emit.of_type("result")[0]["document"])
+        self.assertIsNone(doc.changed_files)
+        self.assertEqual([entry["code"] for entry in doc.warnings if entry["code"] == "changed_files"],
+                         ["changed_files"])
+
+    async def test_a_branch_with_no_changes_shows_an_empty_list(self) -> None:
+        _git_in(self.project, "init", "-q", "-b", "main")
+        _git_in(self.project, "add", "-A")
+        _git_in(self.project, "commit", "-q", "-m", "base")
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(parse_document(result["document"]).changed_files, [])
+        self.assertIn("* Changed files · compared with main", result["document"])
+
+    async def test_the_list_needs_the_explanation_on_disk(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            calls_before = len(self._calls())
+            emit = Collector()
+            await orchestrator.handle_explain(
+                explain_message(self.project, self.source, task="changed_files", request_id="c-1",
+                                content="", explanation_key="b" * 64),
+                emit, "o")
+        self.assertEqual(emit.of_type("error")[0]["code"], "explanation_missing")
+        self.assertEqual(len(self._calls()), calls_before)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ from engine import protocol
 from engine.cache import ExplanationCache, make_key
 from datetime import datetime, timezone
 
+from engine.changed_files import ChangedFiles, changed_files as branch_changed_files
 from engine.claude.cli import build_argv, build_env, dump_schema, locate_claude, run_claude
 from engine.claude.session import SessionRef, SessionStore
 from engine.config import DETAIL_CHUNK_LINES, DETAIL_CONCURRENCY, ENGINE_VERSION, PROGRESS_INTERVAL_S, EngineConfig
@@ -37,6 +38,7 @@ from engine.diagrams import (
 )
 from engine.context.collector import ContextPackage, collect_context, split_lines
 from engine.models.request import (
+    CHANGED_FILES_TASK,
     DELETE_QUESTION_TASK,
     DETAIL_SECTION_TASK,
     DETAIL_TASK,
@@ -75,6 +77,8 @@ CONTEXT_VERSION = 1
 _MAX_ATTEMPTS = 3
 # A code link is checked by reading its file. A larger file is not read, so its links are dropped.
 MAX_LINK_FILE_BYTES = 2_000_000
+# The warning kept while the changed files cannot be listed, so that only one is ever there.
+CHANGED_FILES_WARNING = "changed_files"
 
 
 class EngineError(Exception):
@@ -209,6 +213,9 @@ class Orchestrator:
         if req.task in (DETAIL_TASK, DETAIL_SECTION_TASK):
             await self._run_detail(req, emit)
             return
+        if req.task == CHANGED_FILES_TASK:
+            await self._run_changed_files(req, emit)
+            return
         started = time.monotonic()
         await emit(protocol.progress(req.id, "building_context", 0, 0))
         ctx = collect_context(req)
@@ -287,6 +294,7 @@ class Orchestrator:
         if previous is not None:
             _carry_questions(previous[2], doc, split_lines(req.content))
             _carry_details(previous[2], doc, split_lines(req.content))
+            _carry_changed_files(previous[2], doc)
         text = render_document(doc)
         path = self._cache.location(str(req.project_root), req.file_relpath,
                                     _scope(req), req.explain_language, key)
@@ -632,12 +640,18 @@ class Orchestrator:
 
         self._registry.set_phase(req.id, "validating")
         await emit(protocol.progress(req.id, "validating", _elapsed(started), sum(chars.values()), steps=steps()))
+        # A whole-file detail works out the changed files when the explanation has no list yet. Git
+        # runs before the file is read again, because it is a wait too.
+        add_changed = req.task == DETAIL_TASK and doc.changed_files is None
+        found = await asyncio.to_thread(branch_changed_files, req.project_root) if add_changed else None
         # The file is read again here, so a question or a refresh made meanwhile is kept.
         fresh = self._load(req, req.explanation_key or "")
         if fresh is None:
             raise EngineError("explanation_missing",
                               "this explanation was cleared while it was explained; press g to explain the file again")
         path, _text, current = fresh
+        if add_changed and current.changed_files is None:
+            _set_changed_files(current, found)
         by_group: dict[tuple[int, int], list[DetailLine]] = {}
         for piece, (entries, _call) in zip(pieces, outcomes):
             by_group.setdefault((piece.group_start, piece.group_end), []).extend(entries)
@@ -652,6 +666,24 @@ class Orchestrator:
         await emit(self._detail_message(req, path, text, current,
                                         cost_usd=sum(costs) if costs else None,
                                         duration_ms=_elapsed(started)))
+
+    async def _run_changed_files(self, req: ExplainRequest, emit: Emit) -> None:
+        """Work out the changed files again, from git, and store them in the saved explanation.
+
+        No model is called. The list is replaced even when it is there already, which is how the
+        reader refreshes it.
+        """
+        found = await asyncio.to_thread(branch_changed_files, req.project_root)
+        # Read again after git ran, so a question asked meanwhile is kept.
+        stored = self._load(req, req.explanation_key or "")
+        if stored is None:
+            raise EngineError("explanation_missing",
+                              "this explanation is no longer cached; press g to explain the file again")
+        path, _text, doc = stored
+        _set_changed_files(doc, found)
+        text = render_document(doc)
+        self._cache.put(path, text)
+        await emit(self._detail_message(req, path, text, doc, cost_usd=None, duration_ms=0))
 
     def _detail_message(self, req: ExplainRequest, path: Path, text: str, doc: Document, *,
                         cost_usd: float | None, duration_ms: int) -> dict[str, Any]:
@@ -910,6 +942,32 @@ class Orchestrator:
             "cost_usd": cost_usd,
             "duration_ms": duration_ms,
         }
+
+
+def _set_changed_files(doc: Document, found: ChangedFiles | None) -> None:
+    """Put the changed files that git found into DOC.
+
+    When git could not compare the branch, the list is left out and a warning says why, so
+    the reader is not left wondering where it went. Only one such warning is kept.
+    """
+    doc.warnings = [entry for entry in doc.warnings if entry.get("code") != CHANGED_FILES_WARNING]
+    if found is None:
+        doc.changed_files = None
+        doc.changed_base = ""
+        doc.warnings.append({
+            "code": CHANGED_FILES_WARNING,
+            "message": "the changed files are not listed: git could not compare this branch with the main branch",
+            "section_id": None,
+        })
+        return
+    doc.changed_files = found.files
+    doc.changed_base = found.base
+
+
+def _carry_changed_files(previous: Document, doc: Document) -> None:
+    """A full refresh keeps the changed files: they come from git, not from the model."""
+    doc.changed_files = previous.changed_files
+    doc.changed_base = previous.changed_base
 
 
 def _section_linking(doc: Document, file_name: str) -> Section | None:

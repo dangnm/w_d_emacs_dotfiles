@@ -243,11 +243,13 @@ cancels it."
   "Explain the highlighted section in detail, line by line.
 Only that section's lines are asked about, and the rest of the explanation is kept.
 It starts without a question, because it is only one section's worth of calls.  `c'
-cancels it."
+cancels it.  With point on the Changed files list, it works that list out
+again from git, and asks Claude nothing."
   (interactive)
-  (let* ((view (code-reader-commands--existing-view))
-         (section (code-reader-session-highlighted-section view)))
-    (code-reader-session-explain-detail view section)))
+  (let ((view (code-reader-commands--existing-view)))
+    (if (code-reader-ui-in-changed-files-p)
+        (code-reader-session-refresh-changed-files view)
+      (code-reader-session-explain-detail view (code-reader-session-highlighted-section view)))))
 
 (defun code-reader-copy-cache-path ()
   "Show the cache file of the explanation on screen, and copy its path.

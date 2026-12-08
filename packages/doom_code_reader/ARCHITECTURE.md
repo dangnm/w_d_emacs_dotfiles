@@ -76,7 +76,8 @@ The cache directory is the shared state. Emacs may read it without the engine. O
 | `org.py` | The document format. `render()` is the only writer, `parse()` the only reader. Body text is indented, so model text cannot start a heading. |
 | `cache.py` | `ExplanationCache`: folder layout, `locate()` by key prefix then full-key check, atomic `put()`, `count()`, `clear()`. Also writes and removes diagram files beside the documents. |
 | `diagrams.py` | Mermaid diagrams in answers (§18): checks the source, makes the file name, writes the Org link line, checks the code links against the element names, writes the `%% jump` lines. Claude returns the source; the engine stores it. |
-| `orchestrator.py` | Pipeline for `explain`, `follow_up`, `explain_section`, `delete_question`. Carries questions over on full regeneration. Builds result messages. |
+| `changed_files.py` | The Changed files list: the main branch's name, and the files the current branch changed since it left it (`git diff --diff-filter=d main...HEAD`, run in the project folder). Git makes it, not Claude. |
+| `orchestrator.py` | Pipeline for `explain`, `follow_up`, `explain_section`, `delete_question`, and `changed_files`. Carries questions and the changed files over on full regeneration. Builds result messages. |
 
 ### 4.2 Emacs frontend (`doom/code-reader/`)
 
@@ -140,6 +141,7 @@ Rules:
 - Questions about a section are `**` headings nested under it. A question about one line is indented text under that line's detail item, with its answer in an `:ANSWER:` drawer that TAB can fold. It is not a heading, so folding it never hides the items after it. Their identity is `:CREATED:`, a microsecond timestamp.
 - Section ids are `<snapshot hash, 8 chars>-s<n>`. They are stable for the life of the document.
 - Body text is indented by two spaces. Model text therefore cannot create a heading, a drawer or a keyword.
+- `* Changed files` sits between `Data flow` and `Notes`. It is absent (`None`) until a whole-file detail (`D`) or a `changed_files` request works it out, and it is then a list that may be empty. Its `:BASE:` drawer property names the main branch. Each file is an item with its file name, and the full path nested under it. `g` carries it over, because git makes it and not the model.
 - Both sides read the format. The engine uses `org.py`. Emacs reads the same properties in `code-reader-cache.el`, with a small reader for headings and `:SECTION_ID:`.
 
 ## 6. Storage
@@ -281,9 +283,9 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 
 ## 12. Testing
 
-- **Python** (216 tests): unit tests for parsing, validation, the Org round trip, the cache, diagrams and the CLI's argv (including `--add-dir`); pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. Sibling folders: the CLI argv gets `--add-dir` with the project's folder, a link into a sibling project holds while one elsewhere does not, and a project in the home folder reads nothing extra. Pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. The diagram pipeline tests cover storage, naming, the three-diagram limit, deletion, refresh, regeneration, clearing, and rollback when an answer cannot be stored.
+- **Python** (237 tests): unit tests for parsing, validation, the Org round trip, the cache, diagrams and the CLI's argv (including `--add-dir`); the Changed files list, with real git repositories in temporary folders (the main branch, uncommitted edits, a folder inside a repository, the remote's default branch, no main branch); the pipeline for the list (added by `D`, kept by `D` and `g`, worked out again by `s` without a model call, left out with a warning outside git); pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. Sibling folders: the CLI argv gets `--add-dir` with the project's folder, a link into a sibling project holds while one elsewhere does not, and a project in the home folder reads nothing extra. Pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. The diagram pipeline tests cover storage, naming, the three-diagram limit, deletion, refresh, regeneration, clearing, and rollback when an answer cannot be stored.
   `python3 -m unittest discover -s tests -t . -p 'test_*.py'`
-- **ERT** (159 tests, batch; two are skipped unless evil is on the load path: the evil-snipe test and the `a` test in §8.11; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
+- **ERT** (163 tests, batch; two are skipped unless evil is on the load path: the evil-snipe test and the `a` test in §8.11; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
   `emacs -Q --batch -L doom/code-reader -L tests/elisp -l tests/elisp/code-reader-test.el -f ert-run-tests-batch-and-exit`
 - **Real CLI** (manual, not in CI): a 77-line file took 23 s and about 1.8 cents. A follow-up question took about 8 s.
 
@@ -413,7 +415,7 @@ only writer; the picture is drawn once per source.
 
 **Clicks.** A click on a part opens its code (§8.9). The engine checks each code link before it is written (§18 flow): the file must be in the project, the element must be in the Mermaid source, and the symbol must be on the line. A link that fails is dropped, and the rest of the diagram keeps its links. Cross-file jumps open the other file in the left window, and the explanation stays for the diagram's own file.
 
-**Status.** The Python tests (216) pass. The ERT tests pass with evil on the load path (158 passing, one skipped for evil-snipe); without evil, 157 pass and two are skipped. The
+**Status.** The Python tests (237) pass. The ERT tests pass with evil on the load path (162 passing, one skipped for evil-snipe); without evil, 161 pass and two are skipped. The
 real `mmdc` has not been run for this feature yet, so the render step is covered only by the
 fake CLI. Items 10 and 11 of §14 are the checks on the author's Mac, and the look of the
 picture on screen is not tested.
