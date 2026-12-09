@@ -25,7 +25,7 @@ ERROR_CODES = (
     "unknown_provider",
     "api_key_missing",
     "litellm_not_configured",
-    "api_sdk_missing",
+    "bad_schema",
     "api_auth_failed",
     "api_rate_limited",
     "api_unavailable",

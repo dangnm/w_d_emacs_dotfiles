@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +10,6 @@ from typing import Any
 
 from engine.api.types import INVALID_ARGUMENTS, ApiError, Limits, ToolCall, ToolReply, Turn, Usage
 
-HAVE_JSONSCHEMA = importlib.util.find_spec("jsonschema") is not None
 SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {"answer": {"type": "string"}},
@@ -47,7 +45,6 @@ def _turn(*calls: ToolCall, text: str = "", tokens: int = 10, truncated: bool = 
     return Turn(text=text, calls=list(calls), usage=Usage(tokens, 0), truncated=truncated)
 
 
-@unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
 class LoopTests(unittest.TestCase):
     def setUp(self) -> None:
         from engine.api.loop import run_loop
@@ -147,7 +144,6 @@ class LoopTests(unittest.TestCase):
         self.assertTrue(replies[0].is_error)
 
 
-@unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
 class ProgressTests(unittest.TestCase):
     def test_progress_reports_the_characters_read_and_the_steps_taken(self) -> None:
         from engine.api.loop import run_loop
@@ -169,13 +165,12 @@ class ProgressTests(unittest.TestCase):
 
 
 class ValidatorTests(unittest.TestCase):
-    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
     def test_the_first_problem_names_the_field(self) -> None:
-        from jsonschema import Draft202012Validator
+        from engine.api.schema import Validator
 
         from engine.api.loop import first_error
 
-        validator = Draft202012Validator(SCHEMA)
+        validator = Validator(SCHEMA)
         self.assertIsNone(first_error(validator, {"answer": "x"}))
         self.assertIn("answer", first_error(validator, {"answer": 3}) or "")
         self.assertIn("answer", first_error(validator, {}) or "")

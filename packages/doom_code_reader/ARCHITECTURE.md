@@ -62,8 +62,8 @@ The cache directory is the shared state. Emacs may read it without the engine. O
 ### 4.1 Engine (Python; standard library only for the CLI backend)
 
 The Claude CLI backend uses only the standard library. The model API backend
-(`engine/api/`, README "Model APIs and Android") needs one provider SDK and
-`jsonschema`, and is for devices where the CLI does not run. Both answer through
+(`engine/api/`, README "Model APIs and Android") calls the providers over HTTPS with
+the standard library, and is for devices where the CLI does not run. Both answer through
 the same seam, `Orchestrator._call_model`, and return the same structured result.
 The API backend has its own read-only tools (Read, Grep, Glob) with the same folder
 rules, a loop that ends only on an answer that matches the task schema, and limits

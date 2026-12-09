@@ -7,15 +7,8 @@ name = "doom-code-reader-engine"
 version = "0.1.0"
 description = "AI-assisted code reader engine for Doom Emacs, backed by the Claude Code CLI or a model API"
 requires-python = ">=3.10"
+# No third-party packages: the model APIs are called over HTTPS with the standard library (engine/api/http.py).
 dependencies = []
-
-# The API backend (engine/api). Install only the SDK for the provider you use, for example on a tablet:
-#   pip install "doom-code-reader-engine[anthropic]"
-[project.optional-dependencies]
-anthropic = ["anthropic>=2.18", "jsonschema>=4.26"]
-openai = ["openai>=3.66", "jsonschema>=4.26"]
-gemini = ["google-genai>=3.8", "jsonschema>=4.26"]
-api = ["anthropic>=2.18", "openai>=3.66", "google-genai>=3.8", "jsonschema>=4.26"]
 
 [project.scripts]
 doom-code-reader-engine = "engine.main:main"

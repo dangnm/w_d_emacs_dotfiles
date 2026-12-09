@@ -1134,12 +1134,8 @@ class Orchestrator:
             route = api_route.resolve(model or "", os.environ)
         except ApiError as exc:
             raise EngineError(exc.code, exc.message, retryable=exc.retryable) from exc
-        # Imported here: the API backend needs jsonschema, and a CLI-only install does not have it.
-        try:
-            from engine.api.call import run_task
-        except ImportError as exc:
-            raise EngineError("api_sdk_missing", "the API backend needs jsonschema: pip install jsonschema",
-                              retryable=False) from exc
+        # Imported here, so that the Claude CLI path does not load the API backend.
+        from engine.api.call import run_task
         folders = _reading_folders(req.project_root)
         started = time.monotonic()
         try:

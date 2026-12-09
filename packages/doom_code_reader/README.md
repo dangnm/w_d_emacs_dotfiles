@@ -40,8 +40,8 @@ Status: **Phase 1 (MVP)**. See [Roadmap](#roadmap).
 ## Requirements
 
 - macOS or Linux, GNU Emacs 29+ (developed on 29.4), Doom Emacs.
-- Python 3.10+. The CLI backend uses no third-party packages. The model API
-  backend needs one provider SDK and `jsonschema`, see [Model APIs and Android](#model-apis-and-android).
+- Python 3.10+. Neither backend uses third-party packages: the model API
+  backend calls the providers over HTTPS with the standard library, see [Model APIs and Android](#model-apis-and-android).
 - Either the Claude Code CLI (developed on 2.1.330), with a Claude login
   (`claude` run once interactively) or an API key. The engine checks the flags
   it needs at startup and reports any that are missing. Or a model API key, for
@@ -98,8 +98,8 @@ model name chooses the provider and the key:
 | `litellm/openai/gpt-6.1-sol` | LiteLLM proxy | `LITELLM_API_KEY` at `LITELLM_BASE_URL` |
 | `litellm/gemini/gemini-3.1-flash-lite` | LiteLLM proxy, which calls Gemini | `LITELLM_API_KEY` at `LITELLM_BASE_URL` |
 
-Gemini works both ways. `gemini/…` calls Google directly, with the Google SDK
-and `DOOM_CODE_READER_MODEL_KEY`. `litellm/gemini/…` calls it through the proxy,
+Gemini works both ways. `gemini/…` calls Google directly, with
+`DOOM_CODE_READER_MODEL_KEY`. `litellm/gemini/…` calls it through the proxy,
 like any other model. The proxy name is the one the company scripts use, such as
 `gemini/gemini-2.5-flash`, so `litellm/gemini/gemini-3.1-flash-lite` sends
 `gemini/gemini-3.1-flash-lite` to the proxy.
@@ -121,26 +121,22 @@ Keys are read only from these variables. A provider key is never sent to a
 LiteLLM proxy, and the LiteLLM key is never sent to a provider. Keys are not read
 from project files, and the engine never prints them.
 
-Install the SDK for the provider you use. One is enough:
+The model API backend needs no packages: it calls each provider's HTTPS API with
+the Python standard library. Nothing is installed with `pip`.
+
+On Android, the app ships Python and its library (`libpython.so` and
+`python-stdlib.zip`), so no Termux is needed. Put the settings in `~/.env` inside
+Emacs (the file is `files/.env` in the app's data folder, and Emacs's HOME is
+that folder). Only `DOOM_CODE_READER_*` and `LITELLM_*` names are read, in the
+form `NAME=value`, one per line:
 
 ```sh
-pip install anthropic jsonschema      # Anthropic
-pip install openai jsonschema         # OpenAI, and LiteLLM
-pip install google-genai jsonschema   # Gemini
+DOOM_CODE_READER_MODEL=anthropic/claude-opus-4-6
+DOOM_CODE_READER_MODEL_KEY=...      # your key
 ```
 
-On Android, use Termux, with Emacs and the engine both inside it (the engine
-listens on a Unix socket that only Termux programs can reach):
-
-```sh
-pkg install python emacs git
-pip install anthropic jsonschema
-export DOOM_CODE_READER_MODEL=anthropic/claude-opus-4-6
-export DOOM_CODE_READER_MODEL_KEY=...      # your key; keep it out of shared files
-```
-
-To read folders on shared storage, run `termux-setup-storage` once, and list
-them in `DOOM_CODE_READER_FOLDERS`. This path is not yet tested on a device.
+The app reads the file when it starts, so restart the app after a change. This
+path is not yet tested on a device.
 
 What a model API answer can do, and what it cannot:
 
@@ -472,7 +468,6 @@ Run from this directory:
 ```sh
 # Engine: 347 tests, including real-socket and subprocess end-to-end tests.
 # They use tests/fixtures/fake_claude.py and a local proxy, so no API calls are made.
-# The model API tests need the SDKs and jsonschema, and are skipped without them.
 python3 -m unittest discover -s tests -t . -p 'test_*.py'
 
 # Emacs Lisp: ERT tests (batch mode).
@@ -511,8 +506,6 @@ PROTOCOL.md        wire contract between Emacs and the engine
   or use a model with a provider in front of it (see [Model APIs and Android](#model-apis-and-android)).
 - **"set DOOM_CODE_READER_MODEL_KEY"** (or `LITELLM_API_KEY`): the key for the
   model's provider is not in the environment the engine started with.
-- **"the anthropic package is not installed"** (or openai, google-genai, jsonschema):
-  install it with `pip install`, as shown in the model APIs section.
 - **"the question used more than … tokens"**: ask a narrower question, or point
   the reader at fewer folders.
 - **"Credit balance is too low"**: the API key in your environment is out of

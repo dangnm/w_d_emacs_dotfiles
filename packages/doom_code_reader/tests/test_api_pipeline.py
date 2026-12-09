@@ -62,8 +62,6 @@ class _AnswerHandler(BaseHTTPRequestHandler):
         return
 
 
-@unittest.skipUnless(importlib.util.find_spec("openai") and importlib.util.find_spec("jsonschema"),
-                     "openai or jsonschema is not installed")
 class ApiPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

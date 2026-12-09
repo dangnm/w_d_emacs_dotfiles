@@ -1,4 +1,4 @@
-"""OpenAI's Chat Completions API, with the official ``openai`` SDK.
+"""OpenAI's Chat Completions API, over HTTPS (no SDK).
 
 A LiteLLM proxy speaks the same API, so it uses this adapter too, with its own address and key.
 """
@@ -9,14 +9,14 @@ import json
 import logging
 from typing import Any
 
-from openai import AsyncOpenAI
-
 from engine.api.adapters import map_error, per_call_timeout, rejects_parameter
+from engine.api.http import HttpError, post_json
 from engine.api.route import Route
 from engine.api.types import INVALID_ARGUMENTS, ToolCall, ToolReply, ToolSpec, Turn, Usage
 
 log = logging.getLogger(__name__)
 
+DEFAULT_BASE_URL = "https://api.openai.com/v1"
 # The reasoning effort levels that Chat Completions takes. The levels above high are sent as high.
 _REASONING_EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
 
@@ -25,9 +25,8 @@ class OpenAIAdapter:
     def __init__(self, route: Route, tools: list[ToolSpec], system: str, *, max_output_tokens: int,
                  timeout: float, effort: str | None = None) -> None:
         self._route = route
-        # One retry at most: a stuck call should end in minutes, not in several timeouts in a row.
-        self._client = AsyncOpenAI(api_key=route.api_key, base_url=route.base_url,
-                                   timeout=per_call_timeout(timeout), max_retries=1)
+        self._url = f"{(route.base_url or DEFAULT_BASE_URL).rstrip('/')}/chat/completions"
+        self._timeout = per_call_timeout(timeout)
         self._max_output_tokens = max_output_tokens
         self._effort = _REASONING_EFFORT.get(effort or "")
         self._tools: list[dict[str, Any]] = [
@@ -65,37 +64,40 @@ class OpenAIAdapter:
         self._messages.append(assistant)
         return turn
 
-    async def _create(self) -> Any:
-        options = {"reasoning_effort": self._effort} if self._effort else {}
-        return await self._client.chat.completions.create(
-            model=self._route.model_id,
-            messages=self._messages,
-            tools=self._tools,
-            max_completion_tokens=self._max_output_tokens,
-            **options,
-        )
+    async def _create(self) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": self._route.model_id,
+            "messages": self._messages,
+            "max_completion_tokens": self._max_output_tokens,
+        }
+        if self._tools:
+            body["tools"] = self._tools
+        if self._effort:
+            body["reasoning_effort"] = self._effort
+        return await post_json(self._url, {"Authorization": f"Bearer {self._route.api_key}"}, body, self._timeout)
 
 
-def parse_completion(response: Any) -> tuple[Turn, dict[str, Any]]:
+def parse_completion(response: dict[str, Any]) -> tuple[Turn, dict[str, Any]]:
     """Return the Turn for a Chat Completions response, and the assistant message to keep in the history."""
-    choice = response.choices[0]
-    message = choice.message
+    choice = (response.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
     calls: list[ToolCall] = []
     echoed: list[dict[str, Any]] = []
-    for call in message.tool_calls or []:
-        raw = call.function.arguments or ""
-        arguments = _parse_arguments(raw)
-        calls.append(ToolCall(id=call.id, name=call.function.name, input=arguments))
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        raw = function.get("arguments") or ""
+        calls.append(ToolCall(id=str(call.get("id") or ""), name=str(function.get("name") or ""),
+                              input=_parse_arguments(raw)))
         # The arguments go back as the model wrote them, not as they were parsed.
-        echoed.append({"id": call.id, "type": "function",
-                       "function": {"name": call.function.name, "arguments": raw}})
-    assistant: dict[str, Any] = {"role": "assistant", "content": message.content}
+        echoed.append({"id": call.get("id"), "type": "function",
+                       "function": {"name": function.get("name"), "arguments": raw}})
+    assistant: dict[str, Any] = {"role": "assistant", "content": message.get("content")}
     if echoed:
         assistant["tool_calls"] = echoed
-    usage = response.usage
-    tokens = Usage(input_tokens=(usage.prompt_tokens or 0) if usage else 0,
-                   output_tokens=(usage.completion_tokens or 0) if usage else 0)
-    turn = Turn(text=message.content or "", calls=calls, usage=tokens, truncated=choice.finish_reason == "length")
+    usage = response.get("usage") or {}
+    tokens = Usage(input_tokens=usage.get("prompt_tokens") or 0, output_tokens=usage.get("completion_tokens") or 0)
+    turn = Turn(text=message.get("content") or "", calls=calls, usage=tokens,
+                truncated=choice.get("finish_reason") == "length")
     return turn, assistant
 
 

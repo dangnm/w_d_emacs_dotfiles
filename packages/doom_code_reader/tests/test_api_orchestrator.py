@@ -4,7 +4,6 @@ which folders are readable, what a question carries, and the structured answer t
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import os
 import tempfile
@@ -23,7 +22,6 @@ from engine.requests import RequestRegistry
 from tests.helpers import EnvPatch, explain_message, make_config, make_project
 from tests.test_api_adapters import _completion, _ProxyHandler
 
-HAVE_API = all(importlib.util.find_spec(name) is not None for name in ("openai", "jsonschema"))
 SAVED_KEY = "a" * 64
 
 
@@ -86,7 +84,6 @@ class ApiOrchestratorTests(unittest.TestCase):
         self.assertIn("DOOM_CODE_READER_MODEL_KEY", caught.exception.message)
 
 
-@unittest.skipUnless(HAVE_API, "openai or jsonschema is not installed")
 class ApiOrchestratorProxyTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

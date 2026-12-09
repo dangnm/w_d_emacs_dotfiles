@@ -11,9 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from jsonschema import Draft202012Validator
-
 from engine.api.sandbox import Sandbox
+from engine.api.schema import Validator
 from engine.api.types import INVALID_ARGUMENTS, ApiError, Limits, ToolCall, ToolReply, Turn, Usage
 
 SUBMIT_TOOL = "submit_result"
@@ -37,7 +36,7 @@ class LoopResult:
     usage: Usage
 
 
-def first_error(validator: Draft202012Validator, value: Any) -> str | None:
+def first_error(validator: Validator, value: Any) -> str | None:
     """Return the first problem with VALUE against the schema, or None when it matches."""
     for error in validator.iter_errors(value):
         where = "/".join(str(part) for part in error.absolute_path)
@@ -52,7 +51,7 @@ async def run_loop(adapter: Adapter, *, schema: dict[str, Any], sandbox: Sandbox
     PROGRESS is called after each round of tool calls with the characters of tool output read so far (chars),
     the model turns taken (turns) and the tool calls made (tool_calls).
     """
-    validator = Draft202012Validator(schema)
+    validator = Validator(schema)
     total = Usage()
     turns = 0
     tool_calls = 0
@@ -98,7 +97,7 @@ async def run_loop(adapter: Adapter, *, schema: dict[str, Any], sandbox: Sandbox
         turn = await adapter.reply([], f"Give your answer now by calling the {SUBMIT_TOOL} tool.")
 
 
-def _answer(call: ToolCall, validator: Draft202012Validator, sandbox: Sandbox) -> tuple[ToolReply, int]:
+def _answer(call: ToolCall, validator: Validator, sandbox: Sandbox) -> tuple[ToolReply, int]:
     """Return the reply to one tool call, and the characters of output it adds."""
     if INVALID_ARGUMENTS in call.input:
         text = "error: the arguments were not valid JSON; send the call again with valid JSON"

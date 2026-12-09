@@ -1,18 +1,19 @@
-"""Claude through Anthropic's own Messages API, with the official ``anthropic`` SDK."""
+"""Claude through Anthropic's own Messages API, over HTTPS (no SDK)."""
 
 from __future__ import annotations
 
 import logging
 from typing import Any
 
-import anthropic
-
 from engine.api.adapters import map_error, per_call_timeout, rejects_parameter
+from engine.api.http import HttpError, post_json
 from engine.api.route import Route
 from engine.api.types import INVALID_ARGUMENTS, ToolCall, ToolReply, ToolSpec, Turn, Usage
 
 log = logging.getLogger(__name__)
 
+DEFAULT_BASE_URL = "https://api.anthropic.com"
+API_VERSION = "2023-06-01"
 _CACHE = {"type": "ephemeral"}
 # The effort levels the Messages API takes, as the CLI names them.
 _EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
@@ -22,9 +23,9 @@ class AnthropicAdapter:
     def __init__(self, route: Route, tools: list[ToolSpec], system: str, *, max_output_tokens: int,
                  timeout: float, effort: str | None = None) -> None:
         self._route = route
-        # One retry at most, so that a stuck call ends in minutes, not in several timeouts in a row.
-        self._client = anthropic.AsyncAnthropic(api_key=route.api_key, timeout=per_call_timeout(timeout),
-                                                max_retries=1)
+        self._url = f"{(route.base_url or DEFAULT_BASE_URL).rstrip('/')}/v1/messages"
+        # Each call waits at most this long, and a failed call is not sent again.
+        self._timeout = per_call_timeout(timeout)
         self._effort = effort if effort in _EFFORT_LEVELS else None
         self._max_output_tokens = max_output_tokens
         # The system prompt and the tool list do not change during a question, so they are cached.
@@ -53,16 +54,18 @@ class AnthropicAdapter:
         self._messages.append({"role": "user", "content": blocks})
         return await self._send()
 
-    async def _create(self) -> Any:
-        options = {"output_config": {"effort": self._effort}} if self._effort else {}
-        return await self._client.messages.create(
-            model=self._route.model_id,
-            max_tokens=self._max_output_tokens,
-            system=self._system,
-            tools=self._tools,
-            messages=self._messages,
-            **options,
-        )
+    async def _create(self) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": self._route.model_id,
+            "max_tokens": self._max_output_tokens,
+            "system": self._system,
+            "tools": self._tools,
+            "messages": self._messages,
+        }
+        if self._effort:
+            body["output_config"] = {"effort": self._effort}
+        headers = {"x-api-key": self._route.api_key, "anthropic-version": API_VERSION}
+        return await post_json(self._url, headers, body, self._timeout)
 
     async def _send(self) -> Turn:
         try:
@@ -78,24 +81,25 @@ class AnthropicAdapter:
             except Exception as again:
                 raise map_error(again, self._route) from again
         # The reply goes back exactly as it came, so the history stays valid for the next turn.
-        self._messages.append({"role": "assistant",
-                               "content": [block.model_dump(exclude_none=True) for block in message.content]})
+        self._messages.append({"role": "assistant", "content": message.get("content") or []})
         return parse_message(message)
 
 
-def parse_message(message: Any) -> Turn:
+def parse_message(message: dict[str, Any]) -> Turn:
     """Return the Turn for an Anthropic Messages response."""
-    text = "".join(block.text for block in message.content if block.type == "text")
+    blocks = message.get("content") or []
+    text = "".join(block.get("text") or "" for block in blocks if block.get("type") == "text")
     calls = [
-        ToolCall(id=block.id, name=block.name, input=_arguments(block.input))
-        for block in message.content if block.type == "tool_use"
+        ToolCall(id=str(block.get("id") or ""), name=str(block.get("name") or ""),
+                 input=_arguments(block.get("input")))
+        for block in blocks if block.get("type") == "tool_use"
     ]
-    usage = message.usage
+    usage = message.get("usage") or {}
     # Tokens read from or written to the cache count too: the budget is about how much is processed.
-    input_tokens = ((usage.input_tokens or 0) + (usage.cache_creation_input_tokens or 0)
-                    + (usage.cache_read_input_tokens or 0))
-    return Turn(text=text, calls=calls, usage=Usage(input_tokens, usage.output_tokens or 0),
-                truncated=message.stop_reason == "max_tokens")
+    input_tokens = ((usage.get("input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
+                    + (usage.get("cache_read_input_tokens") or 0))
+    return Turn(text=text, calls=calls, usage=Usage(input_tokens, usage.get("output_tokens") or 0),
+                truncated=message.get("stop_reason") == "max_tokens")
 
 
 def _arguments(value: Any) -> dict[str, Any]:
