@@ -48,7 +48,7 @@ def map_error(exc: BaseException, route: Route) -> ApiError:
     if status == 429:
         return ApiError("api_rate_limited", f"{where} is rate limiting requests; try again shortly", retryable=True)
     if exc.kind == "timeout":
-        return ApiError("api_timeout", f"{where} did not answer in time", retryable=True)
+        return ApiError("api_timeout", f"{where}: {text}", retryable=True)
     if exc.kind == "connection" or (status is not None and status >= 500):
         return ApiError("api_unavailable", f"{where} is unavailable ({status or 'no connection'})", retryable=True)
     detail = f" (status {status})" if status is not None else ""

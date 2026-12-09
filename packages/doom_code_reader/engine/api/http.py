@@ -11,13 +11,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import socket
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
 # The most of an error reply that is kept. A provider's error text is short; this keeps a bad reply small.
 _ERROR_BODY_LIMIT = 4096
+
+log = logging.getLogger(__name__)
 
 
 class HttpError(Exception):
@@ -42,6 +47,12 @@ async def post_json(url: str, headers: dict[str, str], body: dict[str, Any], tim
 
 
 def _post(url: str, headers: dict[str, str], body: dict[str, Any], timeout: float) -> dict[str, Any]:
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or "?"
+    # The log names the host and the path only: never a key, a header or the request body.
+    where = f"{host}{parts.path}"
+    log.info("model API POST %s, waiting up to %.0f s", where, timeout)
+    started = time.monotonic()
     data = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
         url, data=data, method="POST",
@@ -49,22 +60,37 @@ def _post(url: str, headers: dict[str, str], body: dict[str, Any], timeout: floa
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = response.status
             raw = response.read()
     except urllib.error.HTTPError as exc:
         text = exc.read(_ERROR_BODY_LIMIT).decode("utf-8", "replace")
-        raise HttpError("status", exc.code, text or exc.reason) from None
+        raise _failed(where, started, HttpError("status", exc.code, text or exc.reason)) from None
     except urllib.error.URLError as exc:
+        # urllib wraps an error while connecting or sending, but not one while waiting for the reply.
         if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-            raise HttpError("timeout", None, "no answer in time") from None
-        raise HttpError("connection", None, str(exc.reason)) from None
+            detail = f"could not connect to {host} within {timeout:.0f} s"
+            raise _failed(where, started, HttpError("timeout", None, detail)) from None
+        raise _failed(where, started, HttpError("connection", None, str(exc.reason))) from None
     except (TimeoutError, socket.timeout):
-        raise HttpError("timeout", None, "no answer in time") from None
+        detail = f"connected to {host}, but it sent no reply within {timeout:.0f} s"
+        raise _failed(where, started, HttpError("timeout", None, detail)) from None
     except OSError as exc:
-        raise HttpError("connection", None, str(exc)) from None
+        raise _failed(where, started, HttpError("connection", None, str(exc))) from None
+    log.info("model API reply from %s: status %s after %.1f s", where, status, time.monotonic() - started)
     try:
         value = json.loads(raw.decode("utf-8"))
     except ValueError:
-        raise HttpError("protocol", None, "the reply was not JSON") from None
+        raise _failed(where, started, HttpError("protocol", None, "the reply was not JSON")) from None
     if not isinstance(value, dict):
-        raise HttpError("protocol", None, "the reply was not a JSON object")
+        raise _failed(where, started, HttpError("protocol", None, "the reply was not a JSON object"))
     return value
+
+
+def _failed(where: str, started: float, error: HttpError) -> HttpError:
+    """Log a failed call and return ERROR. A provider's error text is not logged: it may echo the request."""
+    elapsed = time.monotonic() - started
+    if error.kind == "status":
+        log.warning("model API call to %s failed after %.1f s: HTTP status %s", where, elapsed, error.status_code)
+    else:
+        log.warning("model API call to %s failed after %.1f s: %s", where, elapsed, error.detail)
+    return error

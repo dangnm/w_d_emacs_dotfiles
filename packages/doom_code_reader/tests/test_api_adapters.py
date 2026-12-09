@@ -132,8 +132,9 @@ class ErrorTests(unittest.TestCase):
         self.assertIn("[key]", other.message)
 
     def test_a_timeout_and_a_connection_failure_can_be_retried(self) -> None:
-        timeout = map_error(HttpError("timeout", None, "no answer in time"), _Route())
+        timeout = map_error(HttpError("timeout", None, "could not connect to example.test within 5 s"), _Route())
         self.assertEqual(timeout.code, "api_timeout")
+        self.assertIn("could not connect to example.test", timeout.message)
         self.assertTrue(timeout.retryable)
 
         down = map_error(HttpError("connection", None, "connection refused"), _Route())

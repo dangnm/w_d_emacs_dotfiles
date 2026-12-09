@@ -7,6 +7,7 @@ the CLI returns, so everything above it is unchanged.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -15,6 +16,8 @@ from engine.api.loop import SUBMIT_TOOL, LoopResult, run_loop
 from engine.api.route import Route
 from engine.api.sandbox import TOOL_SPECS, Sandbox
 from engine.api.types import DEFAULT_LIMITS, ApiError, Limits, ToolSpec
+
+log = logging.getLogger(__name__)
 
 SUBMIT_DESCRIPTION = ("Give your final answer. Call this once, with the fields the schema asks for. "
                       "Do not write the answer as plain text.")
@@ -46,5 +49,6 @@ async def run_task(*, route: Route, system: str, user: str, schema: dict[str, An
             timeout=timeout,
         )
     except asyncio.TimeoutError as exc:
+        log.warning("model API question did not finish within %.0f s", timeout)
         raise ApiError("api_timeout", f"the model did not finish within {timeout:.0f}s; "
                                       "ask a narrower question", retryable=True) from exc

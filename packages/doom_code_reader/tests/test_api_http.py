@@ -13,9 +13,11 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from engine.api.call import run_task
 from engine.api.http import HttpError, post_json
@@ -116,6 +118,7 @@ class HttpClientTests(unittest.TestCase):
         with self.assertRaises(HttpError) as caught:
             asyncio.run(post_json(url, {}, {}, 0.3))
         self.assertEqual(caught.exception.kind, "timeout")
+        self.assertIn("sent no reply", caught.exception.detail)
 
     def test_a_refused_connection_is_a_connection_error(self) -> None:
         # Bind a port, then close it, so that nothing listens there.
@@ -127,6 +130,30 @@ class HttpClientTests(unittest.TestCase):
         with self.assertRaises(HttpError) as caught:
             asyncio.run(post_json(f"http://127.0.0.1:{port}", {}, {}, 5))
         self.assertEqual(caught.exception.kind, "connection")
+
+    def test_a_host_that_does_not_accept_the_connection_says_it_could_not_connect(self) -> None:
+        # urllib wraps a timeout while connecting in a URLError. A timeout after the request was sent is not wrapped.
+        with mock.patch("engine.api.http.urllib.request.urlopen",
+                        side_effect=urllib.error.URLError(socket.timeout("timed out"))):
+            with self.assertRaises(HttpError) as caught:
+                asyncio.run(post_json("https://proxy.example.test/v1/chat/completions", {}, {}, 7))
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertIn("could not connect to proxy.example.test within 7 s", caught.exception.detail)
+
+    def test_the_log_names_the_host_and_the_stage_but_never_the_key(self) -> None:
+        url, _ = self._serve([(200, {"ok": True}), (500, {"error": "echoes sk-test-secret-123"})])
+
+        with self.assertLogs("engine.api.http", level="INFO") as logs:
+            asyncio.run(post_json(f"{url}/chat/completions", {"x-api-key": "sk-test-secret-123"}, {}, 5))
+            with self.assertRaises(HttpError):
+                asyncio.run(post_json(f"{url}/chat/completions", {"x-api-key": "sk-test-secret-123"}, {}, 5))
+
+        text = "\n".join(logs.output)
+        self.assertIn("127.0.0.1/chat/completions", text)
+        self.assertIn("reply from 127.0.0.1/chat/completions", text)
+        self.assertIn("HTTP status 500", text)
+        self.assertNotIn("sk-test-secret-123", text)
+        self.assertNotIn("echoes", text)
 
 
 class DirectProviderTests(unittest.TestCase):
