@@ -67,9 +67,9 @@ skipped in the source buffer, which is where point moves."
 (defun code-reader-commands--check-environment ()
   "Signal a readable user error when the Python command is missing, or the claude
 command is missing for a model that the Claude CLI answers."
-  (unless (executable-find code-reader-python-command)
+  (unless (executable-find (code-reader-transport-python))
     (user-error "Code Reader: cannot find %s; set `code-reader-python-command'"
-                code-reader-python-command))
+                (code-reader-transport-python)))
   (unless (code-reader-transport-api-model-p (code-reader-effective-model))
     (let ((claude (code-reader-transport-claude-bin)))
       (unless (or (file-executable-p claude) (executable-find claude))

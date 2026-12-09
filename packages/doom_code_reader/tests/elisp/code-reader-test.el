@@ -17,6 +17,12 @@
 (require 'json)
 (require 'code-reader)
 
+;; The tests expect no model unless they set one. A DOOM_CODE_READER_MODEL exported in the
+;; shell would change that, so it is removed from this Emacs's environment for the run.
+(setq process-environment
+      (cl-remove-if (lambda (entry) (string-prefix-p "DOOM_CODE_READER_MODEL=" entry))
+                    process-environment))
+
 ;;; Helpers
 
 (defconst code-reader-test--key (make-string 64 ?a)
@@ -3465,6 +3471,37 @@ under their names, as they are when the list is worked out.  The paths stay fold
     (should-not (condition-case nil
                     (progn (code-reader-commands--check-environment) nil)
                   (user-error t)))))
+
+(ert-deftest code-reader-test-python-uses-the-user-venv-when-the-setting-is-the-default ()
+  (let* ((dir (make-temp-file "cr-venv-" t))
+         (venv (expand-file-name "bin/python" dir))
+         (code-reader-transport-user-venv-python venv)
+         (code-reader-python-command "python3"))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory venv) t)
+          (with-temp-file venv (insert "#!/bin/sh\n"))
+          (set-file-modes venv #o755)
+          (should (equal (code-reader-transport-python) venv)))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-python-keeps-a-python-the-reader-was-set-to ()
+  (let* ((dir (make-temp-file "cr-venv-" t))
+         (venv (expand-file-name "bin/python" dir))
+         (code-reader-transport-user-venv-python venv)
+         (code-reader-python-command "/usr/bin/python3"))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory venv) t)
+          (with-temp-file venv (insert "#!/bin/sh\n"))
+          (set-file-modes venv #o755)
+          (should (equal (code-reader-transport-python) "/usr/bin/python3")))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-python-is-python3-without-a-user-venv ()
+  (let ((code-reader-transport-user-venv-python "/nonexistent/code-reader-venv/bin/python")
+        (code-reader-python-command "python3"))
+    (should (equal (code-reader-transport-python) "python3"))))
 
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here
