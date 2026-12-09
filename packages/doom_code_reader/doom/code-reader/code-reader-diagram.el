@@ -7,7 +7,7 @@
 ;;
 ;;   Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]
 ;;
-;; v on that line renders the file with mmdc (@mermaid-js/mermaid-cli) and shows the
+;; v on that line renders the file and shows the
 ;; picture in the explanation pane, with a key table under it.  + and - zoom, and
 ;; h, j, k and l move the picture when it is larger than the pane.  q goes back to
 ;; the explanation.  The explanation buffer is not rebuilt, so its folds and cursor
@@ -53,6 +53,22 @@ The default gives a white background.  The scale is set by
 `code-reader-diagram-scale'."
   :type '(repeat string)
   :group 'code-reader)
+
+(defcustom code-reader-diagram-renderer 'auto
+  "How a diagram is drawn.
+`mmdc' runs the Mermaid CLI in a process, which needs Node.js.  `app' asks the
+Android app to draw it in its WebView, which needs nothing else on the device.
+`auto' uses `app' on Android and `mmdc' elsewhere."
+  :type '(choice (const :tag "Automatic" auto)
+                 (const :tag "Mermaid CLI" mmdc)
+                 (const :tag "Android app" app))
+  :group 'code-reader)
+
+(defconst code-reader-diagram--app-timeout 120
+  "Seconds to wait for the Android app to draw a diagram before giving up.")
+
+(defconst code-reader-diagram--app-poll 0.25
+  "Seconds between checks for a picture that the Android app has drawn.")
 
 (defcustom code-reader-diagram-scale 2
   "Scale of a rendered picture at zoom 1, passed to the Mermaid CLI as -s.
@@ -245,19 +261,97 @@ for `code-reader-diagram--render'.  A file made before is reused."
          :sentinel (lambda (process _event)
                      (code-reader-diagram--finish process partial picture output callback)))))))
 
+(defun code-reader-diagram--backend ()
+  "Return the renderer that draws diagrams now: `app' or `mmdc'."
+  (pcase code-reader-diagram-renderer
+    ('auto (if (eq system-type 'android) 'app 'mmdc))
+    (chosen chosen)))
+
+(defun code-reader-diagram--renderer-name ()
+  "Return the name of the renderer, for messages."
+  (if (eq (code-reader-diagram--backend) 'app) "the Android app" code-reader-mermaid-command))
+
+(defun code-reader-diagram--image-type (picture)
+  "Return the Emacs image type of PICTURE, from its file name.
+That is `pbm' for a PPM and `png' otherwise."
+  (if (string-suffix-p ".ppm" picture) 'pbm 'png))
+
+(defun code-reader-diagram--app-key (source scale)
+  "Return the key that names the pictures of the Mermaid file SOURCE at SCALE.
+It is a hash of the scale and the source, so an edited diagram gets a new key."
+  (let ((content (with-temp-buffer
+                   (set-buffer-multibyte nil)
+                   (insert-file-contents-literally source)
+                   (buffer-string))))
+    (substring (secure-hash 'sha256 (concat (format "%d\n" scale) content)) 0 32)))
+
+(defun code-reader-diagram--app-request (source scale key)
+  "Ask the Android app to draw SOURCE at SCALE under KEY.
+The request is a file in the requests folder: the scale on the first line,
+then the source.  It is written under another name first, so the app never
+reads a partial request.  An error the app left for KEY is removed, so the
+draw is tried again."
+  (let* ((folder (code-reader-diagram--render-directory))
+         (requests (expand-file-name "requests" folder))
+         (request (expand-file-name (concat key ".req") requests))
+         (temp (concat request ".tmp"))
+         (error-file (expand-file-name (concat key ".err") folder)))
+    (make-directory requests t)
+    (when (file-exists-p error-file)
+      (delete-file error-file))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert (format "%d\n" scale))
+      (insert-file-contents-literally source)
+      (write-region nil nil temp nil 'silent))
+    (rename-file temp request t)))
+
+(defun code-reader-diagram--app-render (source scale extension callback)
+  "Have the Android app draw SOURCE at SCALE, then call CALLBACK.
+The output is a file in the render folder, named by the key and EXTENSION (.ppm
+for a picture, .svg for the SVG).  CALLBACK gets that file and ERROR-TEXT, as
+`code-reader-diagram--render' does.  An output drawn before is used without a
+request.  Emacs checks every `code-reader-diagram--app-poll' seconds until the
+app writes the output or an error, or until the timeout."
+  (let* ((folder (code-reader-diagram--render-directory))
+         (key (code-reader-diagram--app-key source scale))
+         (output (expand-file-name (concat key extension) folder))
+         (error-file (expand-file-name (concat key ".err") folder))
+         (deadline (+ (float-time) code-reader-diagram--app-timeout)))
+    (if (file-exists-p output)
+        (funcall callback output nil)
+      (code-reader-diagram--app-request source scale key)
+      (letrec ((check
+                (lambda ()
+                  (cond
+                   ((file-exists-p output) (funcall callback output nil))
+                   ((file-exists-p error-file)
+                    (funcall callback nil
+                             (with-temp-buffer
+                               (insert-file-contents error-file)
+                               (string-trim (buffer-string)))))
+                   ((> (float-time) deadline)
+                    (funcall callback nil "the Android app did not draw the diagram in time"))
+                   (t (run-at-time code-reader-diagram--app-poll nil check))))))
+        (funcall check)))))
+
 (defun code-reader-diagram--render (source scale callback)
   "Render the Mermaid file SOURCE at SCALE, then call CALLBACK.
 CALLBACK gets PICTURE and ERROR-TEXT.  On success PICTURE is the file and
 ERROR-TEXT is nil.  On failure PICTURE is nil and ERROR-TEXT says what the
-Mermaid CLI printed.  A picture rendered before is reused without a process."
-  (code-reader-diagram--run source (code-reader-diagram--render-file source scale)
-                            (append (list "-s" (number-to-string scale)) code-reader-mermaid-args)
-                            callback))
+renderer reported.  A picture rendered before is reused without a process."
+  (if (eq (code-reader-diagram--backend) 'app)
+      (code-reader-diagram--app-render source scale ".ppm" callback)
+    (code-reader-diagram--run source (code-reader-diagram--render-file source scale)
+                              (append (list "-s" (number-to-string scale)) code-reader-mermaid-args)
+                              callback)))
 
 (defun code-reader-diagram--render-svg (source callback)
   "Render the Mermaid file SOURCE as SVG.  CALLBACK gets SVG and ERROR-TEXT.
 The SVG gives the positions of the diagram's parts, for clicks."
-  (code-reader-diagram--run source (code-reader-diagram--svg-file source) nil callback))
+  (if (eq (code-reader-diagram--backend) 'app)
+      (code-reader-diagram--app-render source code-reader-diagram-scale ".svg" callback)
+    (code-reader-diagram--run source (code-reader-diagram--svg-file source) nil callback)))
 
 (defun code-reader-diagram--buffer (view)
   "Return VIEW's diagram buffer, made in `code-reader-diagram-mode' when needed."
@@ -276,7 +370,7 @@ The SVG gives the positions of the diagram's parts, for clicks."
   "Return the pixel size (WIDTH . HEIGHT) of PICTURE.
 Return nil when Emacs cannot read the picture."
   (condition-case nil
-      (let ((size (image-size (create-image picture 'png nil) t)))
+      (let ((size (image-size (create-image picture (code-reader-diagram--image-type picture) nil) t)))
         (when (and (> (car size) 0) (> (cdr size) 0))
           (cons (round (car size)) (round (cdr size)))))
     (error nil)))
@@ -301,12 +395,15 @@ not depend on the scale of the picture, so a sharper picture keeps the view."
           (let* ((base (min (car logical) fit))
                  (width (max 1 (round (* base code-reader-diagram--zoom))))
                  (height (max 1 (round (* (cdr logical) (/ (float width) (car logical)))))))
-            (insert-image (create-image code-reader-diagram--picture 'png nil
+            (insert-image (create-image code-reader-diagram--picture
+                                        (code-reader-diagram--image-type code-reader-diagram--picture) nil
                                         :width width :height height)
                           code-reader-diagram--title)
             (setq code-reader-diagram--size (cons width height)))
         ;; Emacs cannot read the size, so the picture is fitted and cannot be panned.
-        (insert-image (create-image code-reader-diagram--picture 'png nil :max-width fit)
+        (insert-image (create-image code-reader-diagram--picture
+                                    (code-reader-diagram--image-type code-reader-diagram--picture) nil
+                                    :max-width fit)
                       code-reader-diagram--title)
         (setq code-reader-diagram--size nil))
       (goto-char (point-min)))))
@@ -933,7 +1030,7 @@ ERROR-TEXT."
         (let ((inhibit-read-only t))
           (erase-buffer)
           (insert (format "Could not render %s with %s.\n\n%s\n\n"
-                          (file-name-nondirectory source) code-reader-mermaid-command error-text)
+                          (file-name-nondirectory source) (code-reader-diagram--renderer-name) error-text)
                   "Press e to open the Mermaid source, or q to go back.\n")
           (goto-char (point-min))))
       (code-reader-diagram--reset-scroll target)
