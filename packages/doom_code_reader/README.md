@@ -29,10 +29,13 @@ Status: **Phase 1 (MVP)**. See [Roadmap](#roadmap).
 - Each project gets its own Claude session, so follow-up explanations reuse
   context. Sessions are resumed with `--resume`.
 - Each explanation is an Org document, cached on disk under a key made from task,
-  target, language, model, and prompt version. The cache file is the document the
-  right pane shows. It stays until you press `g`: editing the source does not expire
-  it. A change to a prompt applies when you next press `g`. See [Where explanations are
-  stored](#where-explanations-are-stored) for the folder layout.
+  target, language, model, prompt version, and the content of the file (its git blob
+  id). The cache file is the document the right pane shows. The content is the version
+  of the file, so the same content on any branch or commit has the same explanation.
+  An edit is a new version: when it has no explanation yet, the unchanged sections of the
+  nearest earlier version are carried over, and only the changed sections are explained
+  again. `g` explains the whole file again. A change to a prompt applies when you next
+  press `g`. See [Where explanations are stored](#where-explanations-are-stored).
 
 ## Requirements
 
@@ -85,18 +88,27 @@ Inside it, the folder tree follows the source file's path in the project:
 ```
 cache/
 └── dotfiles-3f9a2c/                          project folder: name + short hash of its root path
-    ├── changed_files.org                     the Changed files store of the project
-    ├── changed-flow.mmd                      a diagram of an answer in the store
+    ├── commits/
+    │   └── 0d1c9e…/                          one folder per commit (its full SHA)
+    │       ├── changed_files.org             the Changed files store of that commit
+    │       ├── changed-flow.mmd              a diagram of an answer in the store
+    │       └── index.json                    the explained files whose content is this commit's
     └── packages/doom_code_reader/engine/
         └── protocol.py/                      the source file, at its path in the project
-            ├── whole-file-English-a1b2c3d4.org
-            ├── checkout-url.mmd              a diagram that an answer links to
-            └── lines-12-20-English-9e8f7a6b.org
+            ├── .versions.json                the recent working copies of the file
+            └── 3f2a…/                        one folder per content of the file (its git blob id)
+                ├── source.txt                the content itself, for carrying over
+                ├── whole-file-English-a1b2c3d4.org
+                ├── checkout-url.mmd          a diagram that an answer links to
+                └── lines-12-20-English-9e8f7a6b.org
 ```
 
-The Changed files list and its answers belong to the project, so they are kept once, in
-`changed_files.org` in the project folder (see "Shared across the project" under the
-changed files section below). Each `.org` file is one explanation, as an Org document. Its header names the project
+The Changed files list and its answers describe a commit, so each commit has its own store,
+`commits/<sha>/changed_files.org` (see "Shared across the project" under the changed files
+section below). `index.json` lists the files whose content was the commit's, so that
+explanations can be found from a commit. `.versions.json` lists the last ten working copies
+of a file, and an older working copy is removed unless a commit names it. Each `.org` file is
+one explanation, as an Org document. Its header names the project
 (`#+PROJECT:`) and the full cache key (`#+KEY:`). The eight characters in the file name
 are the start of that key. The engine checks the full key before it uses a file.
 A `.mmd` file is a Mermaid diagram. It sits in the same folder as the explanations, and
@@ -185,13 +197,13 @@ heading: each diagram the agent draws gets its own heading, and `v` on its link 
 number opens that file, and each box shows only its file name.
 Adding a diagram folds every file of the list again, so the diagrams are in view. `d` on an answer, or on a diagram's heading, deletes it after a yes or no, with its diagram file.
 
-**Shared across the project.** The list and its answers are the same whichever file was explained,
-so they are kept once for the project, in `changed_files.org` in the project folder. A new
-explanation takes the list from that store, and git is asked only when the store has no list. A
-question or a diagram goes into the store first, and then into the explanation that asked. `D` and
-`s` update the store and bring the explanation up to date from it. Other explanations take the
-store's answers the next time they are worked out (a new explanation, a full refresh, `D`, or `s`).
-`d` removes the answer from the store and from every explanation, so that it does not come back.
+**Shared across the explanations of a commit.** The list and its answers describe a commit, so
+they are kept in that commit's store, `commits/<sha>/changed_files.org`. A new explanation takes the
+list from the store, and git is asked only when the store has no list. A question or a diagram goes
+into the store first, and then into the explanation that asked. `D` and `s` update the store and
+bring the explanation up to date from it. Other explanations of the same content take the store's
+answers the next time they are worked out (a new explanation, a full refresh, `D`, or `s`). `d`
+removes the answer from the store and from every explanation, so that it does not come back.
 
 `M-x code-reader-explain-file` runs the same whole-file explanation without
 opening the layout.
@@ -320,9 +332,9 @@ the CLI's message. Press `e`, fix the `.mmd` file, and press `v` again.
   detail explanation and the detail is folded, the detail opens, so the line is
   selected in it. A section without a detail stays as it is. Scrolling the source
   without moving point does not open anything.
-- Explanations stay until you press `g`. Editing the source does not expire them,
-  and the header does not change. Line numbers in an explanation refer to the text
-  when it was made, so press `g` after large edits.
+- Each explanation belongs to the version of the file it was made from, and its line numbers
+  refer to that version. An edit is a new version, explained from the nearest earlier one, so
+  press `g` to explain the whole file again.
 
 ## Security model
 

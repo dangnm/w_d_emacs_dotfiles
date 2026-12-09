@@ -966,6 +966,7 @@ class SectionRefreshTests(unittest.TestCase):
 
 class CacheTests(unittest.TestCase):
     PROJECT = "/home/me/dotfiles"
+    BLOB = "a" * 40
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -976,7 +977,7 @@ class CacheTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _write(self, key: str, text: str, scope: str = "whole-file", file: str = "lisp/sample.el") -> Path:
-        path = self.cache.location(self.PROJECT, file, scope, "English", key)
+        path = self.cache.location(self.PROJECT, file, scope, "English", key, self.BLOB)
         self.cache.put(path, text)
         return path
 
@@ -991,11 +992,25 @@ class CacheTests(unittest.TestCase):
 
     def test_files_are_grouped_by_project_then_by_source_path(self) -> None:
         key = make_key({"a": 1})
-        path = self.cache.location(self.PROJECT, "lisp/sample.el", "lines-1-3", "English", key)
+        path = self.cache.location(self.PROJECT, "lisp/sample.el", "lines-1-3", "English", key, self.BLOB)
         rel = path.relative_to(self.root)
         self.assertEqual(rel.parts[0], project_folder(self.PROJECT))
         self.assertEqual(rel.parts[1:3], ("lisp", "sample.el"))
+        self.assertEqual(rel.parts[3], self.BLOB)
         self.assertEqual(rel.name, f"lines-1-3-English-{key[:8]}.org")
+
+    def test_each_content_of_a_file_has_its_own_folder(self) -> None:
+        first = make_key({"blob": "1"})
+        second = make_key({"blob": "2"})
+        one = self.cache.location(self.PROJECT, "lisp/sample.el", "whole-file", "English", first, "1" * 40)
+        two = self.cache.location(self.PROJECT, "lisp/sample.el", "whole-file", "English", second, "2" * 40)
+        self.cache.put(one, f"#+KEY: {first}\n")
+        self.cache.put(two, f"#+KEY: {second}\n")
+        self.assertEqual(self.cache.locate(self.PROJECT, "lisp/sample.el", first), (one, f"#+KEY: {first}\n"))
+        self.assertEqual(self.cache.locate(self.PROJECT, "lisp/sample.el", second), (two, f"#+KEY: {second}\n"))
+        self.assertEqual(one.parent.name, "1" * 40)
+        with self.assertRaises(ValueError):
+            self.cache.explanation_folder(self.PROJECT, "lisp/sample.el", "not-a-blob")
 
     def test_projects_with_the_same_name_do_not_share_a_folder(self) -> None:
         self.assertNotEqual(project_folder("/a/dotfiles"), project_folder("/b/dotfiles"))
@@ -1032,7 +1047,7 @@ class CacheTests(unittest.TestCase):
 
     def test_keys_must_be_well_formed(self) -> None:
         with self.assertRaises(ValueError):
-            self.cache.location(self.PROJECT, "lisp/sample.el", "whole-file", "English", "../../outside")
+            self.cache.location(self.PROJECT, "lisp/sample.el", "whole-file", "English", "../../outside", self.BLOB)
         with self.assertRaises(ValueError):
             self.cache.locate(self.PROJECT, "lisp/sample.el", "../../outside")
 
@@ -1251,7 +1266,7 @@ class DiagramCacheTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name) / "cache"
         self.cache = ExplanationCache(self.root)
-        self.folder = self.cache.diagram_folder(self.PROJECT, self.FILE)
+        self.folder = self.cache.explanation_folder(self.PROJECT, self.FILE, "c" * 40)
         self.folder.mkdir(parents=True)
 
     def tearDown(self) -> None:
@@ -1259,27 +1274,27 @@ class DiagramCacheTests(unittest.TestCase):
 
     def test_diagrams_sit_in_the_folder_of_the_explanations(self) -> None:
         key = "a" * 64
-        location = self.cache.location(self.PROJECT, self.FILE, "whole-file", "English", key)
+        location = self.cache.location(self.PROJECT, self.FILE, "whole-file", "English", key, "c" * 40)
         self.assertEqual(self.folder, location.parent)
 
     def test_a_name_in_use_gets_the_next_free_number(self) -> None:
         (self.folder / "flow.mmd").write_text("x", encoding="utf-8")
-        self.assertEqual(self.cache.free_diagram_name(self.PROJECT, self.FILE, "flow"), "flow-2")
+        self.assertEqual(self.cache.free_name_in(self.folder, "flow"), "flow-2")
         (self.folder / "flow-2.mmd").write_text("x", encoding="utf-8")
-        self.assertEqual(self.cache.free_diagram_name(self.PROJECT, self.FILE, "flow"), "flow-3")
-        self.assertEqual(self.cache.free_diagram_name(self.PROJECT, self.FILE, "other"), "other")
+        self.assertEqual(self.cache.free_name_in(self.folder, "flow"), "flow-3")
+        self.assertEqual(self.cache.free_name_in(self.folder, "other"), "other")
 
     def test_removing_a_diagram_leaves_other_files_alone(self) -> None:
         (self.folder / "a.mmd").write_text("x", encoding="utf-8")
         (self.folder / "keep.txt").write_text("x", encoding="utf-8")
-        self.cache.remove_diagram(self.PROJECT, self.FILE, "a.mmd")
-        self.cache.remove_diagram(self.PROJECT, self.FILE, "../keep.txt")
-        self.cache.remove_diagram(self.PROJECT, self.FILE, "keep.txt")
+        self.cache.remove_diagram_in(self.folder, "a.mmd")
+        self.cache.remove_diagram_in(self.folder, "../keep.txt")
+        self.cache.remove_diagram_in(self.folder, "keep.txt")
         self.assertFalse((self.folder / "a.mmd").exists())
         self.assertTrue((self.folder / "keep.txt").exists())
 
     def test_clearing_the_cache_removes_diagrams_with_the_explanations(self) -> None:
-        location = self.cache.location(self.PROJECT, self.FILE, "whole-file", "English", "b" * 64)
+        location = self.cache.location(self.PROJECT, self.FILE, "whole-file", "English", "b" * 64, "c" * 40)
         self.cache.put(location, "#+KEY: " + "b" * 64 + "\n")
         (self.folder / "flow.mmd").write_text("sequenceDiagram\n", encoding="utf-8")
         self.assertEqual(self.cache.clear(), 2)

@@ -18,8 +18,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from engine import changed_store, protocol
-from engine.cache import ExplanationCache, make_key
+from engine import carry, changed_store, protocol
+from engine.cache import ExplanationCache, make_key, read_text
+from engine.versions import SOURCE_NAME, Versions, blob_id, head_commit, is_blob
 from datetime import datetime, timezone
 
 from engine.changed_files import ChangedFiles, changed_files as branch_changed_files
@@ -105,6 +106,20 @@ class _CallResult:
     duration_ms: int
 
 
+@dataclass(frozen=True)
+class _Base:
+    """The nearest earlier version of a file, that a new version of it is carried over from."""
+
+    path: Path  # the explanation of that version
+    doc: Document
+    source: str  # the text that explanation was made from
+    blob: str  # the content's blob id
+
+
+# The warning that an explanation carries over from an earlier version (see Orchestrator._carry_forward).
+CARRIED_WARNING = "carried"
+
+
 class Orchestrator:
     def __init__(
         self,
@@ -117,6 +132,7 @@ class Orchestrator:
         self._sessions = sessions
         self._cache = cache
         self._registry = registry
+        self._versions = Versions(cache)
         self._env = build_env(dict(os.environ), config.drop_env)
 
     # -- entry points ------------------------------------------------------
@@ -148,7 +164,7 @@ class Orchestrator:
                 # Cancelled (or superseded) before it started running.
                 await _safe_emit(emit, protocol.cancelled(req.id, reason))
                 return
-            await self._run(req, emit)
+            await self._run(req, self._noting_versions(req, emit))
         except asyncio.CancelledError:
             reason = self._registry.cancel_reason(req.id) or REASON_CLIENT
             log.info("request %s cancelled (%s)", req.id, reason)
@@ -164,6 +180,26 @@ class Orchestrator:
                                                  "internal engine error; see engine.log", retryable=False))
         finally:
             self._registry.finish(req.id)
+
+    def _noting_versions(self, req: ExplainRequest, emit: Emit) -> Emit:
+        """Return EMIT, which also notes the version of every explanation that a result shows."""
+        async def noted(message: dict[str, Any]) -> None:
+            if message.get("type") == "result":
+                self._note_version(req, message.get("cache_path"))
+            await emit(message)
+        return noted
+
+    def _note_version(self, req: ExplainRequest, cache_path: Any) -> None:
+        """Record the content that an explanation at CACHE_PATH is for, in the file's versions."""
+        if not isinstance(cache_path, str) or not cache_path:
+            return
+        blob = Path(cache_path).parent.name
+        if not is_blob(blob):
+            return
+        try:
+            self._versions.record(str(req.project_root), req.file_relpath, blob)
+        except Exception:  # noqa: BLE001 - a version note never fails the explanation it belongs to
+            log.exception("could not record the version of %s", req.file_relpath)
 
     async def handle_explain(self, raw: dict[str, Any], emit: Emit, owner: object) -> None:
         """Accept and run one request in the current task (used by tests and simple callers)."""
@@ -232,24 +268,11 @@ class Orchestrator:
         system_prompt = build_system_prompt(req.explain_language)
         user_prompt = build_user_prompt(req.task, _prompt_values(req, ctx))
         model = req.model or self._config.claude_model
-        # The source text is deliberately not part of the key: an explanation stays
-        # until it is regenerated (use_cache false), even after the file is edited.
-        key = make_key(
-            {
-                "context_version": CONTEXT_VERSION,
-                "task": req.task,
-                # A whole-file explanation is keyed by "the whole file", not by its line
-                # count, so an edit that adds lines keeps the cached explanation.
-                "target": (["whole_file"] if req.task == WHOLE_FILE_TASK
-                           else [req.target.start_line, req.target.end_line]),
-                "symbol": req.symbol,
-                "explain_language": req.explain_language,
-                "model": model,
-                "project_root": str(req.project_root),
-                "file": req.file_relpath,
-                "prompt": prompt_fingerprint(req.task),
-            }
-        )
+        # An explanation is kept under the content it explains, named by its blob. The same content
+        # has the same blob on every branch and commit, so it keeps its explanation there too. An edit
+        # is different content, with an explanation of its own.
+        blob = blob_id(req.content)
+        key = self._explanation_key(req, blob)
 
         if req.use_cache:
             stored = self._load(req, key)
@@ -258,6 +281,19 @@ class Orchestrator:
                 path, text, doc = stored
                 await emit(self._result_message(req, ctx, key, path, text, doc, cache_hit=True, session_id=None,
                                                 cost_usd=None, duration_ms=0))
+                return
+
+        # A new version of a file starts from the nearest earlier version that has an explanation.
+        # Its sections that did not change are carried over, and only the rest is explained again.
+        base = self._carry_base(req, blob) if req.task == WHOLE_FILE_TASK else None
+        if req.use_cache and base is not None:
+            made = await self._carry_forward(req, emit, ctx, key, blob, base)
+            if made is not None:
+                doc, call, cost, duration = made
+                path = self._cache.location(str(req.project_root), req.file_relpath, _scope(req),
+                                            req.explain_language, key, blob)
+                carry.copy_diagrams(self._cache, base.path.parent, path.parent, doc)
+                await self._publish(req, emit, ctx, key, path, doc, None, call, cost, duration)
                 return
 
         claude_path = locate_claude(self._config.claude_bin)
@@ -296,37 +332,162 @@ class Orchestrator:
                 "message": "the source context was trimmed to fit; some surrounding code is not shown",
                 "section_id": None,
             })
-        # A whole-file explanation takes the changed files from the project's store. Git runs only when
-        # the store has no list, and before the explanation is read again, because it is a wait too.
-        root = str(req.project_root)
-        found = None
-        if req.task == WHOLE_FILE_TASK and changed_store.needs_list(self._cache, root):
-            found = await asyncio.to_thread(branch_changed_files, req.project_root)
-        # A full refresh keeps the questions the reader asked before it, as the
-        # sections they belong to. The file is read again here, after the call, so
-        # a question added while Claude was working is kept too.
+        doc.blob = blob
+        path = self._cache.location(str(req.project_root), req.file_relpath, _scope(req), req.explain_language,
+                                    key, blob)
+        # A full refresh keeps the questions the reader asked before it, as the sections they belong to. The
+        # file is read again here, after the call, so a question added while Claude was working is kept too.
         previous = self._load(req, key)
+        lines = split_lines(req.content)
         if previous is not None:
-            _carry_questions(previous[2], doc, split_lines(req.content))
-            _carry_details(previous[2], doc, split_lines(req.content))
+            _carry_questions(previous[2], doc, lines)
+            _carry_details(previous[2], doc, lines)
             # The answers that were here are kept, so that their diagram files keep their names.
             doc.changed_answers = list(previous[2].changed_answers)
-        path = self._cache.location(root, req.file_relpath, _scope(req), req.explain_language, key)
+        elif base is not None:
+            # A new version explained in full: the questions and details of the nearest earlier version
+            # still apply wherever its lines did not change.
+            annotated = carry.annotate(base.doc, split_lines(base.source), lines)
+            _carry_questions(annotated, doc, lines)
+            _carry_details(annotated, doc, lines)
+            carry.copy_diagrams(self._cache, base.path.parent, path.parent, doc)
+        await self._publish(req, emit, ctx, key, path, doc, previous, call, call.cost_usd, call.duration_ms)
+
+    async def _publish(self, req: ExplainRequest, emit: Emit, ctx: ContextPackage, key: str, path: Path,
+                       doc: Document, previous: tuple[Path, str, Document] | None, call: _CallResult,
+                       cost: float | None, duration: int) -> None:
+        """Store an explanation made for REQ, give it the list of changed files, and report it."""
         if req.task == WHOLE_FILE_TASK:
-            store = changed_store.list_for(self._cache, root, found, refresh=False)
-            if store is None:
-                _set_changed_files(doc, None)
-            elif doc.sections:
-                changed_store.pull(self._cache, root, path, doc, store)
+            await self._attach_changed_files(req, doc, path)
         text = render_document(doc)
         if doc.sections:
             self._cache.put(path, text)
+            if req.task == WHOLE_FILE_TASK:
+                # The text the explanation was made from, so that a later version can be carried over.
+                self._cache.put(path.parent / SOURCE_NAME, req.content)
             if previous is not None:
-                self._forget_diagrams(req, previous[1], text)
+                self._forget_diagrams(path.parent, previous[1], text)
         await emit(self._result_message(req, ctx, key, path if path.exists() else None, text, doc,
                                         cache_hit=False, session_id=call.session_id,
-                                        session_resumed=call.resumed, cost_usd=call.cost_usd,
-                                        duration_ms=call.duration_ms))
+                                        session_resumed=call.resumed, cost_usd=cost, duration_ms=duration))
+
+    async def _attach_changed_files(self, req: ExplainRequest, doc: Document, path: Path) -> None:
+        """Give DOC the list and the answers of the store of the current commit.
+
+        Git works the list out only when the store has none. Without a commit to store it under, or
+        when git cannot compare the branch, the list is left out with a warning.
+        """
+        root = str(req.project_root)
+        head = head_commit(root)
+        if head is None:
+            _set_changed_files(doc, None)
+            return
+        found = (await asyncio.to_thread(branch_changed_files, req.project_root)
+                 if changed_store.needs_list(self._cache, root, head) else None)
+        store = changed_store.list_for(self._cache, root, head, found, refresh=False)
+        if store is None:
+            _set_changed_files(doc, None)
+        elif doc.sections:
+            changed_store.pull(self._cache, changed_store.store_dir(self._cache, root, head), path, doc, store)
+
+    def _explanation_key(self, req: ExplainRequest, blob: str) -> str:
+        """Return the key of the explanation of REQ for the content BLOB.
+
+        The key holds what changes the answer, and the blob names the content, so the key of one content
+        does not depend on the text of any other.
+        """
+        return make_key(
+            {
+                "context_version": CONTEXT_VERSION,
+                "task": req.task,
+                "blob": blob,
+                # A whole-file explanation is keyed by "the whole file", not by its line
+                # count, so an edit that adds lines keeps the cached explanation.
+                "target": (["whole_file"] if req.task == WHOLE_FILE_TASK
+                           else [req.target.start_line, req.target.end_line]),
+                "symbol": req.symbol,
+                "explain_language": req.explain_language,
+                "model": req.model or self._config.claude_model,
+                "project_root": str(req.project_root),
+                "file": req.file_relpath,
+                "prompt": prompt_fingerprint(req.task),
+            }
+        )
+
+    def _carry_base(self, req: ExplainRequest, blob: str) -> _Base | None:
+        """Return the nearest earlier version of the file that has a whole-file explanation, or None.
+
+        The candidates are the recent working copies, newest first, and then the contents that the
+        file had in its commits. A candidate counts only with its own source text and its explanation
+        with the request's settings.
+        """
+        root = str(req.project_root)
+        for candidate in self._versions.base_candidates(root, req.file_relpath, blob):
+            found = self._cache.locate(root, req.file_relpath, self._explanation_key(req, candidate))
+            if found is None:
+                continue
+            path, text = found
+            try:
+                doc = parse_document(text)
+            except DocumentError:
+                continue
+            source = read_text(path.parent / SOURCE_NAME)
+            if source is None or not doc.sections:
+                continue
+            return _Base(path=path, doc=doc, source=source, blob=candidate)
+        return None
+
+    async def _carry_forward(self, req: ExplainRequest, emit: Emit, ctx: ContextPackage, key: str, blob: str,
+                             base: _Base) -> tuple[Document, _CallResult, float | None, int] | None:
+        """Make the explanation of REQ's content from BASE: unchanged sections are kept, the rest is explained.
+
+        Each section that the change leaves whole keeps its explanation, questions and detail, at its new
+        lines. The lines that no kept section covers are explained again, in pieces of a few dozen lines,
+        as sections of their own. Return None when the change is too large for that, so that the file is
+        explained in full.
+        """
+        started = time.monotonic()
+        lines = split_lines(req.content)
+        remapped = carry.remap(base.doc, split_lines(base.source), lines)
+        calls = carry.pieces(carry.uncovered(remapped.sections, len(lines)))
+        if not carry.worth_carrying(remapped.sections, len(lines), calls):
+            return None
+        sections = list(remapped.sections)
+        last = _CallResult(structured={}, session_id=None, resumed=False, cost_usd=None, duration_ms=0)
+        costs: list[float] = []
+        for start, end in calls:
+            piece = replace(req, task=SECTION_TASK, target=Target(start_line=start, end_line=end),
+                            explanation_key=None)
+            _piece_ctx, call = await self._ask_model(piece, emit, SECTION_TASK, SECTION_EXPLANATION_SCHEMA)
+            try:
+                explanation = normalize_section_explanation(call.structured)
+            except InvalidResponse as exc:
+                raise EngineError("invalid_response", str(exc), retryable=True) from exc
+            sections.append(Section(id=f"{blob[:8]}-c{start}-{end}", source_start=start, source_end=end,
+                                    title="", explanation=explanation))
+            last = call
+            if call.cost_usd is not None:
+                costs.append(call.cost_usd)
+        doc = Document(
+            file=req.file_relpath,
+            project=str(req.project_root),
+            key=key,
+            model=req.model or "default",
+            blob=blob,
+            carried_from=base.blob,
+            summary=base.doc.summary,
+            dependencies=list(base.doc.dependencies),
+            data_flow=list(base.doc.data_flow),
+            notes=list(base.doc.notes),
+            sections=sorted(sections, key=lambda section: section.source_start),
+            warnings=[*base.doc.warnings, {
+                "code": CARRIED_WARNING,
+                "message": ("carried over from an earlier version of this file; the summary and the lists are "
+                            "from that version, so press g to explain the file in full"),
+                "section_id": None,
+            }],
+        )
+        return doc, last, sum(costs) if costs else None, _elapsed(started)
 
     def _load(self, req: ExplainRequest, key: str) -> tuple[Path, str, Document] | None:
         """Return the file, its Org text and the parsed document for KEY, or None."""
@@ -364,19 +525,26 @@ class Orchestrator:
         change(section)
         text = render_document(doc)
         self._cache.put(path, text)
-        self._forget_diagrams(req, previous, text)
+        self._forget_diagrams(path.parent, previous, text)
         return path, text, doc, section
 
-    def _write_diagrams(self, req: ExplainRequest, diagrams: list[Diagram],
-                        folder: Path | None = None) -> list[Diagram]:
-        """Store DIAGRAMS beside the explanation, or in FOLDER, under names that no file there uses.
+    def _require_current(self, req: ExplainRequest, doc: Document) -> None:
+        """Refuse to change an explanation with content that it was not made for.
+
+        A section is explained from the lines of the file as they are, so a refresh needs the content
+        that the explanation was made from. An older explanation is replaced by pressing g.
+        """
+        if doc.blob and req.content and blob_id(req.content) != doc.blob:
+            raise EngineError("explanation_missing",
+                              "the file has changed since this explanation was made; press g to explain it again")
+
+    def _write_diagrams(self, req: ExplainRequest, diagrams: list[Diagram], folder: Path) -> list[Diagram]:
+        """Store DIAGRAMS in FOLDER, under names that no file there uses.
 
         Return them with the names they were stored under. They are written before the
         answer is stored, so the answer never links to a file that is missing. When the
         answer is not stored, the caller removes them with :meth:`_discard_diagrams`.
         """
-        if folder is None:
-            folder = self._cache.diagram_folder(str(req.project_root), req.file_relpath)
         stored: list[Diagram] = []
         try:
             for diagram in diagrams:
@@ -385,7 +553,7 @@ class Orchestrator:
                 self._cache.put(folder / final.file_name, final.file_text)
                 stored.append(final)
         except OSError as exc:
-            self._discard_diagrams(req, stored, folder=folder)
+            self._discard_diagrams(stored, folder)
             raise EngineError("internal", f"could not save a diagram: {exc.strerror or exc}",
                               retryable=True) from exc
         return stored
@@ -423,17 +591,14 @@ class Orchestrator:
             return False
         return link.symbol in lines[link.line - 1]
 
-    def _discard_diagrams(self, req: ExplainRequest, diagrams: list[Diagram],
-                          folder: Path | None = None) -> None:
-        if folder is None:
-            folder = self._cache.diagram_folder(str(req.project_root), req.file_relpath)
+    def _discard_diagrams(self, diagrams: list[Diagram], folder: Path) -> None:
         for diagram in diagrams:
             self._cache.remove_diagram_in(folder, diagram.file_name)
 
-    def _forget_diagrams(self, req: ExplainRequest, before: str, after: str) -> None:
-        """Remove the diagram files that the old document linked to and the new one does not."""
+    def _forget_diagrams(self, folder: Path, before: str, after: str) -> None:
+        """Remove the diagram files of FOLDER that the old document linked to and the new one does not."""
         for file_name in linked_files(before) - linked_files(after):
-            self._cache.remove_diagram(str(req.project_root), req.file_relpath, file_name)
+            self._cache.remove_diagram_in(folder, file_name)
 
     async def _ask_model(self, req: ExplainRequest, emit: Emit, task: str,
                          schema: dict[str, Any],
@@ -481,12 +646,11 @@ class Orchestrator:
         if stored is None:
             raise EngineError("explanation_missing",
                               "this explanation is no longer cached; press g to explain the file again")
-        _path, _text, doc = stored
+        path, _text, doc = stored
         section = _section_linking(doc, req.diagram or "")
         if section is None:
             raise EngineError("explanation_missing", "that diagram is no longer in the explanation")
-        folder = self._cache.diagram_folder(str(req.project_root), req.file_relpath)
-        diagram_path = folder / (req.diagram or "")
+        diagram_path = path.parent / (req.diagram or "")
         try:
             old_text = diagram_path.read_text(encoding="utf-8")
         except OSError as exc:
@@ -510,7 +674,7 @@ class Orchestrator:
 
         path, text, updated, _section = self._edit_section(section_req, add)
         if diagrams:
-            self._cache.put(folder / f"{stem}.previous.mmd", old_text)
+            self._cache.put(path.parent / f"{stem}.previous.mmd", old_text)
             self._cache.put(diagram_path, diagrams[0].file_text)
         await emit(self._followup_message(section_req, ctx, entry, call, path, text, updated, diagrams))
 
@@ -521,7 +685,7 @@ class Orchestrator:
         question about a line is written under that line's detail entry. Either way the answer
         is a nested heading, so the reader can fold it away.
         """
-        _path, _text, _doc, section = self._locate_section(req)  # fail before a model call when it is gone
+        stored_path, _text, _doc, section = self._locate_section(req)  # fail before a model call when it is gone
         lines = split_lines(req.content)
         extra = _line_question_values(req, section, lines) if req.line is not None else None
         ctx, call = await self._ask_model(req, emit, req.task, FOLLOW_UP_SCHEMA, extra=extra)
@@ -529,7 +693,8 @@ class Orchestrator:
             answer = normalize_answer(call.structured)
         except InvalidResponse as exc:
             raise EngineError("invalid_response", str(exc), retryable=True) from exc
-        diagrams = self._write_diagrams(req, self._checked_links(req, normalize_diagrams(call.structured)))
+        folder = stored_path.parent
+        diagrams = self._write_diagrams(req, self._checked_links(req, normalize_diagrams(call.structured)), folder)
 
         fingerprint = detail_fingerprint(lines, req.line, req.line) if req.line is not None else ""
         entry = Question(question=req.question or "", answer=with_links(answer, diagrams),
@@ -541,7 +706,7 @@ class Orchestrator:
         try:
             path, text, doc, _section = self._edit_section(req, add)
         except Exception:
-            self._discard_diagrams(req, diagrams)
+            self._discard_diagrams(diagrams, folder)
             raise
         await emit(self._followup_message(req, ctx, entry, call, path, text, doc, diagrams))
 
@@ -552,7 +717,8 @@ class Orchestrator:
         asked about the text that is being replaced. A full refresh (use_cache
         false) of the whole explanation replaces every section.
         """
-        self._locate_section(req)
+        _path, _text, stored_doc, _section = self._locate_section(req)
+        self._require_current(req, stored_doc)
         ctx, call = await self._ask_model(req, emit, SECTION_TASK, SECTION_EXPLANATION_SCHEMA)
         try:
             explanation = normalize_section_explanation(call.structured)
@@ -609,15 +775,16 @@ class Orchestrator:
         else:
             raise EngineError("explanation_missing", "that answer is no longer under the changed files list")
         root = str(req.project_root)
+        head = head_commit(root)
         key = changed_store.answer_key(removed)
-        if changed_store.forget_from_store(self._cache, root, key):
+        if head is not None and changed_store.forget_from_store(self._cache, root, head, key):
             # This explanation takes the store's answers again, which drops the copy that was removed.
-            store = changed_store.load(self._cache, root)
+            store = changed_store.load(self._cache, root, head)
             if store is not None:
-                changed_store.pull(self._cache, root, path, doc, store)
+                changed_store.pull(self._cache, changed_store.store_dir(self._cache, root, head), path, doc, store)
         text = render_document(doc)
         self._cache.put(path, text)
-        self._forget_diagrams(req, previous, text)
+        self._forget_diagrams(path.parent, previous, text)
         changed_store.forget_in_others(self._cache, root, path, key)
         await emit(self._delete_message(req, path, text, doc, task=DELETE_CHANGED_ANSWER_TASK))
 
@@ -634,6 +801,7 @@ class Orchestrator:
             raise EngineError("explanation_missing",
                               "this explanation is no longer cached; press g to explain the file again")
         _path, _text, doc = stored
+        self._require_current(req, doc)
         lines = split_lines(req.content)
         pieces = _detail_pieces(doc, len(lines))
         if req.task == DETAIL_SECTION_TASK:
@@ -704,8 +872,9 @@ class Orchestrator:
         # when the store has no list yet. Git runs before the file is read again, because it is a wait too.
         root = str(req.project_root)
         whole = req.task == DETAIL_TASK
+        head = head_commit(root)
         found = (await asyncio.to_thread(branch_changed_files, req.project_root)
-                 if whole and changed_store.needs_list(self._cache, root) else None)
+                 if whole and head is not None and changed_store.needs_list(self._cache, root, head) else None)
         # The file is read again here, so a question or a refresh made meanwhile is kept.
         fresh = self._load(req, req.explanation_key or "")
         if fresh is None:
@@ -713,9 +882,10 @@ class Orchestrator:
                               "this explanation was cleared while it was explained; press g to explain the file again")
         path, _text, current = fresh
         if whole:
-            store = changed_store.list_for(self._cache, root, found, refresh=False)
+            store = changed_store.list_for(self._cache, root, head, found, refresh=False) if head else None
             if store is not None:
-                changed_store.pull(self._cache, root, path, current, store)
+                changed_store.pull(self._cache, changed_store.store_dir(self._cache, root, head), path, current,
+                                   store)
             elif current.changed_files is None:
                 _set_changed_files(current, None)
         by_group: dict[tuple[int, int], list[DetailLine]] = {}
@@ -747,11 +917,12 @@ class Orchestrator:
             raise EngineError("explanation_missing",
                               "this explanation is no longer cached; press g to explain the file again")
         path, _text, doc = stored
-        store = changed_store.list_for(self._cache, root, found, refresh=True)
-        if store is None:
+        head = head_commit(root)
+        store = changed_store.list_for(self._cache, root, head, found, refresh=True) if head else None
+        if store is None or head is None:
             _set_changed_files(doc, None)
         else:
-            changed_store.pull(self._cache, root, path, doc, store)
+            changed_store.pull(self._cache, changed_store.store_dir(self._cache, root, head), path, doc, store)
         text = render_document(doc)
         self._cache.put(path, text)
         await emit(self._detail_message(req, path, text, doc, cost_usd=None, duration_ms=0))
@@ -829,8 +1000,9 @@ class Orchestrator:
                               "this explanation is no longer cached; press g to explain the file again")
         path, _text, doc = stored
         root = str(req.project_root)
-        store = changed_store.load(self._cache, root)
-        if store is None or store.changed_files is None:
+        head = head_commit(root)
+        store = changed_store.load(self._cache, root, head) if head else None
+        if store is None or store.changed_files is None or head is None:
             raise EngineError("explanation_missing",
                               "the changed files are not listed yet; press D first")
         ctx, call = await self._ask_model(req, emit, CHANGED_QUESTION_TASK, FOLLOW_UP_SCHEMA,
@@ -839,26 +1011,26 @@ class Orchestrator:
             answer = normalize_answer(call.structured)
         except InvalidResponse as exc:
             raise EngineError("invalid_response", str(exc), retryable=True) from exc
-        store_folder = self._cache.project_folder_path(root)
+        store_folder = changed_store.store_dir(self._cache, root, head)
         diagrams = self._write_diagrams(
             req, _listed_file_links(store, normalize_diagrams(call.structured, file_links=True)),
-            folder=store_folder)
+            store_folder)
         created_at = _timestamp()
         # Read again after the model ran, so an answer or a change to the list made meanwhile is kept.
-        store = changed_store.load(self._cache, root)
+        store = changed_store.load(self._cache, root, head)
         stored = self._load(req, req.explanation_key or "")
         if stored is None or store is None or store.changed_files is None:
-            self._discard_diagrams(req, diagrams, folder=store_folder)
+            self._discard_diagrams(diagrams, store_folder)
             raise EngineError("explanation_missing",
                               "the changed files are no longer listed; press D first")
         path, _text, doc = stored
         store.changed_answers.extend(_changed_answers(req.question or "", answer, diagrams, created_at))
         try:
-            changed_store.save(self._cache, root, store)
+            changed_store.save(self._cache, root, head, store)
         except Exception:
-            self._discard_diagrams(req, diagrams, folder=store_folder)
+            self._discard_diagrams(diagrams, store_folder)
             raise
-        changed_store.pull(self._cache, root, path, doc, store)
+        changed_store.pull(self._cache, store_folder, path, doc, store)
         text = render_document(doc)
         self._cache.put(path, text)
         # The diagrams as this explanation keeps them, under the names of its own copies.

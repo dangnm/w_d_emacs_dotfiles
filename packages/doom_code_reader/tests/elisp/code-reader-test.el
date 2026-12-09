@@ -983,11 +983,17 @@ Sections are folded to one line each, so thirty of them are more than the pane s
 
 (defun code-reader-test--saved-file (project-root state key model)
   "Write a saved whole-file explanation of lisp/sample.el, where the engine writes it.
-It goes under PROJECT-ROOT's folder in STATE's cache, in the file's path, with KEY and
-MODEL in its header.  Return its path."
-  (let* ((folder (expand-file-name "lisp/sample.el"
-                                   (expand-file-name (code-reader-cache-project-folder project-root)
-                                                     (expand-file-name "cache/" state))))
+It goes under PROJECT-ROOT's folder in STATE's cache, in the file's path, in the folder
+of the file's content (its blob id, as the file is on disk now), with KEY and MODEL in
+its header.  Return its path."
+  (let* ((file (expand-file-name "lisp/sample.el" project-root))
+         (blob (with-temp-buffer
+                 (insert-file-contents file)
+                 (code-reader-cache--blob (buffer-string))))
+         (folder (expand-file-name blob
+                                   (expand-file-name "lisp/sample.el"
+                                                     (expand-file-name (code-reader-cache-project-folder project-root)
+                                                                       (expand-file-name "cache/" state)))))
          (path (expand-file-name (format "whole-file-English-%s.org" (substring key 0 8)) folder)))
     (make-directory folder t)
     (with-temp-file path
@@ -1052,6 +1058,16 @@ where the saved explanation's header names MODEL-VAR's value."
     (should (equal (code-reader-view-cache-path view) saved))
     (should (equal (plist-get (car (code-reader-view-sections view)) :id) "saved-s1"))
     (should (equal (code-reader-view-task view) "explain_file"))))
+
+(ert-deftest code-reader-test-an-edited-file-has-no-saved-explanation-until-the-engine-makes-one ()
+  "An edit gives the text another blob id, so the explanation saved for the old text is not shown."
+  (code-reader-test--with-saved-project "default"
+    (setq view (code-reader-session-view-for buffer))
+    (should (code-reader-cache-find view))
+    (with-current-buffer buffer
+      (goto-char (point-max))
+      (insert ";; an edit\n"))
+    (should-not (code-reader-cache-find view))))
 
 (ert-deftest code-reader-test-a-saved-explanation-made-with-another-model-is-not-shown ()
   "A saved explanation made with another model is not shown, so the engine makes a new one."

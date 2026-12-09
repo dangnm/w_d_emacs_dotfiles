@@ -1,14 +1,14 @@
-"""The Changed files list and the answers under it, kept once for each project.
+"""The Changed files list and the answers under it, kept once for each commit of a project.
 
-The list and its answers are the same whichever file was explained, so they are kept in a store:
-the file ``changed_files.org`` in the project's folder, beside the folders of its explanations.
-The diagrams of the store's answers sit beside it.
+The list and its answers describe a commit: the files that the branch changed at that commit, and
+the questions asked about them. So they are kept in a store, the file ``changed_files.org`` in the
+commit's folder (see engine/cache.py), with the diagrams of its answers beside it.
 
 An explanation takes its list and answers from the store, and copies their diagrams into its own
 folder, where its links find them. A question or a diagram is written to the store first, and then
-copied out to the explanation that asked. The other explanations take the store's answers the next
-time their list is worked out (a new explanation, a full refresh, D or s). Deleting an answer also
-removes its copies from the other explanations at once.
+copied out to the explanation that asked. The other explanations of the same content take the
+store's answers the next time their list is worked out (a new explanation, a full refresh, D or s).
+Deleting an answer also removes its copies from the other explanations at once.
 
 An answer is identified by its CREATED time, its question and its heading (the diagram's title). A
 copy keeps all three, though its file name may differ, so the heading is what matches it.
@@ -27,6 +27,7 @@ from engine.diagrams import DIAGRAM_SUFFIX, linked_files
 from engine.org import CHANGED_ANSWER_KIND, ChangedAnswer, Document, DocumentError
 from engine.org import parse as parse_document
 from engine.org import render as render_document
+from engine.versions import indexed_files
 
 log = logging.getLogger(__name__)
 
@@ -40,14 +41,19 @@ def answer_key(answer: ChangedAnswer) -> AnswerKey:
     return answer.created_at, answer.question, answer.title
 
 
-def store_path(cache: ExplanationCache, project_root: str) -> Path:
-    return cache.project_folder_path(project_root) / STORE_NAME
+def store_dir(cache: ExplanationCache, project_root: str, head: str) -> Path:
+    """Return the folder of the store of the commit HEAD."""
+    return cache.commit_folder(project_root, head)
 
 
-def load(cache: ExplanationCache, project_root: str) -> Document | None:
-    """Return the project's store, or None when there is none yet or it cannot be read."""
+def store_path(cache: ExplanationCache, project_root: str, head: str) -> Path:
+    return store_dir(cache, project_root, head) / STORE_NAME
+
+
+def load(cache: ExplanationCache, project_root: str, head: str) -> Document | None:
+    """Return the store of the commit HEAD, or None when there is none yet or it cannot be read."""
     try:
-        text = store_path(cache, project_root).read_text(encoding="utf-8")
+        text = store_path(cache, project_root, head).read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError):
@@ -60,47 +66,47 @@ def load(cache: ExplanationCache, project_root: str) -> Document | None:
         return None
 
 
-def save(cache: ExplanationCache, project_root: str, store: Document) -> None:
-    cache.put(store_path(cache, project_root), render_document(store))
+def save(cache: ExplanationCache, project_root: str, head: str, store: Document) -> None:
+    cache.put(store_path(cache, project_root, head), render_document(store))
 
 
-def needs_list(cache: ExplanationCache, project_root: str) -> bool:
-    """Return True when the store has no list, so that git must work one out."""
-    store = load(cache, project_root)
+def needs_list(cache: ExplanationCache, project_root: str, head: str) -> bool:
+    """Return True when the store of the commit HEAD has no list, so that git must work one out."""
+    store = load(cache, project_root, head)
     return store is None or store.changed_files is None
 
 
-def list_for(cache: ExplanationCache, project_root: str, found: ChangedFiles | None, *,
+def list_for(cache: ExplanationCache, project_root: str, head: str, found: ChangedFiles | None, *,
              refresh: bool) -> Document | None:
-    """Return the store with its list.
+    """Return the store of the commit HEAD, with its list.
 
     The list is taken from FOUND, which git worked out, when the store has none, or when REFRESH.
     Return None when there is no list: the store has none, and git could not compare the branch.
     The store's answers are kept when its list is worked out again.
     """
-    store = load(cache, project_root)
+    store = load(cache, project_root, head)
     if store is not None and store.changed_files is not None and not refresh:
         return store
     if found is None:
         return None
     if store is None:
-        store = create(cache, project_root)
+        store = create(cache, project_root, head)
     store.changed_files = list(found.files)
     store.changed_base = found.base
-    save(cache, project_root, store)
+    save(cache, project_root, head, store)
     return store
 
 
-def create(cache: ExplanationCache, project_root: str) -> Document:
-    """Return a store with no list yet, holding the answers that the explanations already have.
+def create(cache: ExplanationCache, project_root: str, head: str) -> Document:
+    """Return a store with no list yet, holding the answers of the commit's explanations.
 
-    A store is made again when it is missing, so the answers the explanations hold are gathered
-    into it, and none is lost.
+    A store is made again when it is missing. The answers come from the explanations that were
+    recorded at this commit, so none of them is lost.
     """
     store = Document(file="Changed files", project=project_root)
-    folder = cache.project_folder_path(project_root)
+    folder = store_dir(cache, project_root, head)
     seen: set[AnswerKey] = set()
-    for answer, source in gather(cache, project_root):
+    for answer, source in gather(cache, project_root, head):
         key = answer_key(answer)
         if key in seen:
             continue
@@ -111,25 +117,32 @@ def create(cache: ExplanationCache, project_root: str) -> Document:
     return store
 
 
-def gather(cache: ExplanationCache, project_root: str) -> list[tuple[ChangedAnswer, Path]]:
-    """Return the answers that the project's explanations hold, each with the folder of its diagram.
+def gather(cache: ExplanationCache, project_root: str, head: str) -> list[tuple[ChangedAnswer, Path]]:
+    """Return the answers of the explanations recorded at the commit HEAD, each with its folder.
 
     The answers are in the order they were asked.
     """
     found: list[tuple[ChangedAnswer, Path]] = []
-    for path in cache.project_documents(project_root):
+    for file_relpath, blob in indexed_files(cache, project_root, head).items():
         try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            folder = cache.explanation_folder(project_root, file_relpath, blob)
+        except ValueError:
             continue
-        if CHANGED_ANSWER_KIND not in text:
+        if not folder.is_dir():
             continue
-        try:
-            held = parse_document(text).changed_answers
-        except DocumentError:
-            log.warning("skipped an unreadable explanation while making the changed files store")
-            continue
-        found += [(answer, path.parent) for answer in held if answer.created_at]
+        for path in sorted(folder.glob("*.org")):
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if CHANGED_ANSWER_KIND not in text:
+                continue
+            try:
+                held = parse_document(text).changed_answers
+            except DocumentError:
+                log.warning("skipped an unreadable explanation while making the changed files store")
+                continue
+            found += [(answer, folder) for answer in held if answer.created_at]
     found.sort(key=lambda pair: pair[0].created_at)
     return found
 
@@ -155,14 +168,14 @@ def adopt(cache: ExplanationCache, source: Path, folder: Path, answer: ChangedAn
     return replace(answer, file=name, answer=_relink(answer.answer, answer.file, name))
 
 
-def pull(cache: ExplanationCache, project_root: str, path: Path, doc: Document, store: Document) -> None:
-    """Make DOC's list and answers those of the store, with their diagrams copied into PATH's folder.
+def pull(cache: ExplanationCache, store_folder: Path, path: Path, doc: Document, store: Document) -> None:
+    """Make DOC's list and answers those of the STORE, with their diagrams copied into PATH's folder.
 
-    A copy that DOC already has is kept under its name, so a pull does not copy a diagram again.
-    The copies that the store no longer has are removed.
+    STORE_FOLDER is the folder of the store, where the diagrams of its answers are. A copy that DOC
+    already has is kept under its name, so a pull does not copy a diagram again. The copies that the
+    store no longer has are removed.
     """
     folder = path.parent
-    store_folder = cache.project_folder_path(project_root)
     held = {answer_key(answer): answer for answer in doc.changed_answers}
     kept: set[str] = set()
     answers: list[ChangedAnswer] = []
@@ -185,12 +198,13 @@ def pull(cache: ExplanationCache, project_root: str, path: Path, doc: Document, 
     doc.changed_base = store.changed_base
 
 
-def forget_from_store(cache: ExplanationCache, project_root: str, key: AnswerKey) -> bool:
-    """Remove the answer with KEY from the store, with its diagram file when no answer links to it.
+def forget_from_store(cache: ExplanationCache, project_root: str, head: str, key: AnswerKey) -> bool:
+    """Remove the answer with KEY from the store of the commit HEAD, with its diagram file when no
+    answer links to it.
 
     Return False when there is no store.
     """
-    store = load(cache, project_root)
+    store = load(cache, project_root, head)
     if store is None:
         return False
     before = render_document(store)
@@ -200,10 +214,10 @@ def forget_from_store(cache: ExplanationCache, project_root: str, key: AnswerKey
             break
     after = render_document(store)
     if after != before:
-        folder = cache.project_folder_path(project_root)
+        folder = store_dir(cache, project_root, head)
         for name in linked_files(before) - linked_files(after):
             cache.remove_diagram_in(folder, name)
-        save(cache, project_root, store)
+        save(cache, project_root, head, store)
     return True
 
 

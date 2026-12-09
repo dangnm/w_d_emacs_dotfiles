@@ -19,6 +19,7 @@ from unittest import mock
 
 from engine import protocol
 from engine.cache import ExplanationCache, project_folder
+from engine.versions import WORKING_KEEP
 from engine.claude.cli import build_env, run_claude
 from engine.claude.session import SessionStore
 from engine.diagrams import Link
@@ -413,32 +414,42 @@ class ServerTests(PipelineCase):
 
 
 class CacheUntilRefreshTests(PipelineCase):
-    async def test_edited_source_keeps_the_explanation_until_it_is_refreshed(self) -> None:
+    async def test_an_edited_source_is_a_new_version_carried_from_the_old_one(self) -> None:
         with EnvPatch(fake_env(self.state_file, self.argv_log)):
             orchestrator, _ = self._orchestrator()
             first = Collector()
             await orchestrator.handle_explain(explain_message(self.project, self.source, request_id="c-1"),
                                               first, "o")
             self.assertFalse(first.of_type("result")[0]["cache_hit"])
+            first_blob = parse_document(first.of_type("result")[0]["document"]).blob
 
-            # The file was edited: the cached explanation is still served.
+            # The file was edited: it is another version. Only the new line is explained again, and the rest of
+            # the explanation is carried over.
             edited = self.source.read_text(encoding="utf-8") + "\n;; a new comment line\n"
             again = Collector()
             await orchestrator.handle_explain(
                 explain_message(self.project, self.source, request_id="c-2", content=edited), again, "o")
-            self.assertTrue(again.of_type("result")[0]["cache_hit"], again.messages)
-            self.assertEqual(len(self._calls()), 1)
+            self.assertFalse(again.of_type("result")[0]["cache_hit"], again.messages)
+            new_doc = parse_document(again.of_type("result")[0]["document"])
+            self.assertEqual(new_doc.carried_from, first_blob)
+            self.assertNotEqual(new_doc.blob, first_blob)
+            self.assertEqual(len(self._calls()), 2, "one call for the new line, none for the rest")
 
-            # Refreshing (use_cache false) makes a new call and replaces the entry.
-            refreshed = Collector()
-            await orchestrator.handle_explain(
-                explain_message(self.project, self.source, request_id="c-3", content=edited, use_cache=False),
-                refreshed, "o")
-            self.assertFalse(refreshed.of_type("result")[0]["cache_hit"])
+            # The original text still has its own explanation, which is served from the cache.
+            original = Collector()
+            await orchestrator.handle_explain(explain_message(self.project, self.source, request_id="c-3"),
+                                              original, "o")
+            self.assertTrue(original.of_type("result")[0]["cache_hit"], original.messages)
             self.assertEqual(len(self._calls()), 2)
 
+            # Refreshing (use_cache false) explains the edited text in full, and replaces its entry.
+            refreshed = Collector()
+            await orchestrator.handle_explain(
+                explain_message(self.project, self.source, request_id="c-4", content=edited, use_cache=False),
+                refreshed, "o")
+            self.assertFalse(refreshed.of_type("result")[0]["cache_hit"])
+            self.assertEqual(len(self._calls()), 3)
 
-class SectionRefreshPipelineTests(PipelineCase):
     async def test_refresh_changes_one_section_until_the_explanation_is_regenerated(self) -> None:
         with EnvPatch(fake_env(self.state_file, self.argv_log)):
             orchestrator, _ = self._orchestrator()
@@ -594,7 +605,8 @@ class FollowUpPipelineTests(PipelineCase):
         with EnvPatch(fake_env(self.state_file, self.argv_log)):
             orchestrator, _ = self._orchestrator()
             explained = await self._explain_file(orchestrator)
-            self.assertEqual(orchestrator.handle_clear_cache()["removed"], 1)
+            # The explanation, its source text, the file's versions, and nothing else.
+            self.assertEqual(orchestrator.handle_clear_cache()["removed"], 3)
             calls_before = len(self._calls())
             asked = explain_message(self.project, self.source, task="follow_up", target=(1, 7),
                                     question="Still there?", view="view-chat-3", request_id="f-3",
@@ -1091,7 +1103,8 @@ class DiagramPipelineTests(PipelineCase):
             explained = await self._explain(orchestrator)
             await self._ask(orchestrator, explained, "Draw checkoutUrl?", "d-1")
             removed = orchestrator.handle_clear_cache()["removed"]
-        self.assertEqual(removed, 2, "one explanation and one diagram")
+        # The explanation, its source text, the file's versions, and the diagram.
+        self.assertEqual(removed, 4)
         self.assertEqual(self._diagram_files(explained), [])
 
     async def test_a_diagram_is_removed_when_its_answer_cannot_be_stored(self) -> None:
@@ -1368,20 +1381,25 @@ class ChangedFilesPipelineTests(PipelineCase):
         self.assertEqual(parse_document(refreshed["document"]).changed_files, ["lisp/sample.el"])
 
     async def test_a_whole_file_detail_works_out_the_changed_files_when_there_is_no_list(self) -> None:
-        # The explanation is made before the project is a repository, so it has no list yet.
+        # The explanation is made before the project is a repository, so it has no list yet. The branch
+        # then adds a file and leaves the explained one alone, as a detail needs its content unchanged.
         with EnvPatch(fake_env(self.state_file, self.argv_log)):
             orchestrator, _ = self._orchestrator()
             explained = await self._explain(orchestrator)
             self.assertIsNone(parse_document(explained["document"]).changed_files)
-            self._start_feature_branch()
+            _git_in(self.project, "init", "-q", "-b", "main")
+            _git_in(self.project, "add", "-A")
+            _git_in(self.project, "commit", "-q", "-m", "base")
+            _git_in(self.project, "checkout", "-q", "-b", "feature")
+            self._commit_new_file("extra.txt")
             emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
         self.assertEqual(emit.of_type("error"), [], emit.messages)
         result = emit.of_type("result")[0]
         doc = parse_document(result["document"])
-        self.assertEqual(doc.changed_files, ["lisp/sample.el"])
+        self.assertEqual(doc.changed_files, ["extra.txt"])
         self.assertEqual(doc.changed_base, "main")
         stored = parse_document(Path(result["cache_path"]).read_text(encoding="utf-8"))
-        self.assertEqual(stored.changed_files, ["lisp/sample.el"])
+        self.assertEqual(stored.changed_files, ["extra.txt"])
 
     async def test_a_whole_file_detail_keeps_a_list_that_is_already_there(self) -> None:
         self._start_feature_branch()
@@ -1389,11 +1407,17 @@ class ChangedFilesPipelineTests(PipelineCase):
             orchestrator, _ = self._orchestrator()
             explained = await self._explain(orchestrator)
             await self._send(orchestrator, explained, task="explain_detail", request_id="d-1")
+            again = await self._send(orchestrator, explained, task="explain_detail", request_id="d-2")
+            self.assertEqual(parse_document(again.of_type("result")[0]["document"]).changed_files, ["lisp/sample.el"],
+                             "the same commit keeps its list")
+            head = self._head()
             self._commit_new_file("extra.txt")
-            emit = await self._send(orchestrator, explained, task="explain_detail", request_id="d-2")
-        self.assertEqual(emit.of_type("error"), [], emit.messages)
-        doc = parse_document(emit.of_type("result")[0]["document"])
-        self.assertEqual(doc.changed_files, ["lisp/sample.el"])
+            moved = await self._send(orchestrator, explained, task="explain_detail", request_id="d-3")
+        self.assertEqual(moved.of_type("error"), [], moved.messages)
+        self.assertEqual(parse_document(moved.of_type("result")[0]["document"]).changed_files,
+                         ["extra.txt", "lisp/sample.el"], "a new commit has its own list")
+        self.assertEqual(parse_document(self._store_path(head).read_text(encoding="utf-8")).changed_files,
+                         ["lisp/sample.el"], "the earlier commit keeps its list")
 
     async def test_s_on_the_list_works_it_out_again_and_asks_claude_nothing(self) -> None:
         self._start_feature_branch()
@@ -1744,9 +1768,14 @@ class ChangedFilesPipelineTests(PipelineCase):
         self.assertEqual(parse_document(created["document"]).changed_answers, [])
         self.assertEqual(self._diagram_names(created), [])
 
-    def _store_path(self) -> Path:
-        """The project's Changed files store: the file in the project's own folder of the cache."""
-        return self.state / "cache" / project_folder(str(self.project)) / "changed_files.org"
+    def _head(self) -> str:
+        return subprocess.run(["git", "-C", str(self.project), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def _store_path(self, head: str | None = None) -> Path:
+        """The Changed files store of a commit (HEAD by default): the file in that commit's folder."""
+        commit = head or self._head()
+        return self.state / "cache" / project_folder(str(self.project)) / "commits" / commit / "changed_files.org"
 
     async def test_deleting_an_answer_removes_its_copies_from_the_other_explanations(self) -> None:
         self._start_feature_branch()
@@ -1801,16 +1830,19 @@ class ChangedFilesPipelineTests(PipelineCase):
         cache = ExplanationCache(self.state / "cache")
         self.assertNotIn(self._store_path(), cache.project_documents(str(self.project)))
 
-    async def test_a_new_explanation_takes_the_list_from_the_store_without_working_it_out_again(self) -> None:
+    async def test_a_new_explanation_takes_the_list_from_the_store_of_its_commit(self) -> None:
         self._start_feature_branch()
         with EnvPatch(fake_env(self.state_file, self.argv_log)):
             orchestrator, _ = self._orchestrator()
-            await self._explain(orchestrator)
+            explained = await self._explain(orchestrator)
+            head = self._head()
+            # The branch gains a commit that the store does not know. Working the list out again would show it.
             self._commit_new_file("extra.txt")
             other = self._add_other_file("lisp/other.el")
-            created = await self._explain(orchestrator, request_id="g-2", source=other)
-        self.assertEqual(parse_document(created["document"]).changed_files, ["lisp/sample.el"])
-        self.assertEqual(parse_document(self._store_path().read_text(encoding="utf-8")).changed_files,
+            created = await self._explain(orchestrator, request_id="g-2", source=other, use_cache=False)
+            self.assertEqual(parse_document(created["document"]).changed_files, ["extra.txt", "lisp/sample.el"])
+        self.assertEqual(parse_document(explained["document"]).changed_files, ["lisp/sample.el"])
+        self.assertEqual(parse_document(self._store_path(head).read_text(encoding="utf-8")).changed_files,
                          ["lisp/sample.el"])
 
     async def test_s_updates_the_store_and_another_explanation_takes_the_list_at_its_next_detail(self) -> None:
@@ -1878,6 +1910,130 @@ class ChangedFilesPipelineTests(PipelineCase):
         self.assertEqual(self._store_diagram_names(), [])
         self.assertEqual(parse_document(Path(explained["cache_path"]).read_text(encoding="utf-8")).changed_answers,
                          [])
+
+
+class VersionPipelineTests(PipelineCase):
+    """Explanations kept under the content they explain: commits, working copies, and carrying over."""
+
+    def _init_repo(self) -> None:
+        _git_in(self.project, "init", "-q", "-b", "main")
+        _git_in(self.project, "add", "-A")
+        _git_in(self.project, "commit", "-q", "-m", "base")
+
+    def _head(self) -> str:
+        return subprocess.run(["git", "-C", str(self.project), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def _commit_source(self, text: str) -> None:
+        self.source.write_text(text, encoding="utf-8")
+        _git_in(self.project, "add", "-A")
+        _git_in(self.project, "commit", "-q", "-m", "change the source")
+
+    def _commit_other(self, name: str) -> None:
+        (self.project / name).write_text("other\n", encoding="utf-8")
+        _git_in(self.project, "add", "-A")
+        _git_in(self.project, "commit", "-q", "-m", f"add {name}")
+
+    def _folder(self) -> Path:
+        return self.state / "cache" / project_folder(str(self.project)) / "lisp" / "sample.el"
+
+    async def _explain(self, orchestrator, request_id: str = "v-1", **overrides) -> dict:
+        emit = Collector()
+        await orchestrator.handle_explain(explain_message(self.project, self.source, request_id=request_id,
+                                                          **overrides), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        return emit.of_type("result")[0]
+
+    async def test_the_same_content_on_another_commit_is_served_from_its_explanation(self) -> None:
+        self._init_repo()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            first = await self._explain(orchestrator)
+            self._commit_other("extra.txt")
+            again = await self._explain(orchestrator, request_id="v-2")
+        self.assertTrue(again["cache_hit"])
+        self.assertEqual(len(self._calls()), 1)
+        self.assertEqual(parse_document(again["document"]).blob, parse_document(first["document"]).blob)
+
+    async def test_a_reverted_file_is_served_from_its_earlier_explanation(self) -> None:
+        self._init_repo()
+        original = self.source.read_text(encoding="utf-8")
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            first = await self._explain(orchestrator)
+            self._commit_source(original + "\n;; a new comment line\n")
+            edited = await self._explain(orchestrator, request_id="v-2")
+            self.assertFalse(edited["cache_hit"])
+            self._commit_source(original)
+            reverted = await self._explain(orchestrator, request_id="v-3")
+        self.assertTrue(reverted["cache_hit"])
+        self.assertEqual(parse_document(reverted["document"]).blob, parse_document(first["document"]).blob)
+        self.assertEqual(len(self._calls()), 2, "the first explanation, and one call for the new line")
+
+    async def test_a_committed_version_is_indexed_for_its_commit_and_for_main(self) -> None:
+        self._init_repo()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            result = await self._explain(orchestrator)
+        blob = parse_document(result["document"]).blob
+        index = json.loads((self.state / "cache" / project_folder(str(self.project)) / "commits" / self._head()
+                            / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual(index["files"], {"lisp/sample.el": blob})
+        self.assertEqual(blob, subprocess.run(["git", "-C", str(self.project), "rev-parse", "HEAD:./lisp/sample.el"],
+                                              capture_output=True, text=True, check=True).stdout.strip())
+
+    async def test_working_copies_are_kept_to_the_last_ten(self) -> None:
+        self._init_repo()
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            await self._explain(orchestrator)
+            text = self.source.read_text(encoding="utf-8")
+            for number in range(WORKING_KEEP + 2):
+                text += f";; working edit {number}\n"
+                self.source.write_text(text, encoding="utf-8")
+                await self._explain(orchestrator, request_id=f"w-{number}")
+        listed = json.loads((self._folder() / ".versions.json").read_text(encoding="utf-8"))["working"]
+        self.assertEqual(len(listed), WORKING_KEEP)
+        versions = [path for path in self._folder().iterdir() if path.is_dir()]
+        self.assertEqual(len(versions), WORKING_KEEP + 1, "the committed content and the working copies")
+
+    async def test_a_change_inside_a_section_is_explained_in_full_not_carried(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            await self._explain(orchestrator)
+            self.source.write_text(self.source.read_text(encoding="utf-8").replace("(+ a b)", "(+ a b 0)"),
+                                   encoding="utf-8")
+            edited = await self._explain(orchestrator, request_id="v-2")
+        self.assertEqual(parse_document(edited["document"]).carried_from, "")
+        self.assertEqual(len(self._calls()), 2, "the file is explained again, in full")
+
+    async def test_a_carried_version_keeps_the_questions_on_its_unchanged_sections(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            asked = explain_message(self.project, self.source, task="follow_up", target=(1, 7),
+                                    question="Still there?", view="view-v", request_id="f-1",
+                                    explanation_key=explained["explanation_key"])
+            emit = Collector()
+            await orchestrator.handle_explain(asked, emit, "o")
+            self.assertEqual(emit.of_type("error"), [], emit.messages)
+            self.source.write_text(self.source.read_text(encoding="utf-8") + "\n;; appended\n", encoding="utf-8")
+            later = await self._explain(orchestrator, request_id="v-2")
+        doc = parse_document(later["document"])
+        self.assertEqual(doc.carried_from, parse_document(explained["document"]).blob)
+        self.assertEqual([entry.question for entry in doc.sections[0].followups], ["Still there?"])
+
+    async def test_a_section_refresh_is_refused_for_content_the_explanation_was_not_made_for(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            self.source.write_text(self.source.read_text(encoding="utf-8").replace("(+ a b)", "(+ a b 0)"),
+                                   encoding="utf-8")
+            emit = Collector()
+            await orchestrator.handle_explain(
+                explain_message(self.project, self.source, task="explain_section", target=(1, 7), request_id="s-1",
+                                explanation_key=explained["explanation_key"]), emit, "o")
+        self.assertEqual([error["code"] for error in emit.of_type("error")], ["explanation_missing"])
 
 
 if __name__ == "__main__":

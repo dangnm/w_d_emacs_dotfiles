@@ -91,6 +91,8 @@ _TITLE_KEYWORD = re.compile(r"^#\+TITLE: ?(.*)$")
 _PROJECT_KEYWORD = re.compile(r"^#\+PROJECT: ?(.*)$")
 _KEY_KEYWORD = re.compile(r"^#\+KEY: ?(.*)$")
 _MODEL_KEYWORD = re.compile(r"^#\+MODEL: ?(.*)$")
+_BLOB_KEYWORD = re.compile(r"^#\+BLOB: ?(.*)$")
+_CARRIED_KEYWORD = re.compile(r"^#\+CARRIED_FROM: ?(.*)$")
 
 
 class DocumentError(Exception):
@@ -169,6 +171,11 @@ class Document:
     project: str = ""
     key: str = ""
     model: str = ""
+    # The git blob id of the file content this explanation describes (see engine/versions.py). Empty
+    # for an explanation saved before versions existed. ``carried_from`` is the blob of the earlier
+    # version whose unchanged sections were carried over, or empty when it was explained in full.
+    blob: str = ""
+    carried_from: str = ""
     summary: str = ""
     sections: list[Section] = field(default_factory=list)
     dependencies: list[str] = field(default_factory=list)
@@ -314,6 +321,10 @@ def render(doc: Document) -> str:
         out.append(f"#+KEY: {_one_line(doc.key)}")
     if doc.model:
         out.append(f"#+MODEL: {_one_line(doc.model)}")
+    if doc.blob:
+        out.append(f"#+BLOB: {_one_line(doc.blob)}")
+    if doc.carried_from:
+        out.append(f"#+CARRIED_FROM: {_one_line(doc.carried_from)}")
     out += ["#+STARTUP: overview", "#+OPTIONS: ^:nil", ""]
     if doc.summary.strip():
         out += ["* Summary", *_drawer([("KIND", SUMMARY_KIND)]), *_body(doc.summary), ""]
@@ -513,7 +524,8 @@ def _parse_section(heading: str, props: dict[str, str], body: list[str]) -> Sect
 def _read_header_keyword(line: str, doc: Document) -> None:
     """Fill in ``doc`` from one ``#+KEYWORD:`` line of the header, if it is one."""
     for pattern, attr in ((_TITLE_KEYWORD, "file"), (_PROJECT_KEYWORD, "project"), (_KEY_KEYWORD, "key"),
-                          (_MODEL_KEYWORD, "model")):
+                          (_MODEL_KEYWORD, "model"), (_BLOB_KEYWORD, "blob"),
+                          (_CARRIED_KEYWORD, "carried_from")):
         match = pattern.match(line)
         if match:
             setattr(doc, attr, match.group(1).strip())
