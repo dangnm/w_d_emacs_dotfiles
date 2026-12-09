@@ -50,6 +50,7 @@ Put the values in one file outside the repository:
 ```sh
 # ~/.config/doom-code-reader/env.sh
 # Private: keep permissions at 600, and never commit this file.
+# A model that goes through LiteLLM must start with litellm/ (section 1).
 export DOOM_CODE_READER_MODEL="litellm/gemini/gemini-3.1-flash-lite"
 export LITELLM_BASE_URL="<address from your company's LiteLLM setup>"
 export LITELLM_API_KEY="<your LiteLLM key>"
