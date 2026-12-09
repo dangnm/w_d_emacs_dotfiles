@@ -282,5 +282,82 @@ class LiteLLMRouteTests(unittest.TestCase):
         self.assertNotIn("google-direct-key", json.dumps(request))
 
 
+class _EffortProxyHandler(BaseHTTPRequestHandler):
+    """Answers chat requests with a submit_result call. With REJECT set, it refuses reasoning_effort (400)."""
+
+    script: list[dict[str, Any]] = []
+    seen: list[dict[str, Any]] = []
+    reject = False
+
+    def do_POST(self) -> None:  # noqa: N802 - the name the HTTP server requires
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        type(self).seen.append(body)
+        if type(self).reject and "reasoning_effort" in body:
+            status = 400
+            payload: dict[str, Any] = {"error": {
+                "message": "Unsupported parameter: reasoning_effort is not supported by this model.",
+                "type": "invalid_request_error", "code": "unsupported_parameter"}}
+        else:
+            status = 200
+            payload = type(self).script.pop(0)
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args: Any) -> None:
+        return
+
+
+@unittest.skipUnless(HAVE["openai"] and HAVE["jsonschema"], "openai or jsonschema is not installed")
+class ReasoningEffortTests(unittest.TestCase):
+    """The effort setting of the CLI reaches the model; a model that refuses it answers without it."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        (self.root / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _answer(self, reject: bool) -> tuple[Any, list[dict[str, Any]]]:
+        from engine.api.call import run_task
+        from engine.api.sandbox import Sandbox
+
+        submit = {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call_submit", "type": "function",
+            "function": {"name": "submit_result", "arguments": json.dumps({"answer": "done"})}}]}
+        handler = type("Handler", (_EffortProxyHandler,), {
+            "script": [_completion(submit, "tool_calls")], "seen": [], "reject": reject})
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            route = resolve("litellm/openai/gpt-6-sol", {
+                "LITELLM_API_KEY": "gateway-key",
+                "LITELLM_BASE_URL": f"http://127.0.0.1:{server.server_address[1]}/v1"})
+            result = asyncio.run(run_task(route=route, system="You explain code.", user="Question?",
+                                          schema=SCHEMA, sandbox=Sandbox(self.root), timeout=30,
+                                          progress=lambda info: None, effort="high"))
+        finally:
+            server.shutdown()
+            server.server_close()
+        return result, handler.seen
+
+    def test_the_effort_setting_is_sent_to_the_model(self) -> None:
+        result, seen = self._answer(reject=False)
+        self.assertEqual(result.structured, {"answer": "done"})
+        self.assertEqual(seen[0]["reasoning_effort"], "high")
+
+    def test_a_model_that_refuses_the_effort_setting_answers_without_it(self) -> None:
+        result, seen = self._answer(reject=True)
+        self.assertEqual(result.structured, {"answer": "done"})
+        self.assertEqual(seen[0]["reasoning_effort"], "high")
+        self.assertNotIn("reasoning_effort", seen[1])
+
+
 if __name__ == "__main__":
     unittest.main()

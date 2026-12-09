@@ -6,21 +6,30 @@ A LiteLLM proxy speaks the same API, so it uses this adapter too, with its own a
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from openai import AsyncOpenAI
 
-from engine.api.adapters import map_error
+from engine.api.adapters import map_error, per_call_timeout, rejects_parameter
 from engine.api.route import Route
 from engine.api.types import INVALID_ARGUMENTS, ToolCall, ToolReply, ToolSpec, Turn, Usage
+
+log = logging.getLogger(__name__)
+
+# The reasoning effort levels that Chat Completions takes. The levels above high are sent as high.
+_REASONING_EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
 
 
 class OpenAIAdapter:
     def __init__(self, route: Route, tools: list[ToolSpec], system: str, *, max_output_tokens: int,
-                 timeout: float) -> None:
+                 timeout: float, effort: str | None = None) -> None:
         self._route = route
-        self._client = AsyncOpenAI(api_key=route.api_key, base_url=route.base_url, timeout=timeout, max_retries=2)
+        # One retry at most: a stuck call should end in minutes, not in several timeouts in a row.
+        self._client = AsyncOpenAI(api_key=route.api_key, base_url=route.base_url,
+                                   timeout=per_call_timeout(timeout), max_retries=1)
         self._max_output_tokens = max_output_tokens
+        self._effort = _REASONING_EFFORT.get(effort or "")
         self._tools: list[dict[str, Any]] = [
             {"type": "function",
              "function": {"name": spec.name, "description": spec.description, "parameters": spec.input_schema}}
@@ -41,17 +50,30 @@ class OpenAIAdapter:
 
     async def _send(self) -> Turn:
         try:
-            response = await self._client.chat.completions.create(
-                model=self._route.model_id,
-                messages=self._messages,
-                tools=self._tools,
-                max_completion_tokens=self._max_output_tokens,
-            )
+            response = await self._create()
         except Exception as exc:
-            raise map_error(exc, self._route) from exc
+            if self._effort is None or not rejects_parameter(exc, ("reasoning", "effort")):
+                raise map_error(exc, self._route) from exc
+            # The model does not take a reasoning effort. Answer without one from now on.
+            log.warning("the model does not take reasoning_effort; continuing without it")
+            self._effort = None
+            try:
+                response = await self._create()
+            except Exception as again:
+                raise map_error(again, self._route) from again
         turn, assistant = parse_completion(response)
         self._messages.append(assistant)
         return turn
+
+    async def _create(self) -> Any:
+        options = {"reasoning_effort": self._effort} if self._effort else {}
+        return await self._client.chat.completions.create(
+            model=self._route.model_id,
+            messages=self._messages,
+            tools=self._tools,
+            max_completion_tokens=self._max_output_tokens,
+            **options,
+        )
 
 
 def parse_completion(response: Any) -> tuple[Turn, dict[str, Any]]:

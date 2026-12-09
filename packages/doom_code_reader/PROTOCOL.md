@@ -257,6 +257,8 @@ Emitted at most about twice per second while running. `output_chars` counts
 streamed model output characters. It is zero before the first token.
 A detail explanation (`explain_detail`) also sends `"steps": {"done": 2, "total": 9}`,
 the number of its model calls that have finished and the number it makes in all.
+A question answered through a model API sends `"steps": {"turns": 3, "tool_calls": 9}`,
+the model turns taken and the reads and searches made so far.
 
 ### `result`
 ```json

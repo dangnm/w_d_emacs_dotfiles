@@ -46,10 +46,11 @@ def first_error(validator: Draft202012Validator, value: Any) -> str | None:
 
 
 async def run_loop(adapter: Adapter, *, schema: dict[str, Any], sandbox: Sandbox, limits: Limits,
-                   user_text: str, progress: Callable[[int], None]) -> LoopResult:
+                   user_text: str, progress: Callable[[dict[str, int]], None]) -> LoopResult:
     """Run the conversation until the model submits an answer that matches SCHEMA. Raise ApiError otherwise.
 
-    PROGRESS is called with the number of characters of tool output read so far.
+    PROGRESS is called after each round of tool calls with the characters of tool output read so far (chars),
+    the model turns taken (turns) and the tool calls made (tool_calls).
     """
     validator = Draft202012Validator(schema)
     total = Usage()
@@ -87,7 +88,7 @@ async def run_loop(adapter: Adapter, *, schema: dict[str, Any], sandbox: Sandbox
                 reply, chars = _answer(call, validator, sandbox)
                 read_chars += chars
                 replies.append(reply)
-            progress(read_chars)
+            progress({"chars": read_chars, "turns": turns, "tool_calls": tool_calls})
             turn = await adapter.reply(replies, None)
             continue
 

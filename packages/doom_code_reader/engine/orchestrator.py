@@ -1083,14 +1083,18 @@ class Orchestrator:
     ) -> _CallResult:
         """Run the model while a ticker emits progress; cancels the ticker on exit."""
         chars = {"value": 0}
+        # The model API reports the steps it has taken (model turns, tool calls); the CLI does not.
+        steps: dict[str, dict[str, int] | None] = {"value": None}
 
         def on_progress(state: Any) -> None:
             chars["value"] = state.output_chars
+            steps["value"] = getattr(state, "steps", None)
 
         async def ticker() -> None:
             while True:
                 await asyncio.sleep(PROGRESS_INTERVAL_S)
-                await _safe_emit(emit, protocol.progress(req.id, "running", _elapsed(started), chars["value"]))
+                await _safe_emit(emit, protocol.progress(req.id, "running", _elapsed(started), chars["value"],
+                                                         steps=steps["value"]))
 
         ticking = asyncio.create_task(ticker())
         try:
@@ -1146,7 +1150,10 @@ class Orchestrator:
                 schema=schema,
                 sandbox=Sandbox(req.project_root, folders),
                 timeout=max(req.timeout, API_MIN_TIMEOUT_S),
-                progress=lambda chars: on_progress(SimpleNamespace(output_chars=chars)),
+                progress=lambda info: on_progress(SimpleNamespace(
+                    output_chars=info["chars"],
+                    steps={"turns": info["turns"], "tool_calls": info["tool_calls"]})),
+                effort=self._config.claude_effort,
             )
         except ApiError as exc:
             raise EngineError(exc.code, exc.message, retryable=exc.retryable, details=exc.details or None) from exc

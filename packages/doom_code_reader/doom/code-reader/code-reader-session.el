@@ -77,6 +77,10 @@
 (defvar code-reader-session--detail-requests nil
   "Alist of (REQUEST-ID . VIEW) for detail explanations not yet finished.")
 
+(defvar code-reader-session-progress-functions nil
+  "Functions called with each `progress' event, after the view has been updated.
+Each takes the event as its only argument.  The question box uses this (code-reader-chat.el).")
+
 (defvar code-reader-session--counter 0
   "Counter used to make request ids unique within this Emacs.")
 
@@ -496,7 +500,9 @@ Claude session.  It is null on cache hits, which is checked first."
               (code-reader-view-elapsed-ms view) (or (plist-get event :elapsed_ms) 0)
               (code-reader-view-output-chars view) (or (plist-get event :output_chars) 0)
               (code-reader-view-status view) (if (equal phase "queued") 'queued 'running))
-        (code-reader-ui-update-header view)))))
+        (code-reader-ui-update-header view))))
+  ;; A question's progress also goes to its question box (see code-reader-chat.el).
+  (run-hook-with-args 'code-reader-session-progress-functions event))
 
 (defun code-reader-session--on-result (event)
   "Handle a `result' EVENT: take the explanation and show it."

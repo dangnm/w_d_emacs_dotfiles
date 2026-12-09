@@ -3503,5 +3503,12 @@ under their names, as they are when the list is worked out.  The paths stay fold
         (code-reader-python-command "python3"))
     (should (equal (code-reader-transport-python) "python3"))))
 
+(ert-deftest code-reader-test-question-status-shows-the-steps-taken ()
+  (should (equal (code-reader-chat--progress-text
+                  (list :elapsed_ms 42000 :steps (list :turns 3 :tool_calls 9)))
+                 "asking Claude… 42s · 3 model turns · 9 reads and searches"))
+  (should (equal (code-reader-chat--progress-text (list :elapsed_ms 5400))
+                 "asking Claude… 5s")))
+
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

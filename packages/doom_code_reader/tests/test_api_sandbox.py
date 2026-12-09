@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from engine.api import sandbox as sandbox_module
 from engine.api.sandbox import READ_MAX_LINES, Sandbox
@@ -115,6 +116,44 @@ class SandboxTests(unittest.TestCase):
 
     def test_only_the_three_read_only_tools_are_declared(self) -> None:
         self.assertEqual([spec.name for spec in sandbox_module.TOOL_SPECS], ["Read", "Grep", "Glob"])
+
+
+class SearchTests(unittest.TestCase):
+    """The search finds the same lines with ripgrep, when it is installed, and with the search in Python."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve() / "project"
+        (self.root / "src").mkdir(parents=True)
+        (self.root / "src" / "a.py").write_text("def f():\n    return 1  # TODO\n", encoding="utf-8")
+        (self.root / "src" / "b.txt").write_text("nothing here\nTODO again\n", encoding="utf-8")
+        (self.root / "node_modules").mkdir()
+        (self.root / "node_modules" / "skip.js").write_text("TODO skipped\n", encoding="utf-8")
+        self.sandbox = Sandbox(self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _lines(self, args: dict[str, str]) -> list[str]:
+        text, error = self.sandbox.run("Grep", args)
+        self.assertFalse(error, text)
+        return sorted(text.splitlines())
+
+    def test_ripgrep_and_the_python_search_find_the_same_lines(self) -> None:
+        with_search = self._lines({"pattern": "TODO"})
+        with mock.patch.object(sandbox_module.shutil, "which", return_value=None):
+            in_python = self._lines({"pattern": "TODO"})
+        self.assertEqual(with_search, in_python)
+        self.assertIn("src/a.py:2:     return 1  # TODO", in_python)
+        self.assertIn("src/b.txt:2: TODO again", in_python)
+        self.assertFalse(any("node_modules" in line for line in in_python))
+
+    def test_a_file_name_pattern_limits_the_files_for_both_searches(self) -> None:
+        with_search = self._lines({"pattern": "TODO", "glob": "*.txt"})
+        with mock.patch.object(sandbox_module.shutil, "which", return_value=None):
+            in_python = self._lines({"pattern": "TODO", "glob": "*.txt"})
+        self.assertEqual(with_search, ["src/b.txt:2: TODO again"])
+        self.assertEqual(in_python, ["src/b.txt:2: TODO again"])
 
 
 if __name__ == "__main__":

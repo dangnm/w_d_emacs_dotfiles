@@ -153,9 +153,17 @@ What a model API answer can do, and what it cannot:
 - Each question has limits: 40 model steps, 120 tool calls, and 1.5 million
   tokens in all. Past a limit the question stops with a message, and it does
   not return a partial answer. The limits are in `engine/api/types.py`.
-- There is no dollar budget and no price table, so `--max-budget-usd` and
-  `code-reader-effort` apply to the CLI only.
-- Progress shows how much code has been read, not the text as it is written.
+- Each model call gets 120 seconds, with one retry, so a stuck call fails in a few
+  minutes with a message instead of hanging. The whole question keeps its own, longer limit.
+- Searches use ripgrep (`rg`) when it is installed, which is much faster on a large
+  project: `brew install ripgrep` on macOS, `pkg install ripgrep` in Termux. Without
+  it, the built-in search is used.
+- The effort set by `code-reader-effort` is sent to OpenAI-style models (including
+  LiteLLM) and to Anthropic models. Gemini does not take it yet. A model that refuses
+  the setting answers without it.
+- There is no dollar budget and no price table, so `--max-budget-usd` applies to the
+  CLI only.
+- Progress shows the model turns, reads and searches so far, not the text as it is written.
 - Like the CLI, the code is sent to the model provider.
 
 ### Where explanations are stored

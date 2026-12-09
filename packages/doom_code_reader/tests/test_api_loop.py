@@ -147,6 +147,27 @@ class LoopTests(unittest.TestCase):
         self.assertTrue(replies[0].is_error)
 
 
+@unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
+class ProgressTests(unittest.TestCase):
+    def test_progress_reports_the_characters_read_and_the_steps_taken(self) -> None:
+        from engine.api.loop import run_loop
+        from engine.api.sandbox import Sandbox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+            read = ToolCall(id="r1", name="Read", input={"file_path": "a.py"})
+            submit = ToolCall(id="s1", name="submit_result", input={"answer": "yes"})
+            adapter = ScriptedAdapter([_turn(read), _turn(submit)])
+            reports: list[dict[str, int]] = []
+            result = asyncio.run(run_loop(adapter, schema=SCHEMA, sandbox=Sandbox(root), limits=LIMITS,
+                                          user_text="question", progress=reports.append))
+        self.assertEqual(result.structured, {"answer": "yes"})
+        self.assertEqual(len(reports), 1)
+        self.assertEqual((reports[0]["turns"], reports[0]["tool_calls"]), (1, 1))
+        self.assertGreater(reports[0]["chars"], 0)
+
+
 class ValidatorTests(unittest.TestCase):
     @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
     def test_the_first_problem_names_the_field(self) -> None:

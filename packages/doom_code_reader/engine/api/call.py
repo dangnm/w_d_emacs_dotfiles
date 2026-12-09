@@ -30,12 +30,16 @@ API_INSTRUCTIONS = (
 
 
 async def run_task(*, route: Route, system: str, user: str, schema: dict[str, Any], sandbox: Sandbox,
-                   timeout: float, progress: Callable[[int], None],
-                   limits: Limits = DEFAULT_LIMITS) -> LoopResult:
-    """Run one task for ROUTE and return the submitted answer. Raise ApiError when it cannot be answered."""
+                   timeout: float, progress: Callable[[dict[str, int]], None],
+                   limits: Limits = DEFAULT_LIMITS, effort: str | None = None) -> LoopResult:
+    """Run one task for ROUTE and return the submitted answer. Raise ApiError when it cannot be answered.
+
+    EFFORT is the reasoning effort the CLI would use (low, medium, high, ...). A model that does not take it
+    answers without it.
+    """
     tools: list[ToolSpec] = [*TOOL_SPECS, ToolSpec(SUBMIT_TOOL, SUBMIT_DESCRIPTION, schema)]
     adapter = make_adapter(route, tools, system + API_INSTRUCTIONS,
-                           max_output_tokens=limits.max_output_tokens, timeout=timeout)
+                           max_output_tokens=limits.max_output_tokens, timeout=timeout, effort=effort)
     try:
         return await asyncio.wait_for(
             run_loop(adapter, schema=schema, sandbox=sandbox, limits=limits, user_text=user, progress=progress),

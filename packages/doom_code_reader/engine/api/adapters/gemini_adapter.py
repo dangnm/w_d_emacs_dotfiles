@@ -7,7 +7,7 @@ from typing import Any
 from google import genai
 from google.genai import types
 
-from engine.api.adapters import map_error
+from engine.api.adapters import map_error, per_call_timeout
 from engine.api.route import Route
 from engine.api.types import ApiError, ToolCall, ToolReply, ToolSpec, Turn, Usage
 
@@ -17,7 +17,7 @@ class GeminiAdapter:
                  timeout: float) -> None:
         self._route = route
         self._client = genai.Client(api_key=route.api_key,
-                                    http_options=types.HttpOptions(timeout=int(timeout * 1000)))
+                                    http_options=types.HttpOptions(timeout=int(per_call_timeout(timeout) * 1000)))
         self._config = types.GenerateContentConfig(
             system_instruction=system,
             max_output_tokens=max_output_tokens,

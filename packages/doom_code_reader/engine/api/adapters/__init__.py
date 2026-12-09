@@ -13,23 +13,28 @@ from __future__ import annotations
 from typing import Any
 
 from engine.api.route import Route
-from engine.api.types import ApiError, ToolSpec
+from engine.api.types import API_CALL_TIMEOUT_S, ApiError, ToolSpec
 
 _SDK_PACKAGES = {"anthropic": "anthropic", "openai": "openai", "gemini": "google-genai"}
 _MESSAGE_LIMIT = 300
 
 
 def make_adapter(route: Route, tools: list[ToolSpec], system: str, *, max_output_tokens: int,
-                 timeout: float) -> Any:
-    """Return the adapter for ROUTE, or raise ApiError when its SDK is not installed."""
+                 timeout: float, effort: str | None = None) -> Any:
+    """Return the adapter for ROUTE, or raise ApiError when its SDK is not installed.
+
+    Gemini does not take the effort setting yet, so it is not passed to it.
+    """
     package = _SDK_PACKAGES[route.transport]
     try:
         if route.transport == "anthropic":
             from engine.api.adapters.anthropic_adapter import AnthropicAdapter
-            return AnthropicAdapter(route, tools, system, max_output_tokens=max_output_tokens, timeout=timeout)
+            return AnthropicAdapter(route, tools, system, max_output_tokens=max_output_tokens, timeout=timeout,
+                                    effort=effort)
         if route.transport == "openai":
             from engine.api.adapters.openai_adapter import OpenAIAdapter
-            return OpenAIAdapter(route, tools, system, max_output_tokens=max_output_tokens, timeout=timeout)
+            return OpenAIAdapter(route, tools, system, max_output_tokens=max_output_tokens, timeout=timeout,
+                                 effort=effort)
         from engine.api.adapters.gemini_adapter import GeminiAdapter
         return GeminiAdapter(route, tools, system, max_output_tokens=max_output_tokens, timeout=timeout)
     except ImportError as exc:
@@ -60,3 +65,16 @@ def map_error(exc: BaseException, route: Route) -> ApiError:
 def redact(text: str, secret: str) -> str:
     """Return TEXT with SECRET removed, so an error message never shows a key."""
     return text.replace(secret, "[key]") if secret else text
+
+
+def rejects_parameter(exc: BaseException, words: tuple[str, ...]) -> bool:
+    """Return True when the provider refused a request (a 400 error) because of a parameter named in WORDS."""
+    if getattr(exc, "status_code", None) != 400:
+        return False
+    text = str(exc).lower()
+    return any(word in text for word in words)
+
+
+def per_call_timeout(timeout: float) -> float:
+    """Return the timeout of one model call: TIMEOUT, but never more than the limit for a single call."""
+    return min(timeout, API_CALL_TIMEOUT_S)

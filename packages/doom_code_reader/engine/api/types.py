@@ -91,3 +91,7 @@ class Limits:
 
 
 DEFAULT_LIMITS = Limits(max_turns=40, max_tool_calls=120, max_tokens=1_500_000, max_output_tokens=16_000)
+
+# One model call may take this long before it is given up (with one retry). A whole question has its own,
+# longer limit (see engine/orchestrator.py), so a stuck call ends in minutes, not in a quarter of an hour.
+API_CALL_TIMEOUT_S = 120.0

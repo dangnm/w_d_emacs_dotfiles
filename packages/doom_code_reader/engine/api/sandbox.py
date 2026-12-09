@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
+import time
 from collections.abc import Sequence
 from fnmatch import fnmatch
 from pathlib import Path
@@ -22,6 +25,8 @@ READ_MAX_BYTES = 5 * 1024 * 1024
 LINE_MAX_CHARS = 2000
 GREP_MAX_MATCHES = 100
 GREP_FILE_MAX_BYTES = 1024 * 1024
+# A search that runs longer than this is stopped, and the matches found so far are returned.
+GREP_TIME_LIMIT_S = 30.0
 GLOB_MAX_RESULTS = 200
 # Folders that hold generated or downloaded files, not code the reader is asked about.
 SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache"})
@@ -122,11 +127,60 @@ class Sandbox:
     # Grep.
 
     def _grep(self, args: dict[str, Any]) -> str:
-        regex = re.compile(_text(args, "pattern"))
+        pattern = _text(args, "pattern")
+        regex = re.compile(pattern)  # checked first, so a bad pattern is reported the same way by both searches
         base = self._resolve(args["path"]) if isinstance(args.get("path"), str) and args["path"] else self.project_root
         if not base.exists():
             raise ValueError(f"{self.display(base)} does not exist")
         name_glob = args.get("glob") if isinstance(args.get("glob"), str) and args["glob"] else None
+        found = self._ripgrep(pattern, base, name_glob)
+        if found is None:
+            found = self._python_grep(regex, base, name_glob)
+        return "\n".join(found) if found else "no matches"
+
+    def _ripgrep(self, pattern: str, base: Path, name_glob: str | None) -> list[str] | None:
+        """Return the matches found by ripgrep, or None when ripgrep is not installed or cannot run the pattern.
+
+        ripgrep is much faster than the search in Python on a large project. It skips the files that .gitignore
+        lists, and it does not follow symbolic links. Each match is still checked against the allowed folders.
+        """
+        program = shutil.which("rg")
+        if program is None:
+            return None
+        command = [program, "--with-filename", "--line-number", "--no-heading", "--color", "never", "--null",
+                   "--no-messages", "--hidden", "--max-filesize", "1M", "--regexp", pattern]
+        for name in sorted(SKIP_DIRS):
+            command += ["--glob", f"!{name}"]
+        if name_glob:
+            command += ["--glob", name_glob]
+        command += ["--", str(base)]
+        found: list[str] = []
+        started = time.monotonic()
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            for raw in proc.stdout or []:
+                # Each match is "path", a NUL byte, then "line:text".
+                path_text, _, rest = raw.decode("utf-8", errors="replace").rstrip("\n").partition("\0")
+                number, _, text = rest.partition(":")
+                resolved = _resolved(Path(path_text)) if number.isdigit() else None
+                if resolved is None or not self.inside(resolved):
+                    continue
+                shown = text if len(text) <= LINE_MAX_CHARS else text[:LINE_MAX_CHARS] + " [line cut]"
+                found.append(f"{self.display(resolved)}:{number}: {shown}")
+                if len(found) >= GREP_MAX_MATCHES:
+                    found.append(f"[stopped at {GREP_MAX_MATCHES} matches; narrow the pattern or the path]")
+                    break
+                if time.monotonic() - started > GREP_TIME_LIMIT_S:
+                    found.append("[stopped: the search took too long; narrow the path or the pattern]")
+                    break
+            if proc.poll() is None:
+                proc.kill()
+            code = proc.wait()
+        if code not in (0, 1, -9) and not found:
+            return None  # ripgrep could not run this pattern; the search in Python tries it
+        return found
+
+    def _python_grep(self, regex: re.Pattern[str], base: Path, name_glob: str | None) -> list[str]:
+        """Return the matches of a search in Python. It is used when ripgrep is not installed."""
         files = [base] if base.is_file() else self._walk(base)
         matches: list[str] = []
         for path in files:
@@ -146,8 +200,8 @@ class Sandbox:
                     matches.append(f"{self.display(path)}:{number}: {shown}")
                     if len(matches) >= GREP_MAX_MATCHES:
                         matches.append(f"[stopped at {GREP_MAX_MATCHES} matches; narrow the pattern or the path]")
-                        return "\n".join(matches)
-        return "\n".join(matches) if matches else "no matches"
+                        return matches
+        return matches
 
     def _walk(self, base: Path) -> list[Path]:
         """Return the files under BASE that are inside the allowed folders, following no symlink."""
