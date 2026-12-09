@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -133,8 +134,9 @@ class HttpClientTests(unittest.TestCase):
 
     def test_a_host_that_does_not_accept_the_connection_says_it_could_not_connect(self) -> None:
         # urllib wraps a timeout while connecting in a URLError. A timeout after the request was sent is not wrapped.
-        with mock.patch("engine.api.http.urllib.request.urlopen",
-                        side_effect=urllib.error.URLError(socket.timeout("timed out"))):
+        opener = mock.Mock()
+        opener.open.side_effect = urllib.error.URLError(socket.timeout("timed out"))
+        with mock.patch("engine.api.http._opener", return_value=opener):
             with self.assertRaises(HttpError) as caught:
                 asyncio.run(post_json("https://proxy.example.test/v1/chat/completions", {}, {}, 7))
         self.assertEqual(caught.exception.kind, "timeout")
@@ -154,6 +156,56 @@ class HttpClientTests(unittest.TestCase):
         self.assertIn("HTTP status 500", text)
         self.assertNotIn("sk-test-secret-123", text)
         self.assertNotIn("echoes", text)
+
+    def test_the_proxy_setting_sends_the_call_through_the_proxy(self) -> None:
+        proxy, handler = self._serve([(200, {"ok": True})])
+
+        with mock.patch.dict(os.environ, {"DOOM_CODE_READER_PROXY": proxy}):
+            value = asyncio.run(post_json("http://target.example.test/v1/chat", {}, {"hello": "world"}, 5))
+
+        self.assertEqual(value, {"ok": True})
+        # A proxy receives the whole address of the target, not only its path.
+        self.assertEqual(handler.seen[0]["path"], "http://target.example.test/v1/chat")
+        self.assertEqual(handler.seen[0]["body"], {"hello": "world"})
+
+    def test_without_the_setting_the_call_goes_straight_to_the_server(self) -> None:
+        url, handler = self._serve([(200, {"ok": True})])
+
+        with mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1,localhost"}):
+            os.environ.pop("DOOM_CODE_READER_PROXY", None)
+            asyncio.run(post_json(f"{url}/v1/chat", {}, {}, 5))
+
+        self.assertEqual(handler.seen[0]["path"], "/v1/chat")
+
+    def test_the_log_names_the_proxy_without_any_credentials(self) -> None:
+        proxy, _ = self._serve([(200, {"ok": True})])
+
+        with mock.patch.dict(os.environ, {"DOOM_CODE_READER_PROXY": proxy}):
+            with self.assertLogs("engine.api.http", level="INFO") as logs:
+                asyncio.run(post_json("http://target.example.test/v1/chat", {}, {}, 5))
+
+        self.assertIn("via proxy 127.0.0.1:", "\n".join(logs.output))
+
+    def test_a_malformed_proxy_setting_is_refused_before_any_call(self) -> None:
+        with mock.patch.dict(os.environ, {"DOOM_CODE_READER_PROXY": "socks5://proxy.example.test:1080"}):
+            with self.assertRaises(HttpError) as raised:
+                asyncio.run(post_json("http://target.example.test/v1/chat", {}, {}, 5))
+
+        self.assertEqual(raised.exception.kind, "settings")
+        self.assertIn("must look like http://host:port", str(raised.exception))
+
+    def test_a_proxy_with_a_password_is_refused_and_the_password_is_never_shown(self) -> None:
+        secret = "proxy-pass-123"
+        setting = f"http://user:{secret}@proxy.example.test:3128"
+
+        with mock.patch.dict(os.environ, {"DOOM_CODE_READER_PROXY": setting}):
+            with self.assertLogs("engine.api.http", level="WARNING") as logs:
+                with self.assertRaises(HttpError) as raised:
+                    asyncio.run(post_json("http://target.example.test/v1/chat", {}, {}, 5))
+
+        self.assertEqual(raised.exception.kind, "settings")
+        self.assertNotIn(secret, str(raised.exception))
+        self.assertNotIn(secret, "\n".join(logs.output))
 
 
 class DirectProviderTests(unittest.TestCase):

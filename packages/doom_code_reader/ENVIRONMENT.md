@@ -13,6 +13,7 @@ each platform, and how to check that Emacs can see them.
 | `LITELLM_API_KEY` | The key of the LiteLLM proxy (for `litellm/…` models) | **yes** | your LiteLLM key |
 | `LITELLM_BASE_URL` | The address of the LiteLLM proxy (the same address the company scripts use before `/models`) | no | `https://…` (from your company's setup) |
 | `DOOM_CODE_READER_FOLDERS` | Extra folders the reader may read, separated by `:` | no | `$HOME/code:$HOME/notes` |
+| `DOOM_CODE_READER_PROXY` | A proxy the model API calls go through, when the network needs one (`http://host:port`, no user name or password). Only those calls use it; git and other tools do not | no | `http://proxy.example.test:3128` |
 
 **A model that goes through LiteLLM must start with `litellm/`.** Put the prefix in
 front of the model name your proxy knows. For example:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import socket
 import time
 import urllib.error
@@ -22,6 +23,9 @@ from typing import Any
 # The most of an error reply that is kept. A provider's error text is short; this keeps a bad reply small.
 _ERROR_BODY_LIMIT = 4096
 
+# A proxy for the model API calls, as http://host:port. Only these calls use it; git and other tools do not.
+PROXY_VAR = "DOOM_CODE_READER_PROXY"
+
 log = logging.getLogger(__name__)
 
 
@@ -29,9 +33,9 @@ class HttpError(Exception):
     """A call that failed.
 
     ``kind`` is "status" (the provider answered with an HTTP error), "timeout", "connection" (no answer,
-    or a TLS failure) or "protocol" (the answer was not a JSON object). ``status_code`` is the HTTP status,
-    or None. ``str(error)`` is the provider's error text, which may contain the request's details but never
-    the key: the key is only in a header.
+    or a TLS failure), "protocol" (the answer was not a JSON object) or "settings" (a setting is malformed,
+    so no call was made). ``status_code`` is the HTTP status, or None. ``str(error)`` is the provider's error
+    text, which may contain the request's details but never the key: the key is only in a header.
     """
 
     def __init__(self, kind: str, status_code: int | None, detail: str) -> None:
@@ -51,15 +55,20 @@ def _post(url: str, headers: dict[str, str], body: dict[str, Any], timeout: floa
     host = parts.hostname or "?"
     # The log names the host and the path only: never a key, a header or the request body.
     where = f"{host}{parts.path}"
-    log.info("model API POST %s, waiting up to %.0f s", where, timeout)
     started = time.monotonic()
+    try:
+        proxy = _proxy_setting()
+    except HttpError as error:
+        raise _failed(where, started, error) from None
+    via = f" via proxy {urllib.parse.urlsplit(proxy).netloc}" if proxy else ""
+    log.info("model API POST %s%s, waiting up to %.0f s", where, via, timeout)
     data = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
         url, data=data, method="POST",
         headers={"Content-Type": "application/json", "Accept": "application/json", **headers},
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _opener(proxy).open(request, timeout=timeout) as response:
             status = response.status
             raw = response.read()
     except urllib.error.HTTPError as exc:
@@ -94,3 +103,40 @@ def _failed(where: str, started: float, error: HttpError) -> HttpError:
     else:
         log.warning("model API call to %s failed after %.1f s: %s", where, elapsed, error.detail)
     return error
+
+
+def _proxy_setting() -> str | None:
+    """The proxy named by DOOM_CODE_READER_PROXY, or None when it is not set. Raise HttpError when it is malformed.
+
+    The value must be ``http://host:port``. It may not carry a path, a user name or a password: the engine sends
+    no proxy credentials, and a password must never reach the log.
+    """
+    value = os.environ.get(PROXY_VAR, "").strip()
+    if not value:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(value)
+        parts.port  # raises ValueError for a port that is not a number
+        valid = (
+            parts.scheme == "http"
+            and bool(parts.hostname)
+            and parts.username is None
+            and parts.password is None
+            and parts.path in ("", "/")
+            and not parts.query
+            and not parts.fragment
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise HttpError("settings", None, f"{PROXY_VAR} must look like http://host:port")
+    return value
+
+
+def _opener(proxy: str | None) -> urllib.request.OpenerDirector:
+    """The opener for one call: it sends the call through PROXY when one is named, and otherwise uses the proxy
+    variables of the environment, as urlopen does. A new opener is made for each call, so the proxy is read then.
+    """
+    if proxy is None:
+        return urllib.request.build_opener()
+    return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
