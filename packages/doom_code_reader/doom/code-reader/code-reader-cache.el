@@ -90,7 +90,7 @@ prompts: a saved explanation stays until the reader presses g."
                                              (code-reader-cache--folder view))))
          (pattern (format "\\`whole-file-%s-[0-9a-f]\\{8\\}\\.org\\'"
                           (regexp-quote (code-reader-cache--language-part code-reader-explain-language))))
-         (model (or code-reader-model "default"))
+         (model (or (code-reader-effective-model) "default"))
          (best nil))
     (when (and folder (file-directory-p folder))
       (dolist (path (directory-files folder t pattern t))

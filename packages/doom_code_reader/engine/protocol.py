@@ -20,6 +20,22 @@ ERROR_CODES = (
     # or a section that the explanation no longer has.
     "explanation_missing",
     "internal",
+    # The model API backend (engine/api). Each code names one reason a question cannot be answered.
+    "bad_model",
+    "unknown_provider",
+    "api_key_missing",
+    "litellm_not_configured",
+    "bad_schema",
+    "api_auth_failed",
+    "api_rate_limited",
+    "api_unavailable",
+    "api_timeout",
+    "api_failed",
+    "api_blocked",
+    "api_token_limit",
+    "api_turn_limit",
+    "api_tool_limit",
+    "api_output_limit",
 )
 
 

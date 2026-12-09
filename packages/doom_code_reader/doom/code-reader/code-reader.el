@@ -109,7 +109,12 @@ for explanations.  The engine reads this when it starts, so run
   :group 'code-reader)
 
 (defcustom code-reader-model nil
-  "Model alias or name passed to Claude, or nil for the CLI default."
+  "Model that requests use, or nil for the Claude CLI default.
+A plain name, such as claude-opus-4-6, is answered by the Claude Code CLI.  A name
+with a provider in front is answered by a model API, with its key read from the
+environment: anthropic/claude-opus-4-6, openai/gpt-6.1-sol, gemini/gemini-3.1-flash-lite,
+or litellm/openai/gpt-6.1-sol for a LiteLLM proxy.  When nil, the environment variable
+DOOM_CODE_READER_MODEL is used.  Restart the engine after changing it."
   :type '(choice (const :tag "CLI default" nil) string)
   :group 'code-reader)
 

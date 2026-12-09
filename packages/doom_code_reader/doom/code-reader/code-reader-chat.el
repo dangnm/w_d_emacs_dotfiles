@@ -508,5 +508,24 @@ Return non-nil when the event was for such a question, so the caller skips it."
           (code-reader-chat--set-status view "cancelled")))
         t))))
 
+(defun code-reader-chat--progress-text (event)
+  "Return the status of a question that is being answered, from its progress EVENT.
+It shows the seconds so far, and, when the engine reports them, the model turns and
+the reads and searches it has made."
+  (let* ((seconds (round (/ (or (plist-get event :elapsed_ms) 0) 1000.0)))
+         (steps (plist-get event :steps)))
+    (if steps
+        (format "asking Claude… %ds · %d model turns · %d reads and searches"
+                seconds (or (plist-get steps :turns) 0) (or (plist-get steps :tool_calls) 0))
+      (format "asking Claude… %ds" seconds))))
+
+(defun code-reader-chat--on-progress (event)
+  "Show the progress EVENT of a question in its question box, while the engine answers it."
+  (let ((pending (assoc (plist-get event :id) code-reader-chat--pending)))
+    (when pending
+      (code-reader-chat--set-status (cdr pending) (code-reader-chat--progress-text event)))))
+
+(add-hook 'code-reader-session-progress-functions #'code-reader-chat--on-progress)
+
 (provide 'code-reader-chat)
 ;;; code-reader-chat.el ends here

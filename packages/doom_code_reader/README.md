@@ -40,10 +40,12 @@ Status: **Phase 1 (MVP)**. See [Roadmap](#roadmap).
 ## Requirements
 
 - macOS or Linux, GNU Emacs 29+ (developed on 29.4), Doom Emacs.
-- Python 3.10+ (no third-party packages).
-- The Claude Code CLI (developed on 2.1.330). The engine checks the flags it
-  needs at startup and reports any that are missing.
-- A Claude login (`claude` run once interactively), or an API key.
+- Python 3.10+. Neither backend uses third-party packages: the model API
+  backend calls the providers over HTTPS with the standard library, see [Model APIs and Android](#model-apis-and-android).
+- Either the Claude Code CLI (developed on 2.1.330), with a Claude login
+  (`claude` run once interactively) or an API key. The engine checks the flags
+  it needs at startup and reports any that are missing. Or a model API key, for
+  example on Android, where the CLI does not run.
 - For diagrams only (optional): Node.js 18.19 or newer and the Mermaid CLI, `mmdc`.
   See [Diagrams](#diagrams).
 
@@ -66,7 +68,7 @@ All settings live in the `code-reader` customize group (`M-x customize-group`):
 | `code-reader-claude-command` | auto | path to `claude` (`~/.local/bin/claude`, then `PATH`) |
 | `code-reader-explain-language` | `"English"` | language of explanations (change it with `M-x code-reader-set-language`) |
 | `code-reader-timeout` | `300` | seconds before a request is abandoned (whole-file explanations can take minutes) |
-| `code-reader-model` | `nil` | model alias for the CLI (`nil` = CLI default) |
+| `code-reader-model` | `nil` | model for requests: `claude-opus-4-6` for the CLI, or a name with a provider in front for a model API (see [Model APIs and Android](#model-apis-and-android)). `nil` uses `DOOM_CODE_READER_MODEL`, else the CLI default |
 | `code-reader-effort` | `"low"` | reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`). Low is several times faster and cheaper. Run `code-reader-shutdown-engine` after changing it |
 | `code-reader-claude-env-remove` | `("ANTHROPIC_API_KEY")` | variables removed before calling `claude` |
 | `code-reader-state-directory` | `~/.cache/doom-code-reader/` | cache, sessions, logs, rendered diagrams (see [Where explanations are stored](#where-explanations-are-stored)) |
@@ -78,7 +80,91 @@ All settings live in the `code-reader` customize group (`M-x customize-group`):
 `code-reader-claude-env-remove` defaults to dropping `ANTHROPIC_API_KEY`. The
 CLI then uses your claude.ai login. An exhausted or invalid key in the shell
 would otherwise make every request fail with "Credit balance is too low".
-Set the list to `nil` to use the key instead.
+Set the list to `nil` to use the key instead. The model API backend does not
+use this list.
+
+## Model APIs and Android
+
+The Claude Code CLI does not run on Android. The engine can answer with a model
+API key instead, from Anthropic, OpenAI, Google Gemini, or a LiteLLM proxy. The
+model name chooses the provider and the key:
+
+| Model name | Goes to | Key variable |
+|---|---|---|
+| `claude-opus-4-6` (no provider) | Claude Code CLI | your Claude login |
+| `anthropic/claude-opus-4-6` | Anthropic API | `DOOM_CODE_READER_MODEL_KEY` |
+| `openai/gpt-6.1-sol` | OpenAI API | `DOOM_CODE_READER_MODEL_KEY` |
+| `gemini/gemini-3.1-flash-lite` | Google Gemini API | `DOOM_CODE_READER_MODEL_KEY` |
+| `litellm/openai/gpt-6.1-sol` | LiteLLM proxy | `LITELLM_API_KEY` at `LITELLM_BASE_URL` |
+| `litellm/gemini/gemini-3.1-flash-lite` | LiteLLM proxy, which calls Gemini | `LITELLM_API_KEY` at `LITELLM_BASE_URL` |
+
+Gemini works both ways. `gemini/…` calls Google directly, with
+`DOOM_CODE_READER_MODEL_KEY`. `litellm/gemini/…` calls it through the proxy,
+like any other model. The proxy name is the one the company scripts use, such as
+`gemini/gemini-2.5-flash`, so `litellm/gemini/gemini-3.1-flash-lite` sends
+`gemini/gemini-3.1-flash-lite` to the proxy.
+
+For step-by-step setup on each platform, and how to check it, see [ENVIRONMENT.md](ENVIRONMENT.md).
+
+Set these environment variables before Emacs starts. The engine reads them when
+it starts, so after a change run `code-reader-shutdown-engine`, or restart Emacs.
+
+| Variable | Purpose |
+|---|---|
+| `DOOM_CODE_READER_MODEL` | model name, used when `code-reader-model` is `nil` |
+| `DOOM_CODE_READER_MODEL_KEY` | API key of the provider named in the model name |
+| `LITELLM_API_KEY` | key of the LiteLLM proxy (the key the company scripts use) |
+| `LITELLM_BASE_URL` | address of the LiteLLM proxy (the address the company scripts use before `/models`) |
+| `DOOM_CODE_READER_FOLDERS` | extra folders the reader may read, separated by `:` |
+
+Keys are read only from these variables. A provider key is never sent to a
+LiteLLM proxy, and the LiteLLM key is never sent to a provider. Keys are not read
+from project files, and the engine never prints them.
+
+The model API backend needs no packages: it calls each provider's HTTPS API with
+the Python standard library. Nothing is installed with `pip`.
+
+On Android, the app ships Python and its library (`libpython.so` and
+`python-stdlib.zip`), so no Termux is needed. Put the settings in `~/.env` inside
+Emacs (the file is `files/.env` in the app's data folder, and Emacs's HOME is
+that folder). Only `DOOM_CODE_READER_*` and `LITELLM_*` names are read, in the
+form `NAME=value`, one per line:
+
+```sh
+DOOM_CODE_READER_MODEL=anthropic/claude-opus-4-6
+# Your key. Comments go on their own line: the text after the = is the value.
+DOOM_CODE_READER_MODEL_KEY=...
+```
+
+The app writes `~/.env.example` with every setting commented out, as a template.
+Copy it to `~/.env` and fill in the values. The app never writes `~/.env` itself.
+
+The app reads the file when it starts, so restart the app after a change. This
+path is not yet tested on a device.
+
+What a model API answer can do, and what it cannot:
+
+- The reader can read and search the project, the folder beside it, and the
+  folders in `DOOM_CODE_READER_FOLDERS`, with the same three read-only tools
+  as the CLI (Read, Grep, Glob). A symbolic link is followed only if its target
+  is inside those folders.
+- A question carries the saved explanation, with the questions already asked,
+  because the API has no session to remember them.
+- Each question has limits: 40 model steps, 120 tool calls, and 1.5 million
+  tokens in all. Past a limit the question stops with a message, and it does
+  not return a partial answer. The limits are in `engine/api/types.py`.
+- Each model call gets 120 seconds, with one retry, so a stuck call fails in a few
+  minutes with a message instead of hanging. The whole question keeps its own, longer limit.
+- Searches use ripgrep (`rg`) when it is installed, which is much faster on a large
+  project: `brew install ripgrep` on macOS, `pkg install ripgrep` in Termux. Without
+  it, the built-in search is used.
+- The effort set by `code-reader-effort` is sent to OpenAI-style models (including
+  LiteLLM) and to Anthropic models. Gemini does not take it yet. A model that refuses
+  the setting answers without it.
+- There is no dollar budget and no price table, so `--max-budget-usd` applies to the
+  CLI only.
+- Progress shows the model turns, reads and searches so far, not the text as it is written.
+- Like the CLI, the code is sent to the model provider.
 
 ### Where explanations are stored
 
@@ -384,8 +470,8 @@ NDJSON messages with `nc -U PATH`.
 Run from this directory:
 
 ```sh
-# Engine: 207 tests, including real-socket and subprocess end-to-end tests.
-# They use tests/fixtures/fake_claude.py, so no API calls are made.
+# Engine: 347 tests, including real-socket and subprocess end-to-end tests.
+# They use tests/fixtures/fake_claude.py and a local proxy, so no API calls are made.
 python3 -m unittest discover -s tests -t . -p 'test_*.py'
 
 # Emacs Lisp: ERT tests (batch mode).
@@ -406,6 +492,7 @@ flag (the CLI's own default), the same file took about 100 seconds and roughly 3
 ```
 engine/            Python daemon (protocol, orchestration, CLI adapter, cache, org.py)
   claude/          CLI discovery, argv, runner, stream parser, session store
+  api/             model API backend: routing and keys, read-only tools, answer loop, provider adapters
   context/         source window and numbering
   models/          request validation, response validation, JSON schema
   prompts/         Markdown prompt templates (read-only charter + per-task)
@@ -419,7 +506,12 @@ PROTOCOL.md        wire contract between Emacs and the engine
 
 ## Troubleshooting
 
-- **"the Claude Code CLI could not be found"**: set `code-reader-claude-command`.
+- **"the Claude Code CLI could not be found"**: set `code-reader-claude-command`,
+  or use a model with a provider in front of it (see [Model APIs and Android](#model-apis-and-android)).
+- **"set DOOM_CODE_READER_MODEL_KEY"** (or `LITELLM_API_KEY`): the key for the
+  model's provider is not in the environment the engine started with.
+- **"the question used more than … tokens"**: ask a narrower question, or point
+  the reader at fewer folders.
 - **"Credit balance is too low"**: the API key in your environment is out of
   credit. Keep `code-reader-claude-env-remove` at its default, or fix the key.
 - **Line numbers in an explanation look wrong**: the file changed since the

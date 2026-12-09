@@ -17,6 +17,12 @@
 (require 'json)
 (require 'code-reader)
 
+;; The tests expect no model unless they set one. A DOOM_CODE_READER_MODEL exported in the
+;; shell would change that, so it is removed from this Emacs's environment for the run.
+(setq process-environment
+      (cl-remove-if (lambda (entry) (string-prefix-p "DOOM_CODE_READER_MODEL=" entry))
+                    process-environment))
+
 ;;; Helpers
 
 (defconst code-reader-test--key (make-string 64 ?a)
@@ -3421,6 +3427,88 @@ under their names, as they are when the list is worked out.  The paths stay fold
     (code-reader-test--tab-at view "^\\* Changed files")
     (should (code-reader-test--changed-group-shown-p view))
     (should-not (code-reader-test--changed-path-shown-p view "lisp/changed.el"))))
+
+(ert-deftest code-reader-test-api-model-names-select-the-api-backend ()
+  (should (code-reader-transport-api-model-p "anthropic/claude-opus-4-6"))
+  (should (code-reader-transport-api-model-p "litellm/openai/gpt-6.1-sol"))
+  (should-not (code-reader-transport-api-model-p "claude-opus-4-6"))
+  (should-not (code-reader-transport-api-model-p nil)))
+
+(ert-deftest code-reader-test-effective-model-prefers-the-setting-then-the-environment ()
+  (let ((code-reader-model "openai/gpt-6.1-sol")
+        (process-environment (cons "DOOM_CODE_READER_MODEL=gemini/gemini-3.1-flash-lite"
+                                   process-environment)))
+    (should (equal (code-reader-effective-model) "openai/gpt-6.1-sol")))
+  (let ((code-reader-model nil)
+        (process-environment (cons "DOOM_CODE_READER_MODEL=gemini/gemini-3.1-flash-lite"
+                                   process-environment)))
+    (should (equal (code-reader-effective-model) "gemini/gemini-3.1-flash-lite")))
+  (let ((code-reader-model nil)
+        (process-environment (cons "DOOM_CODE_READER_MODEL=" process-environment)))
+    (should-not (code-reader-effective-model))))
+
+(ert-deftest code-reader-test-a-missing-claude-cli-is-not-reported-for-an-api-model ()
+  (let ((messages nil)
+        (code-reader-session--views nil)
+        (code-reader-session--engine-info nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (format-string &rest args)
+                 (push (apply #'format format-string args) messages)))
+              ((symbol-function 'code-reader--log) (lambda (&rest _) nil)))
+      (let ((code-reader-model "gemini/gemini-3.1-flash-lite"))
+        (code-reader-session--on-pong
+         (list :engine_version "x" :protocol 1 :claude_error "claude not probed")))
+      (should-not messages)
+      (let ((code-reader-model "claude-opus-4-6"))
+        (code-reader-session--on-pong
+         (list :engine_version "x" :protocol 1 :claude_error "claude not probed")))
+      (should (equal messages '("Code Reader: claude not probed"))))))
+
+(ert-deftest code-reader-test-api-model-needs-no-claude-cli ()
+  (let ((code-reader-model "gemini/gemini-3.1-flash-lite")
+        (code-reader-claude-command "/nonexistent/claude-for-test")
+        (code-reader-python-command (or (executable-find "python3") "python3")))
+    (should-not (condition-case nil
+                    (progn (code-reader-commands--check-environment) nil)
+                  (user-error t)))))
+
+(ert-deftest code-reader-test-python-uses-the-user-venv-when-the-setting-is-the-default ()
+  (let* ((dir (make-temp-file "cr-venv-" t))
+         (venv (expand-file-name "bin/python" dir))
+         (code-reader-transport-user-venv-python venv)
+         (code-reader-python-command "python3"))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory venv) t)
+          (with-temp-file venv (insert "#!/bin/sh\n"))
+          (set-file-modes venv #o755)
+          (should (equal (code-reader-transport-python) venv)))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-python-keeps-a-python-the-reader-was-set-to ()
+  (let* ((dir (make-temp-file "cr-venv-" t))
+         (venv (expand-file-name "bin/python" dir))
+         (code-reader-transport-user-venv-python venv)
+         (code-reader-python-command "/usr/bin/python3"))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory venv) t)
+          (with-temp-file venv (insert "#!/bin/sh\n"))
+          (set-file-modes venv #o755)
+          (should (equal (code-reader-transport-python) "/usr/bin/python3")))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-python-is-python3-without-a-user-venv ()
+  (let ((code-reader-transport-user-venv-python "/nonexistent/code-reader-venv/bin/python")
+        (code-reader-python-command "python3"))
+    (should (equal (code-reader-transport-python) "python3"))))
+
+(ert-deftest code-reader-test-question-status-shows-the-steps-taken ()
+  (should (equal (code-reader-chat--progress-text
+                  (list :elapsed_ms 42000 :steps (list :turns 3 :tool_calls 9)))
+                 "asking Claude… 42s · 3 model turns · 9 reads and searches"))
+  (should (equal (code-reader-chat--progress-text (list :elapsed_ms 5400))
+                 "asking Claude… 5s")))
 
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

@@ -77,6 +77,10 @@
 (defvar code-reader-session--detail-requests nil
   "Alist of (REQUEST-ID . VIEW) for detail explanations not yet finished.")
 
+(defvar code-reader-session-progress-functions nil
+  "Functions called with each `progress' event, after the view has been updated.
+Each takes the event as its only argument.  The question box uses this (code-reader-chat.el).")
+
 (defvar code-reader-session--counter 0
   "Counter used to make request ids unique within this Emacs.")
 
@@ -234,7 +238,7 @@ null by `code-reader-transport-encode'."
           :explain_language code-reader-explain-language
           :use_cache (if use-cache t :false)
           :timeout code-reader-timeout
-          :model code-reader-model)))
+          :model (code-reader-effective-model))))
 
 ;;; Requests
 
@@ -496,7 +500,9 @@ Claude session.  It is null on cache hits, which is checked first."
               (code-reader-view-elapsed-ms view) (or (plist-get event :elapsed_ms) 0)
               (code-reader-view-output-chars view) (or (plist-get event :output_chars) 0)
               (code-reader-view-status view) (if (equal phase "queued") 'queued 'running))
-        (code-reader-ui-update-header view)))))
+        (code-reader-ui-update-header view))))
+  ;; A question's progress also goes to its question box (see code-reader-chat.el).
+  (run-hook-with-args 'code-reader-session-progress-functions event))
 
 (defun code-reader-session--on-result (event)
   "Handle a `result' EVENT: take the explanation and show it."
@@ -544,8 +550,10 @@ Claude session.  It is null on cache hits, which is checked first."
   (setq code-reader-session--engine-info event)
   (code-reader--log "engine %s, protocol %s" (plist-get event :engine_version)
                     (plist-get event :protocol))
+  ;; A model API answers without the Claude CLI, so a missing CLI is not a problem then.
   (let ((claude-error (plist-get event :claude_error)))
-    (when (stringp claude-error)
+    (when (and (stringp claude-error)
+               (not (code-reader-transport-api-model-p (code-reader-effective-model))))
       (message "Code Reader: %s" claude-error)))
   (dolist (view code-reader-session--views)
     (code-reader-ui-update-header view)))

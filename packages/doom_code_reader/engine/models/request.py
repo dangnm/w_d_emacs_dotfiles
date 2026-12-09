@@ -47,7 +47,10 @@ MAX_QUESTION_CHARS = 2000
 # explain_file and explain_detail always cover the whole file; the client's target is ignored.
 WHOLE_FILE_TASK = "explain_file"
 _WHOLE_FILE_TASKS = (WHOLE_FILE_TASK, DETAIL_TASK)
-_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,127}$")
+# A model name: a CLI alias such as claude-opus-4-6[1m], or provider/model for the API backend, with up
+# to two more slashes for a LiteLLM proxy (litellm/openai/gpt-6.1-sol). Each part is checked the same way.
+_MODEL_PART = r"[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,127}"
+_MODEL_RE = re.compile(rf"^{_MODEL_PART}(?:/{_MODEL_PART}){{0,2}}$")
 # An explanation's cache key (SHA-256 hex). It names a file, so it is checked strictly.
 _EXPLANATION_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 # Tasks that change an explanation that already exists, so they need its key.

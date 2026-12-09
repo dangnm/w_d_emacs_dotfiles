@@ -28,6 +28,7 @@
 (defvar code-reader-claude-env-remove)
 (defvar code-reader-state-directory)
 (defvar code-reader-socket-file)
+(defvar code-reader-model)
 
 (defconst code-reader-log-buffer-name "*code-reader-log*"
   "Buffer that collects Code Reader diagnostics.")
@@ -155,9 +156,38 @@ so that the engine reports `claude_not_found' over the protocol."
       (executable-find "claude")
       "claude"))
 
+(defun code-reader-transport-api-model-p (model)
+  "Return non-nil when MODEL names a provider, such as anthropic/claude-opus-4-6.
+Such a model is answered by the engine's model API backend, which needs no Claude CLI."
+  (and (stringp model) (string-match-p "/" model) t))
+
+(defun code-reader-effective-model ()
+  "Return the model that requests use, or nil for the Claude CLI default.
+That is `code-reader-model' when it is set, else the environment variable
+DOOM_CODE_READER_MODEL, which the engine reads in the same way."
+  (or code-reader-model
+      (let ((env (getenv "DOOM_CODE_READER_MODEL")))
+        (and env (not (string-empty-p env)) env))))
+
+(defvar code-reader-transport-user-venv-python "~/.local/share/doom-code-reader/venv/bin/python"
+  "Python of the virtual environment that holds the model API packages.
+It is used when `code-reader-python-command' is still its default and this file
+exists.  See ENVIRONMENT.md, section 5.")
+
+(defun code-reader-transport-python ()
+  "Return the Python command that starts the engine.
+That is `code-reader-python-command'.  When it is still the default \"python3\" and
+the virtual environment in `code-reader-transport-user-venv-python' exists, that
+Python is used instead, because the model API packages are installed there."
+  (let ((venv (expand-file-name code-reader-transport-user-venv-python)))
+    (if (and (equal code-reader-python-command "python3")
+             (file-executable-p venv))
+        venv
+      code-reader-python-command)))
+
 (defun code-reader-transport-engine-command (socket)
   "Return the command line that starts the engine listening on SOCKET."
-  (append (list code-reader-python-command
+  (append (list (code-reader-transport-python)
                 "-m" "engine"
                 "--socket" socket
                 "--state-dir" (directory-file-name (code-reader-transport-state-directory))
