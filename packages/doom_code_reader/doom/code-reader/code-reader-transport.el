@@ -28,6 +28,7 @@
 (defvar code-reader-claude-env-remove)
 (defvar code-reader-state-directory)
 (defvar code-reader-socket-file)
+(defvar code-reader-model)
 
 (defconst code-reader-log-buffer-name "*code-reader-log*"
   "Buffer that collects Code Reader diagnostics.")
@@ -154,6 +155,19 @@ so that the engine reports `claude_not_found' over the protocol."
         (and (file-executable-p local) local))
       (executable-find "claude")
       "claude"))
+
+(defun code-reader-transport-api-model-p (model)
+  "Return non-nil when MODEL names a provider, such as anthropic/claude-opus-4-6.
+Such a model is answered by the engine's model API backend, which needs no Claude CLI."
+  (and (stringp model) (string-match-p "/" model) t))
+
+(defun code-reader-effective-model ()
+  "Return the model that requests use, or nil for the Claude CLI default.
+That is `code-reader-model' when it is set, else the environment variable
+DOOM_CODE_READER_MODEL, which the engine reads in the same way."
+  (or code-reader-model
+      (let ((env (getenv "DOOM_CODE_READER_MODEL")))
+        (and env (not (string-empty-p env)) env))))
 
 (defun code-reader-transport-engine-command (socket)
   "Return the command line that starts the engine listening on SOCKET."

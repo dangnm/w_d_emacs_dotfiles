@@ -3422,5 +3422,49 @@ under their names, as they are when the list is worked out.  The paths stay fold
     (should (code-reader-test--changed-group-shown-p view))
     (should-not (code-reader-test--changed-path-shown-p view "lisp/changed.el"))))
 
+(ert-deftest code-reader-test-api-model-names-select-the-api-backend ()
+  (should (code-reader-transport-api-model-p "anthropic/claude-opus-4-6"))
+  (should (code-reader-transport-api-model-p "litellm/openai/gpt-6.1-sol"))
+  (should-not (code-reader-transport-api-model-p "claude-opus-4-6"))
+  (should-not (code-reader-transport-api-model-p nil)))
+
+(ert-deftest code-reader-test-effective-model-prefers-the-setting-then-the-environment ()
+  (let ((code-reader-model "openai/gpt-6.1-sol")
+        (process-environment (cons "DOOM_CODE_READER_MODEL=gemini/gemini-3.1-flash-lite"
+                                   process-environment)))
+    (should (equal (code-reader-effective-model) "openai/gpt-6.1-sol")))
+  (let ((code-reader-model nil)
+        (process-environment (cons "DOOM_CODE_READER_MODEL=gemini/gemini-3.1-flash-lite"
+                                   process-environment)))
+    (should (equal (code-reader-effective-model) "gemini/gemini-3.1-flash-lite")))
+  (let ((code-reader-model nil)
+        (process-environment (cons "DOOM_CODE_READER_MODEL=" process-environment)))
+    (should-not (code-reader-effective-model))))
+
+(ert-deftest code-reader-test-a-missing-claude-cli-is-not-reported-for-an-api-model ()
+  (let ((messages nil)
+        (code-reader-session--views nil)
+        (code-reader-session--engine-info nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (format-string &rest args)
+                 (push (apply #'format format-string args) messages)))
+              ((symbol-function 'code-reader--log) (lambda (&rest _) nil)))
+      (let ((code-reader-model "gemini/gemini-3.1-flash-lite"))
+        (code-reader-session--on-pong
+         (list :engine_version "x" :protocol 1 :claude_error "claude not probed")))
+      (should-not messages)
+      (let ((code-reader-model "claude-opus-4-6"))
+        (code-reader-session--on-pong
+         (list :engine_version "x" :protocol 1 :claude_error "claude not probed")))
+      (should (equal messages '("Code Reader: claude not probed"))))))
+
+(ert-deftest code-reader-test-api-model-needs-no-claude-cli ()
+  (let ((code-reader-model "gemini/gemini-3.1-flash-lite")
+        (code-reader-claude-command "/nonexistent/claude-for-test")
+        (code-reader-python-command (or (executable-find "python3") "python3")))
+    (should-not (condition-case nil
+                    (progn (code-reader-commands--check-environment) nil)
+                  (user-error t)))))
+
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

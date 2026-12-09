@@ -234,7 +234,7 @@ null by `code-reader-transport-encode'."
           :explain_language code-reader-explain-language
           :use_cache (if use-cache t :false)
           :timeout code-reader-timeout
-          :model code-reader-model)))
+          :model (code-reader-effective-model))))
 
 ;;; Requests
 
@@ -544,8 +544,10 @@ Claude session.  It is null on cache hits, which is checked first."
   (setq code-reader-session--engine-info event)
   (code-reader--log "engine %s, protocol %s" (plist-get event :engine_version)
                     (plist-get event :protocol))
+  ;; A model API answers without the Claude CLI, so a missing CLI is not a problem then.
   (let ((claude-error (plist-get event :claude_error)))
-    (when (stringp claude-error)
+    (when (and (stringp claude-error)
+               (not (code-reader-transport-api-model-p (code-reader-effective-model))))
       (message "Code Reader: %s" claude-error)))
   (dolist (view code-reader-session--views)
     (code-reader-ui-update-header view)))

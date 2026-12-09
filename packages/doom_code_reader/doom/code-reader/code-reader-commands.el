@@ -65,14 +65,16 @@ skipped in the source buffer, which is where point moves."
         (user-error "Code Reader: this buffer is not visiting a file"))))
 
 (defun code-reader-commands--check-environment ()
-  "Signal a readable user error when the Python or claude command is missing."
+  "Signal a readable user error when the Python command is missing, or the claude
+command is missing for a model that the Claude CLI answers."
   (unless (executable-find code-reader-python-command)
     (user-error "Code Reader: cannot find %s; set `code-reader-python-command'"
                 code-reader-python-command))
-  (let ((claude (code-reader-transport-claude-bin)))
-    (unless (or (file-executable-p claude) (executable-find claude))
-      (user-error "Code Reader: cannot find the claude CLI; %s"
-                  "set `code-reader-claude-command'"))))
+  (unless (code-reader-transport-api-model-p (code-reader-effective-model))
+    (let ((claude (code-reader-transport-claude-bin)))
+      (unless (or (file-executable-p claude) (executable-find claude))
+        (user-error "Code Reader: cannot find the claude CLI; %s"
+                    "set `code-reader-claude-command'")))))
 
 (defun code-reader-commands--send-when-connected (object)
   "Send OBJECT to the engine, connecting first when needed."

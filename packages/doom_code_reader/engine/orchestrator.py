@@ -13,6 +13,7 @@ import logging
 import os
 import time
 import uuid
+from types import SimpleNamespace
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -25,6 +26,9 @@ from datetime import datetime, timezone
 
 from engine.changed_files import ChangedFiles, changed_files as branch_changed_files
 from engine.claude.cli import build_argv, build_env, dump_schema, locate_claude, run_claude
+from engine.api import route as api_route
+from engine.api.sandbox import Sandbox
+from engine.api.types import ApiError
 from engine.claude.session import SessionRef, SessionStore
 from engine.config import DETAIL_CHUNK_LINES, DETAIL_CONCURRENCY, ENGINE_VERSION, PROGRESS_INTERVAL_S, EngineConfig
 from engine.diagrams import (
@@ -79,6 +83,10 @@ Emit = Callable[[dict[str, Any]], Awaitable[None]]
 # Bump when the context-building rules change so stale cache entries are ignored.
 CONTEXT_VERSION = 1
 _MAX_ATTEMPTS = 3
+# A model API task may run for many steps while it reads the code, so it gets at least this long.
+API_MIN_TIMEOUT_S = 300.0
+# A question is sent with the saved explanation it is about. A longer one is cut here.
+MAX_EXPLANATION_CHARS = 60_000
 # A code link is checked by reading its file. A larger file is not read, so its links are dropped.
 MAX_LINK_FILE_BYTES = 2_000_000
 # The warning kept while the changed files cannot be listed, so that only one is ever there.
@@ -267,7 +275,7 @@ class Orchestrator:
 
         system_prompt = build_system_prompt(req.explain_language)
         user_prompt = build_user_prompt(req.task, _prompt_values(req, ctx))
-        model = req.model or self._config.claude_model
+        model = self._model_for(req)
         # An explanation is kept under the content it explains, named by its blob. The same content
         # has the same blob on every branch and commit, so it keeps its explanation there too. An edit
         # is different content, with an explanation of its own.
@@ -296,9 +304,7 @@ class Orchestrator:
                 await self._publish(req, emit, ctx, key, path, doc, None, call, cost, duration)
                 return
 
-        claude_path = locate_claude(self._config.claude_bin)
-        if claude_path is None:
-            raise EngineError("claude_not_found", "the Claude Code CLI could not be found", retryable=False)
+        claude_path = self._claude_path(model)
 
         lock = self._sessions.lock_for(str(req.project_root))
         if lock.locked():
@@ -325,7 +331,7 @@ class Orchestrator:
         # explanation matches its settings, so it is the request's model, not the CLI's.
         doc = document_from_payload(payload.to_dict(), file=req.file_relpath,
                                     project=str(req.project_root), key=key,
-                                    model=req.model or "default")
+                                    model=self._model_for(req) or "default")
         if ctx.truncated:
             doc.warnings.append({
                 "code": "context_truncated",
@@ -407,7 +413,7 @@ class Orchestrator:
                            else [req.target.start_line, req.target.end_line]),
                 "symbol": req.symbol,
                 "explain_language": req.explain_language,
-                "model": req.model or self._config.claude_model,
+                "model": self._model_for(req),
                 "project_root": str(req.project_root),
                 "file": req.file_relpath,
                 "prompt": prompt_fingerprint(req.task),
@@ -472,7 +478,7 @@ class Orchestrator:
             file=req.file_relpath,
             project=str(req.project_root),
             key=key,
-            model=req.model or "default",
+            model=self._model_for(req) or "default",
             blob=blob,
             carried_from=base.blob,
             summary=base.doc.summary,
@@ -616,10 +622,8 @@ class Orchestrator:
         values = _prompt_values(req, ctx)
         values.update(extra or {})
         user_prompt = build_user_prompt(task, values)
-        model = req.model or self._config.claude_model
-        claude_path = locate_claude(self._config.claude_bin)
-        if claude_path is None:
-            raise EngineError("claude_not_found", "the Claude Code CLI could not be found", retryable=False)
+        model = self._model_for(req)
+        claude_path = self._claude_path(model)
 
         lock = self._sessions.lock_for(str(req.project_root))
         if lock.locked():
@@ -811,10 +815,8 @@ class Orchestrator:
             if not pieces:
                 raise EngineError("explanation_missing",
                                   "this section is not in the saved explanation; press g to explain the file again")
-        claude_path = locate_claude(self._config.claude_bin)
-        if pieces and claude_path is None:
-            raise EngineError("claude_not_found", "the Claude Code CLI could not be found", retryable=False)
-        model = req.model or self._config.claude_model
+        model = self._model_for(req)
+        claude_path = self._claude_path(model) if pieces else None
         system_prompt = build_system_prompt(req.explain_language)
         started = time.monotonic()
         finished = {"count": 0}
@@ -843,8 +845,8 @@ class Orchestrator:
                 def on_progress(state: Any) -> None:
                     chars[index] = state.output_chars
 
-                call = await self._call_claude(sub, system_prompt, user_prompt, model, claude_path, on_progress,
-                                               schema=DETAIL_SCHEMA, fresh=True)
+                call = await self._call_model(sub, system_prompt, user_prompt, model, claude_path, on_progress,
+                                              schema=DETAIL_SCHEMA, fresh=True)
             finished["count"] += 1
             try:
                 entries = normalize_detail(call.structured, start=piece.start, end=piece.end, lines=lines)
@@ -1074,12 +1076,12 @@ class Orchestrator:
         system_prompt: str,
         user_prompt: str,
         model: str | None,
-        claude_path: str,
+        claude_path: str | None,
         emit: Emit,
         started: float,
         schema: dict = EXPLANATION_SCHEMA,
     ) -> _CallResult:
-        """Run the CLI while a ticker emits progress; cancels the ticker on exit."""
+        """Run the model while a ticker emits progress; cancels the ticker on exit."""
         chars = {"value": 0}
 
         def on_progress(state: Any) -> None:
@@ -1092,10 +1094,79 @@ class Orchestrator:
 
         ticking = asyncio.create_task(ticker())
         try:
-            return await self._call_claude(req, system_prompt, user_prompt, model, claude_path, on_progress,
-                                           schema=schema)
+            return await self._call_model(req, system_prompt, user_prompt, model, claude_path, on_progress,
+                                          schema=schema)
         finally:
             ticking.cancel()
+
+    def _model_for(self, req: ExplainRequest) -> str | None:
+        """Return the model a request uses: its own, the engine's, DOOM_CODE_READER_MODEL, or None (the CLI default)."""
+        return req.model or self._config.claude_model or os.environ.get(api_route.MODEL_VAR) or None
+
+    def _claude_path(self, model: str | None) -> str | None:
+        """Return the Claude CLI's path, or None when MODEL is answered by a model API, which needs no CLI."""
+        if api_route.is_api_model(model):
+            return None
+        path = locate_claude(self._config.claude_bin)
+        if path is None:
+            raise EngineError("claude_not_found", "the Claude Code CLI could not be found; to answer without it, "
+                                                  "use a model name with a provider, such as anthropic/claude-opus-4-6",
+                              retryable=False)
+        return path
+
+    async def _call_model(self, req: ExplainRequest, system_prompt: str, user_prompt: str, model: str | None,
+                          claude_path: str | None, on_progress: Callable[[Any], None],
+                          schema: dict = EXPLANATION_SCHEMA, *, fresh: bool = False) -> _CallResult:
+        """Answer one call with a model API when MODEL names a provider, else with the Claude CLI."""
+        if claude_path is None:
+            return await self._call_api(req, system_prompt, user_prompt, model, on_progress, schema)
+        return await self._call_claude(req, system_prompt, user_prompt, model, claude_path, on_progress,
+                                       schema=schema, fresh=fresh)
+
+    async def _call_api(self, req: ExplainRequest, system_prompt: str, user_prompt: str, model: str | None,
+                        on_progress: Callable[[Any], None], schema: dict) -> _CallResult:
+        """Answer with a model API (engine/api). It reads the same folders, with the same read-only tools, as the CLI."""
+        try:
+            route = api_route.resolve(model or "", os.environ)
+        except ApiError as exc:
+            raise EngineError(exc.code, exc.message, retryable=exc.retryable) from exc
+        # Imported here: the API backend needs jsonschema, and a CLI-only install does not have it.
+        try:
+            from engine.api.call import run_task
+        except ImportError as exc:
+            raise EngineError("api_sdk_missing", "the API backend needs jsonschema: pip install jsonschema",
+                              retryable=False) from exc
+        folders = _reading_folders(req.project_root)
+        started = time.monotonic()
+        try:
+            result = await run_task(
+                route=route,
+                system=_with_extra_dirs(system_prompt, folders),
+                user=self._with_saved_explanation(req, user_prompt),
+                schema=schema,
+                sandbox=Sandbox(req.project_root, folders),
+                timeout=max(req.timeout, API_MIN_TIMEOUT_S),
+                progress=lambda chars: on_progress(SimpleNamespace(output_chars=chars)),
+            )
+        except ApiError as exc:
+            raise EngineError(exc.code, exc.message, retryable=exc.retryable, details=exc.details or None) from exc
+        log.info("request %s: %s answered in %d turns with %d tool calls and %d tokens",
+                 req.id, route.model_id, result.turns, result.tool_calls, result.usage.total)
+        return _CallResult(structured=result.structured, session_id=None, resumed=False, cost_usd=None,
+                           duration_ms=int((time.monotonic() - started) * 1000))
+
+    def _with_saved_explanation(self, req: ExplainRequest, user_prompt: str) -> str:
+        """Put the explanation a question is about into its prompt. The CLI keeps it in the session; the API has none."""
+        if req.task not in (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK, MODIFY_DIAGRAM_TASK) or not req.explanation_key:
+            return user_prompt
+        stored = self._load(req, req.explanation_key)
+        if stored is None:
+            return user_prompt
+        text = stored[1]
+        if len(text) > MAX_EXPLANATION_CHARS:
+            text = text[:MAX_EXPLANATION_CHARS] + "\n[the rest of the explanation is not shown]"
+        return ("The explanation the reader is looking at follows, with the questions asked about it so far. "
+                "Use it, and do not repeat it.\n\n<explanation>\n" + text + "\n</explanation>\n\n" + user_prompt)
 
     async def _call_claude(
         self,
@@ -1506,16 +1577,23 @@ def _split_range(start: int, end: int, size: int) -> list[tuple[int, int]]:
 
 
 def _reading_folders(project_root: Path) -> tuple[Path, ...]:
-    """Return the folders outside the project that Claude may read: the folder the project sits in.
+    """Return the folders outside the project that the reader may read.
 
-    That makes the project's sibling projects readable, such as a front-end repo next to a back-end one.
-    Nothing is returned when that folder is the home folder or the root: a project kept directly in the
-    home folder would otherwise make every file in the home folder readable.
+    The first is the folder the project sits in, which makes the project's sibling projects readable, such as a
+    front-end repo next to a back-end one. It is left out when that folder is the home folder or the root: a
+    project kept directly in the home folder would otherwise make every file in the home folder readable.
+    The folders listed in DOOM_CODE_READER_FOLDERS (separated like PATH) come after it, when they exist.
     """
     parent = Path(str(project_root)).resolve().parent
-    if parent in (Path.home().resolve(), Path(parent.anchor)):
-        return ()
-    return (parent,)
+    folders: list[Path] = []
+    if parent not in (Path.home().resolve(), Path(parent.anchor)):
+        folders.append(parent)
+    for raw in os.environ.get(api_route.FOLDERS_VAR, "").split(os.pathsep):
+        if raw.strip():
+            folder = Path(raw.strip()).expanduser().resolve()
+            if folder.is_dir() and folder not in folders:
+                folders.append(folder)
+    return tuple(folders)
 
 
 def _with_extra_dirs(system_prompt: str, extra_dirs: tuple[Path, ...]) -> str:
