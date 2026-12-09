@@ -3510,5 +3510,96 @@ under their names, as they are when the list is worked out.  The paths stay fold
   (should (equal (code-reader-chat--progress-text (list :elapsed_ms 5400))
                  "asking Claude… 5s")))
 
+;;; Diagrams drawn by the Android app (code-reader-diagram-renderer 'app)
+
+(defun code-reader-test--wait-for (done &optional seconds)
+  "Run timers until DONE returns non-nil, or SECONDS (default 5) pass."
+  (let ((deadline (+ (float-time) (or seconds 5))))
+    (while (and (not (funcall done)) (< (float-time) deadline))
+      (sit-for 0.05))
+    (funcall done)))
+
+(ert-deftest code-reader-test-diagram-renderer-auto-follows-the-system ()
+  "Automatic chooses the app on Android and the Mermaid CLI elsewhere."
+  (let ((code-reader-diagram-renderer 'auto))
+    (let ((system-type 'android))
+      (should (eq (code-reader-diagram--backend) 'app)))
+    (let ((system-type 'gnu/linux))
+      (should (eq (code-reader-diagram--backend) 'mmdc)))
+    (let ((code-reader-diagram-renderer 'mmdc)
+          (system-type 'android))
+      (should (eq (code-reader-diagram--backend) 'mmdc)))))
+
+(ert-deftest code-reader-test-diagram-image-type-follows-the-file-name ()
+  "A PPM is shown as a PBM image, which Emacs reads without a library; other pictures as PNG."
+  (should (eq (code-reader-diagram--image-type "/cache/render/abc.ppm") 'pbm))
+  (should (eq (code-reader-diagram--image-type "/cache/render/abc.png") 'png)))
+
+(ert-deftest code-reader-test-diagram-app-writes-a-request-and-returns-the-picture ()
+  "The app renders from a request file, and the picture it writes is returned to the callback."
+  (let* ((root (make-temp-file "code-reader-app" t))
+         (code-reader-state-directory root)
+         (code-reader-diagram-renderer 'app)
+         (code-reader-diagram-scale 2)
+         (source (expand-file-name "flow.mmd" root))
+         (result nil))
+    (unwind-protect
+        (progn
+          (with-temp-file source
+            (insert "flowchart LR\n  A --> B\n"))
+          (code-reader-diagram--render source 2 (lambda (picture error) (setq result (list picture error))))
+          (let* ((key (code-reader-diagram--app-key source 2))
+                 (request (expand-file-name (concat key ".req") (expand-file-name "render/requests" root))))
+            (should (file-exists-p request))
+            (should (equal (with-temp-buffer
+                             (insert-file-contents request)
+                             (buffer-string))
+                           "2\nflowchart LR\n  A --> B\n"))
+            (should-not result)
+            ;; The app draws the picture under the same key.
+            (let ((picture (expand-file-name (concat key ".ppm") (expand-file-name "render" root))))
+              (with-temp-file picture (insert "P6\n1 1\n255\n"))
+              (should (code-reader-test--wait-for (lambda () result)))
+              (should (equal (car result) picture))
+              (should-not (cadr result)))))
+      (delete-directory root t))))
+
+(ert-deftest code-reader-test-diagram-app-reports-the-app-error ()
+  "An error the app leaves for a diagram is shown, with its text."
+  (let* ((root (make-temp-file "code-reader-app" t))
+         (code-reader-state-directory root)
+         (code-reader-diagram-renderer 'app)
+         (source (expand-file-name "bad.mmd" root))
+         (result nil))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert "not a diagram\n"))
+          (code-reader-diagram--render source 2 (lambda (picture error) (setq result (list picture error))))
+          (let* ((key (code-reader-diagram--app-key source 2))
+                 (error-file (expand-file-name (concat key ".err") (expand-file-name "render" root))))
+            (make-directory (file-name-directory error-file) t)
+            (with-temp-file error-file (insert "Parse error on line 1\n"))
+            (should (code-reader-test--wait-for (lambda () result)))
+            (should-not (car result))
+            (should (equal (cadr result) "Parse error on line 1"))))
+      (delete-directory root t))))
+
+(ert-deftest code-reader-test-diagram-app-gives-up-after-the-timeout ()
+  "When the app never answers, the callback gets a timeout message instead of waiting forever."
+  (let* ((root (make-temp-file "code-reader-app" t))
+         (code-reader-state-directory root)
+         (code-reader-diagram-renderer 'app)
+         (code-reader-diagram--app-timeout 0.2)
+         (source (expand-file-name "slow.mmd" root))
+         (result nil))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert "flowchart LR\n  A --> B\n"))
+          (code-reader-diagram--render source 2 (lambda (picture error) (setq result (list picture error))))
+          (should (code-reader-test--wait-for (lambda () result) 3))
+          (should-not (car result))
+          (should (string-match-p "did not draw" (cadr result))))
+      (delete-directory root t))))
+
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

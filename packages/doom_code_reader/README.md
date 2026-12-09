@@ -321,6 +321,13 @@ An answer can come with a Mermaid diagram. Ask for one in the question box, for 
 a diagram: a question about a flow or a sequence gets one, and a question that a sentence
 answers gets none. Every diagram is Mermaid, and an answer has at most three.
 
+**On Android** the Android app draws the diagram. Code Reader writes a request into the render
+folder, and the app, which runs in the Emacs process, draws it in its WebView and writes a PPM
+picture and an SVG beside it. No Node.js or Chromium is needed. This is the default there
+(`code-reader-diagram-renderer` is `auto`). The app always looks in the default state folder
+(`~/.cache/doom-code-reader/`), so keep `code-reader-state-directory` at its default on Android.
+Elsewhere the Mermaid CLI draws the diagram, as described below.
+
 The answer keeps its text and adds one Org link for each diagram, after the text:
 
 ```
