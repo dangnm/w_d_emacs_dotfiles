@@ -132,8 +132,12 @@ form `NAME=value`, one per line:
 
 ```sh
 DOOM_CODE_READER_MODEL=anthropic/claude-opus-4-6
-DOOM_CODE_READER_MODEL_KEY=...      # your key
+# Your key. Comments go on their own line: the text after the = is the value.
+DOOM_CODE_READER_MODEL_KEY=...
 ```
+
+The app writes `~/.env.example` with every setting commented out, as a template.
+Copy it to `~/.env` and fill in the values. The app never writes `~/.env` itself.
 
 The app reads the file when it starts, so restart the app after a change. This
 path is not yet tested on a device.
