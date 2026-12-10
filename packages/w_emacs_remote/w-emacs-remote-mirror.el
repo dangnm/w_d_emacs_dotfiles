@@ -155,8 +155,9 @@ ATTRIBUTES is a JSON array of [NAME, VALUE] pairs."
         buffer)))
 
 (defun w-emacs-remote-mirror--reset (buffer lines)
-  "Empty BUFFER, then give it LINES empty lines."
+  "Empty BUFFER, then give it LINES empty lines. Its diagram is taken away too."
   (with-current-buffer buffer
+    (w-emacs-remote-mirror--clear-diagram)
     (let ((inhibit-read-only t))
       (erase-buffer)
       (dotimes (_ (max 0 (1- lines)))
@@ -411,7 +412,8 @@ the cursor spot, since replacing a row moves point."
                  do (w-emacs-remote-mirror--apply-row
                      index (plist-get line :text)
                      (append (plist-get line :runs) nil)))))
-    (w-emacs-remote-mirror--place-spot buffer)))
+    (w-emacs-remote-mirror--place-spot buffer)
+    (w-emacs-remote-mirror--place-diagram buffer)))
 
 (defvar-local w-emacs-remote-mirror--margin 0
   "The margin width, in characters, that the server's line numbers need.")
@@ -647,6 +649,18 @@ in place of a process."
             (w-emacs-remote-client-wait-for-tunnel
              tunnel local-port w-emacs-remote-connect-timeout)))))))
 
+(defvar w-emacs-remote-diagram-render-function nil
+  "Function that draws a diagram on this client, or nil when it cannot.
+It is called with TEXT (the Mermaid source), NAME (its file name), KEY (the
+SHA-256 of TEXT's bytes, in hex) and CALLBACK. CALLBACK is called once, with a
+picture file or nil, and then an error text or nil. A picture file must be
+readable by Emacs, as a PPM or a PNG. The client names the \"diagram\" feature in
+hello only when this is set.")
+
+(defun w-emacs-remote-mirror--features ()
+  "Return the features this client can show, for hello."
+  (and (functionp w-emacs-remote-diagram-render-function) (list "diagram")))
+
 (defun w-emacs-remote-mirror--hello (session)
   "Say hello to SESSION's server with the frame size. Signal on failure."
   (let* ((frame (w-emacs-remote-mirror-session-frame session))
@@ -656,7 +670,8 @@ in place of a process."
          (rows (1- (frame-height frame))))
     (condition-case err
         (w-emacs-remote-client-hello
-         (w-emacs-remote-mirror-session-proc session) columns rows)
+         (w-emacs-remote-mirror-session-proc session) columns rows
+         (w-emacs-remote-mirror--features))
       (error
        (if (string-match-p "connection closed while waiting"
                            (w-emacs-remote-mirror--error-text err))
@@ -887,6 +902,113 @@ Used by `kill-emacs-query-functions'."
 (add-hook 'kill-emacs-query-functions #'w-emacs-remote-mirror--query-quit)
 (advice-add 'kill-emacs :before #'w-emacs-remote-mirror--guard-kill-emacs)
 
+;;; Diagrams
+
+;; A window whose image is a diagram is sent as text too (its error panel), and
+;; the server also sends the diagram's Mermaid source.  This client draws the
+;; diagram with `w-emacs-remote-diagram-render-function' and shows the picture
+;; over the window's body rows.  The rows under it are the panel, so a diagram
+;; that cannot be drawn leaves the panel in place, with the reason on top.
+
+(defvar-local w-emacs-remote-mirror--diagram nil
+  "Where the diagram of this window goes: (:key KEY :top TOP :height HEIGHT).")
+
+(defvar-local w-emacs-remote-mirror--diagram-result nil
+  "The rendering of the diagram: (KEY PICTURE PROBLEM), or nil.
+PICTURE is a file, or nil while it is drawn. PROBLEM says why there is none.")
+
+(defvar-local w-emacs-remote-mirror--diagram-overlay nil
+  "The overlay that shows the diagram over this window's body rows.")
+
+(defun w-emacs-remote-mirror--clear-diagram ()
+  "Take the diagram away from the current buffer and forget where it went."
+  (when (overlayp w-emacs-remote-mirror--diagram-overlay)
+    (delete-overlay w-emacs-remote-mirror--diagram-overlay))
+  (setq w-emacs-remote-mirror--diagram-overlay nil
+        w-emacs-remote-mirror--diagram nil))
+
+(defun w-emacs-remote-mirror--row-start (row)
+  "Return the position where ROW, counted from 0, starts in the current buffer."
+  (save-excursion
+    (goto-char (point-min))
+    (forward-line row)
+    (point)))
+
+(defun w-emacs-remote-mirror--diagram-display (result rows)
+  "Return what to show for the rendering RESULT in ROWS rows, or nil.
+A picture is scaled to the window showing this buffer, and keeps its shape."
+  (let ((picture (nth 1 result))
+        (problem (nth 2 result)))
+    (cond
+     (picture
+      (let ((window (get-buffer-window (current-buffer) t)))
+        (when (window-live-p window)
+          ;; A PPM is read as `pbm'. For other files Emacs works the type out.
+          (create-image picture (and (string-suffix-p ".ppm" picture) 'pbm) nil
+                        :max-width (window-body-width window t)
+                        :max-height (* rows (frame-char-height (window-frame window)))))))
+     (problem (concat "Diagram not shown: " problem)))))
+
+(defun w-emacs-remote-mirror--place-diagram (buffer)
+  "Draw BUFFER's diagram over its body rows, or take it off while it is not ready."
+  (with-current-buffer buffer
+    (let* ((where w-emacs-remote-mirror--diagram)
+           (result w-emacs-remote-mirror--diagram-result)
+           (rows (plist-get where :height))
+           (display (and where result (integerp rows) (> rows 0)
+                         (equal (car result) (plist-get where :key))
+                         (w-emacs-remote-mirror--diagram-display result rows))))
+      (if (null display)
+          (when (overlayp w-emacs-remote-mirror--diagram-overlay)
+            (delete-overlay w-emacs-remote-mirror--diagram-overlay)
+            (setq w-emacs-remote-mirror--diagram-overlay nil))
+        (let* ((top (plist-get where :top))
+               (start (w-emacs-remote-mirror--row-start top))
+               (end (save-excursion
+                      (goto-char (w-emacs-remote-mirror--row-start (+ top rows -1)))
+                      (line-end-position))))
+          (unless (overlayp w-emacs-remote-mirror--diagram-overlay)
+            (setq w-emacs-remote-mirror--diagram-overlay (make-overlay start end)))
+          (move-overlay w-emacs-remote-mirror--diagram-overlay start end)
+          (overlay-put w-emacs-remote-mirror--diagram-overlay 'display display))))))
+
+(defun w-emacs-remote-mirror--set-result (buffer key picture problem)
+  "Keep the rendering of KEY in BUFFER: PICTURE, or PROBLEM when there is none.
+A result for a key the buffer no longer wants is dropped."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and w-emacs-remote-mirror--diagram-result
+                 (equal (car w-emacs-remote-mirror--diagram-result) key))
+        (setq w-emacs-remote-mirror--diagram-result
+              (list key picture
+                    (or problem (and (not picture) "no picture was drawn"))))
+        (w-emacs-remote-mirror--place-diagram buffer)))))
+
+(defun w-emacs-remote-mirror--render (buffer key text name)
+  "Ask the renderer for the diagram TEXT, named NAME, and keep its result for KEY."
+  (if (not (functionp w-emacs-remote-diagram-render-function))
+      (w-emacs-remote-mirror--set-result buffer key nil "this client cannot draw diagrams")
+    (funcall w-emacs-remote-diagram-render-function text name key
+             (lambda (picture problem)
+               (w-emacs-remote-mirror--set-result buffer key picture problem)))))
+
+(defun w-emacs-remote-mirror--apply-diagram (session window key name text top height)
+  "Show the diagram NAME, with checksum KEY and source TEXT, over WINDOW's rows.
+TOP and HEIGHT are its body rows. The diagram is drawn again only when KEY is new."
+  (let ((buffer (w-emacs-remote-mirror--buffer session window)))
+    (with-current-buffer buffer
+      (setq w-emacs-remote-mirror--diagram (list :key key :top top :height height))
+      (unless (and w-emacs-remote-mirror--diagram-result
+                   (equal (car w-emacs-remote-mirror--diagram-result) key))
+        (setq w-emacs-remote-mirror--diagram-result (list key nil nil))
+        (w-emacs-remote-mirror--render buffer key text name)))
+    (w-emacs-remote-mirror--place-diagram buffer)))
+
+(defun w-emacs-remote-mirror--apply-diagram-clear (session window)
+  "Take the diagram away from WINDOW's mirror in SESSION."
+  (with-current-buffer (w-emacs-remote-mirror--buffer session window)
+    (w-emacs-remote-mirror--clear-diagram)))
+
 ;;; Messages
 
 (defun w-emacs-remote-mirror--handle (session message)
@@ -914,6 +1036,14 @@ Used by `kill-emacs-query-functions'."
           (w-emacs-remote-mirror--apply-cursor
            session (plist-get message :window) (plist-get message :column)
            (plist-get message :row) (plist-get message :cursor-type)))
+         ((equal type "diagram")
+          (w-emacs-remote-mirror--apply-diagram
+           session (plist-get message :window) (plist-get message :key)
+           (plist-get message :name) (plist-get message :text)
+           (plist-get message :top) (plist-get message :height)))
+         ((equal type "diagram-clear")
+          (w-emacs-remote-mirror--apply-diagram-clear
+           session (plist-get message :window)))
          ((equal type "bye")
           (let ((reason (plist-get message :reason)))
             (if (equal reason "replaced by a newer client")

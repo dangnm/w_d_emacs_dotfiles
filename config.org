@@ -925,6 +925,8 @@ Two-pane code reader: source on the left, AI explanations (Vietnamese) on the ri
                    code-reader-reset-session code-reader-show-status code-reader-set-language
                    code-reader-shutdown-engine))
   (autoload command "code-reader" nil t))
+;; Remote clients get Code Reader diagrams only if the hooks exist before they connect.
+(require 'code-reader-remote nil t)
 (map! :leader :desc "Code reader" "c r" #'code-reader-open)
 (map! :leader :desc "Explain block" "c b" #'code-reader-explain-block)
 (map! :leader :desc "Explain function" "c F" #'code-reader-explain-function)

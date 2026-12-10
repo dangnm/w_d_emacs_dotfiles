@@ -3601,5 +3601,95 @@ under their names, as they are when the list is worked out.  The paths stay fold
           (should (string-match-p "did not draw" (cadr result))))
       (delete-directory root t))))
 
+;;; Diagrams sent to a remote client (code-reader-diagram--remote-*)
+
+(ert-deftest code-reader-test-remote-hooks-are-installed ()
+  (should (eq w-emacs-remote-diagram-source-function #'code-reader-diagram--remote-source))
+  (should (eq w-emacs-remote-diagram-render-function #'code-reader-diagram--remote-render)))
+
+(ert-deftest code-reader-test-remote-source-is-the-mermaid-text-and-its-checksum ()
+  (let* ((dir (make-temp-file "cr-remote-src" t))
+         (source (expand-file-name "flow.mmd" dir))
+         (text "graph TD\n  A-->B\n"))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert text))
+          (with-temp-buffer
+            (code-reader-diagram-mode)
+            (setq code-reader-diagram--source source)
+            (let ((result (code-reader-diagram--remote-source (current-buffer))))
+              (should (equal (plist-get result :name) "flow.mmd"))
+              (should (equal (plist-get result :text) text))
+              (should (equal (plist-get result :key) (secure-hash 'sha256 text))))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-remote-source-is-nil-outside-a-diagram ()
+  (with-temp-buffer
+    (setq code-reader-diagram--source "/nonexistent/flow.mmd")
+    (should-not (code-reader-diagram--remote-source (current-buffer))))
+  (with-temp-buffer
+    (code-reader-diagram-mode)
+    (setq code-reader-diagram--source "/nonexistent/flow.mmd")
+    (should-not (code-reader-diagram--remote-source (current-buffer)))))
+
+(ert-deftest code-reader-test-remote-render-caches-the-text-under-its-checksum ()
+  (let* ((dir (make-temp-file "cr-remote-render" t))
+         (code-reader-state-directory dir)
+         (text "graph TD\n  A-->B\n")
+         (key (secure-hash 'sha256 text))
+         (drawn nil)
+         (result nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'code-reader-diagram--render)
+                   (lambda (source _scale callback)
+                     (setq drawn source)
+                     (funcall callback "/tmp/picture.ppm" nil))))
+          (code-reader-diagram--remote-render
+           text "flow.mmd" key
+           (lambda (picture problem) (setq result (list picture problem))))
+          (should (equal result '("/tmp/picture.ppm" nil)))
+          (should (equal drawn (expand-file-name
+                                (concat key ".mmd")
+                                (expand-file-name "remote-diagrams" dir))))
+          (should (equal (with-temp-buffer
+                           (insert-file-contents-literally drawn)
+                           (buffer-string))
+                         text)))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-remote-render-refuses-text-that-does-not-match ()
+  (let ((problem nil) (drawn nil))
+    (cl-letf (((symbol-function 'code-reader-diagram--render)
+               (lambda (&rest _) (setq drawn t))))
+      (code-reader-diagram--remote-render
+       "graph TD\n" "flow.mmd" (make-string 64 ?0)
+       (lambda (_picture text) (setq problem text))))
+    (should-not drawn)
+    (should (string-match-p "checksum" problem))))
+
+(ert-deftest code-reader-test-remote-render-reports-a-missing-renderer ()
+  "A client with no renderer gets the reason as its problem, not a silent failure."
+  (let* ((dir (make-temp-file "cr-remote-missing" t))
+         (code-reader-state-directory dir)
+         (text "graph TD\n  A-->B\n")
+         (key (secure-hash 'sha256 (encode-coding-string text 'utf-8)))
+         (picture :unset)
+         (problem nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'code-reader-diagram--render)
+                   (lambda (&rest _) (user-error "Code Reader: mmdc was not found"))))
+          (code-reader-diagram--remote-render
+           text "flow.mmd" key
+           (lambda (pic text) (setq picture pic problem text))))
+      (delete-directory dir t))
+    (should-not picture)
+    (should (string-match-p "mmdc was not found" problem))))
+
+(ert-deftest code-reader-test-remote-loader-installs-the-hooks ()
+  "Requiring `code-reader-remote' is enough for w_emacs_remote to offer diagrams."
+  (require 'code-reader-remote)
+  (should (eq w-emacs-remote-diagram-source-function #'code-reader-diagram--remote-source))
+  (should (eq w-emacs-remote-diagram-render-function #'code-reader-diagram--remote-render)))
+
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

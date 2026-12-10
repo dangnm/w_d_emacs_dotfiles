@@ -379,13 +379,15 @@ connection closes, or TIMEOUT seconds (default 5) pass first."
       (accept-process-output proc 0.1))
     message))
 
-(defun w-emacs-remote-client-hello (proc &optional columns rows)
+(defun w-emacs-remote-client-hello (proc &optional columns rows features)
   "Send hello on PROC and return the server's welcome message.
-COLUMNS and ROWS default to 80 and 24."
+COLUMNS and ROWS default to 80 and 24. FEATURES is the list of features this
+client can show (see `w-emacs-remote-protocol-hello')."
   (process-send-string
    proc (w-emacs-remote-protocol-encode
          (w-emacs-remote-protocol-hello w-emacs-remote-client-name
-                                        (or columns 80) (or rows 24))))
+                                        (or columns 80) (or rows 24)
+                                        features)))
   (w-emacs-remote-client--await proc "welcome"))
 
 (defun w-emacs-remote-client-ping (proc)
