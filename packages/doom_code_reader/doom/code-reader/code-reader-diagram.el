@@ -1191,5 +1191,57 @@ k and l move it, q goes back to the explanation, and e opens the Mermaid source.
     (evil-define-key* '(visual operator) code-reader-diagram-mode-map
       "a" #'code-reader-diagram-ask)))
 
+;;; Remote clients (w_emacs_remote)
+
+;; A diagram window shown through w_emacs_remote is not sent as its image: the
+;; server sends the Mermaid source, and the client draws the diagram with its
+;; own renderer (the Android app on a tablet, mmdc on a laptop).  So the picture
+;; is the client's, and the text is cached on the client under its checksum.
+
+(defun code-reader-diagram--remote-source (buffer)
+  "Return the Mermaid source of BUFFER, a diagram buffer, for a remote client.
+The result is (:name NAME :text TEXT :key KEY), or nil when BUFFER is not a
+diagram of a readable Mermaid file.  KEY is the SHA-256 of the file's bytes, in
+hex.  TEXT is the same bytes decoded as UTF-8."
+  (with-current-buffer buffer
+    (let ((file code-reader-diagram--source))
+      (when (and (derived-mode-p 'code-reader-diagram-mode)
+                 (stringp file) (file-readable-p file))
+        (let ((bytes (with-temp-buffer
+                       (set-buffer-multibyte nil)
+                       (insert-file-contents-literally file)
+                       (buffer-string))))
+          (list :name (file-name-nondirectory file)
+                :text (decode-coding-string bytes 'utf-8)
+                :key (secure-hash 'sha256 bytes)))))))
+
+(defun code-reader-diagram--remote-render (text name key callback)
+  "Draw the Mermaid source TEXT, named NAME, that a server sent with checksum KEY.
+The source is first kept in this client's cache under its checksum, so a
+diagram that was drawn before is not sent again.  CALLBACK gets PICTURE and
+ERROR-TEXT, as `code-reader-diagram--render' does.  A text whose checksum does
+not match KEY is refused."
+  (let* ((bytes (encode-coding-string text 'utf-8))
+         (digest (secure-hash 'sha256 bytes)))
+    (if (not (equal digest key))
+        (funcall callback nil (format "the text of %s does not match its checksum" name))
+      (let* ((folder (expand-file-name "remote-diagrams"
+                                       (expand-file-name code-reader-state-directory)))
+             (file (expand-file-name (concat digest ".mmd") folder)))
+        (unless (file-exists-p file)
+          (make-directory folder t)
+          (let ((temp (concat file ".tmp")))
+            (with-temp-buffer
+              (set-buffer-multibyte nil)
+              (insert bytes)
+              (write-region nil nil temp nil 'silent))
+            (rename-file temp file t)))
+        (code-reader-diagram--render file code-reader-diagram-scale callback)))))
+
+(defvar w-emacs-remote-diagram-source-function)
+(defvar w-emacs-remote-diagram-render-function)
+(setq w-emacs-remote-diagram-source-function #'code-reader-diagram--remote-source
+      w-emacs-remote-diagram-render-function #'code-reader-diagram--remote-render)
+
 (provide 'code-reader-diagram)
 ;;; code-reader-diagram.el ends here

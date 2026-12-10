@@ -36,6 +36,15 @@
   :type '(repeat symbol)
   :group 'w-emacs-remote)
 
+(defvar w-emacs-remote-diagram-source-function nil
+  "Function that describes the diagram in a buffer, or nil for none.
+It is called with a buffer whose window shows an image. It returns (:name NAME
+:text TEXT :key KEY) when that buffer is a Mermaid diagram that a client can
+draw itself, and nil otherwise. TEXT is the Mermaid source, and KEY is the
+SHA-256 of its bytes in hex. A client that names the \"diagram\" feature gets
+the text, and draws the diagram over the window's body rows. Other clients
+still get the error panel.")
+
 (defconst w-emacs-remote-snapshot--attributes
   '(:foreground :background :weight :slant :underline :strike-through
     :inverse-video)
@@ -398,6 +407,18 @@ FROM and TO bound the visible text, so off-screen images do not count."
          "An image is shown")
         (t nil)))
 
+(defun w-emacs-remote-snapshot--diagram (window)
+  "Return WINDOW's diagram for a client that can draw it, or nil.
+The result is what `w-emacs-remote-diagram-source-function' returns, with :top
+and :height: the body rows of WINDOW that the picture covers."
+  (let ((source (and w-emacs-remote-diagram-source-function
+                     (funcall w-emacs-remote-diagram-source-function
+                              (window-buffer window)))))
+    (when source
+      (append source
+              (list :top (if (car (w-emacs-remote-snapshot--decorations window)) 1 0)
+                    :height (window-body-height window))))))
+
 (defun w-emacs-remote-snapshot--panel (reason width)
   "Return the rows of the error panel for REASON, in WIDTH cells."
   (mapcar (lambda (text)
@@ -590,6 +611,7 @@ A text window that shows an unsupported buffer becomes kind \"unsupported\"."
           :lines (window-total-height window)
           :cells (window-total-width window)
           :rows (nth 0 described)
+          :diagram (and reason (w-emacs-remote-snapshot--diagram window))
           :gutter (or (nth 3 described) (cons 0 nil))
           :cursor cursor
           :cursor-type (and cursor
@@ -666,12 +688,13 @@ minibuffer as the bottom child), and :windows (every leaf, each with :id,
 
 ;;; Delta
 
-(defun w-emacs-remote-snapshot-messages (snapshot sent)
+(defun w-emacs-remote-snapshot-messages (snapshot sent &optional features)
   "Return (MESSAGES . NEW-SENT) for one client.
 SNAPSHOT is from `w-emacs-remote-snapshot-take'. SENT is what this client
 already has: nil for a new client, otherwise the NEW-SENT from the last call.
-MESSAGES are in order: faces, layout, lines, cursor. Only changed rows are sent.
-A changed layout resends every row."
+FEATURES is the list of features the client named in hello. MESSAGES are in
+order: faces, layout, lines, gutter, diagrams, cursor. Only changed rows are
+sent. A changed layout resends every row and every diagram."
   (let* ((frame (plist-get snapshot :frame))
          (tree (plist-get snapshot :tree))
          (windows (plist-get snapshot :windows))
@@ -686,6 +709,9 @@ A changed layout resends every row."
          (gutter-messages nil)
          (new-gutters nil)
          (old-gutters (if layout-changed nil (plist-get sent :gutter)))
+         (diagram-messages nil)
+         (new-diagrams nil)
+         (old-diagrams (if layout-changed nil (plist-get sent :diagrams)))
          (cursor-message nil)
          (new-cursor (plist-get sent :cursor)))
     (cl-flet ((face-id (attributes)
@@ -711,6 +737,18 @@ A changed layout resends every row."
                                  unless (equal row (nth index old))
                                  collect index)))
           (push (cons id rows) new-rows)
+          (let ((diagram (plist-get window :diagram)))
+            (when (and diagram (member "diagram" features))
+              (let ((state (list (plist-get diagram :key)
+                                 (plist-get diagram :top)
+                                 (plist-get diagram :height))))
+                (push (cons id state) new-diagrams)
+                (unless (equal state (cdr (assq id old-diagrams)))
+                  (push (w-emacs-remote-protocol-diagram
+                         id (plist-get diagram :key) (plist-get diagram :name)
+                         (plist-get diagram :text) (plist-get diagram :top)
+                         (plist-get diagram :height))
+                        diagram-messages)))))
           (when changed
             (let ((start (car changed))
                   (end (car (last changed))))
@@ -734,6 +772,11 @@ A changed layout resends every row."
                                        -1)))
                              (cdr gutter)))
                     gutter-messages)))))
+      ;; A window that showed a diagram and no longer does gets a clear message.
+      (dolist (entry old-diagrams)
+        (unless (assq (car entry) new-diagrams)
+          (push (w-emacs-remote-protocol-diagram-clear (car entry))
+                diagram-messages)))
       (let ((cursor-window (cl-find-if (lambda (window)
                                          (plist-get window :cursor))
                                        windows)))
@@ -754,13 +797,15 @@ A changed layout resends every row."
                     (list (w-emacs-remote-protocol-layout frame tree)))
                   (reverse lines-messages)
                   (reverse gutter-messages)
+                  (reverse diagram-messages)
                   (when cursor-message (list cursor-message)))
           (list :layout layout
                 :faces faces
                 :next-face next-face
                 :rows (reverse new-rows)
                 :cursor new-cursor
-                :gutter (reverse new-gutters)))))
+                :gutter (reverse new-gutters)
+                :diagrams (reverse new-diagrams)))))
 
 (provide 'w-emacs-remote-snapshot)
 ;;; w-emacs-remote-snapshot.el ends here

@@ -83,13 +83,19 @@ chunk. Signal `w-emacs-remote-protocol-error' if a line is too long."
 
 ;;; Message builders
 
-(defun w-emacs-remote-protocol-hello (client columns rows)
-  "Return a hello message from CLIENT, a name, with the client's frame size."
-  (list :type "hello"
-        :version w-emacs-remote-protocol-version
-        :client client
-        :columns columns
-        :rows rows))
+(defun w-emacs-remote-protocol-hello (client columns rows &optional features)
+  "Return a hello message from CLIENT, a name, with the client's frame size.
+FEATURES is a list of names for what the client can show beyond the base
+protocol, such as \"diagram\". The server sends a feature's messages only to a
+client that names it. The field is left out when FEATURES is nil, so an older
+server, which ignores unknown fields, sees the same hello as before."
+  (append (list :type "hello"
+                :version w-emacs-remote-protocol-version
+                :client client
+                :columns columns
+                :rows rows)
+          (when features
+            (list :features (vconcat features)))))
 
 (defun w-emacs-remote-protocol-welcome (server)
   "Return a welcome message naming SERVER."
@@ -192,6 +198,19 @@ in characters of TEXT."
                                             (nth 2 run)))
                                   (cdr row)))))
                  rows))))
+
+(defun w-emacs-remote-protocol-diagram (window key name text top height)
+  "Return a diagram message for WINDOW, a window whose image is a diagram.
+TEXT is the Mermaid source of the diagram NAME. KEY is the SHA-256 of its bytes,
+in hex. The diagram is drawn over the window's body rows, from row TOP for
+HEIGHT rows. The server still sends the window's own rows, which the client
+shows when it cannot draw the diagram."
+  (list :type "diagram" :window window :key key :name name :text text
+        :top top :height height))
+
+(defun w-emacs-remote-protocol-diagram-clear (window)
+  "Return a message that removes the diagram drawn over WINDOW's rows."
+  (list :type "diagram-clear" :window window))
 
 (defun w-emacs-remote-protocol-cursor (window column row shape)
   "Return a cursor message: COLUMN cells and ROW lines into WINDOW.

@@ -323,6 +323,8 @@ woken (architecture 5.5, A3)."
           (w-emacs-remote-server--replace-others proc)
           (process-put proc 'w-emacs-remote-greeted t)
           (process-put proc 'w-emacs-remote-sent nil)
+          (process-put proc 'w-emacs-remote-features
+                       (append (plist-get message :features) nil))
           (w-emacs-remote-server--send
            proc (w-emacs-remote-protocol-welcome w-emacs-remote-name))
           (w-emacs-remote-server--fit (plist-get message :columns)
@@ -424,7 +426,8 @@ Calls are coalesced, so a burst of commands makes one snapshot."
 (defun w-emacs-remote-server--send-changes (proc snapshot)
   "Send PROC the messages that bring it up to SNAPSHOT."
   (let ((result (w-emacs-remote-snapshot-messages
-                 snapshot (process-get proc 'w-emacs-remote-sent))))
+                 snapshot (process-get proc 'w-emacs-remote-sent)
+                 (process-get proc 'w-emacs-remote-features))))
     (process-put proc 'w-emacs-remote-sent (cdr result))
     (dolist (message (car result))
       (w-emacs-remote-server--send proc message))))

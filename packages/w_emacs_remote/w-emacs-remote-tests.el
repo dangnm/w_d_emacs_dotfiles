@@ -1308,7 +1308,8 @@ of 39 used to give the text window 38, so the mode line was cut off."
          (session (make-w-emacs-remote-mirror-session :port 17853 :frame frame))
          (asked nil))
     (cl-letf (((symbol-function 'w-emacs-remote-client-hello)
-               (lambda (_proc columns rows) (setq asked (cons columns rows)))))
+               (lambda (_proc columns rows &optional _features)
+                 (setq asked (cons columns rows)))))
       (w-emacs-remote-mirror--hello session))
     (should (equal asked (cons (frame-width frame) (1- (frame-height frame)))))))
 
@@ -2011,6 +2012,169 @@ hung in the write, because it never reads a pipe while it waits to write it."
                                                        (overlay-get overlay 'before-string))
                                     '((left-fringe filled-rectangle nil))))
                            marks)))))))
+
+;;; Diagrams sent as source (w-emacs-remote-diagram-*)
+
+(defun w-emacs-remote-test--diagram-snapshot (&optional diagram)
+  "Return a one-window snapshot whose window carries DIAGRAM, or none."
+  (list :frame '(:cells 80 :lines 24)
+        :tree '(:id 1 :kind "text" :lines 24 :cells 80)
+        :windows (list (list :id 1 :kind "unsupported"
+                             :rows (list (cons "panel" nil))
+                             :diagram diagram
+                             :gutter (cons 0 nil)
+                             :cursor nil :cursor-type nil))))
+
+(defun w-emacs-remote-test--diagram (&optional key height)
+  "Return a diagram description with KEY (default \"k1\") and HEIGHT rows."
+  (list :key (or key "k1") :name "flow.mmd" :text "graph TD; A-->B"
+        :top 0 :height (or height 1)))
+
+(defun w-emacs-remote-test--types (messages type)
+  "Return the messages of TYPE in MESSAGES."
+  (cl-remove-if-not (lambda (message) (equal (plist-get message :type) type))
+                    messages))
+
+(ert-deftest w-emacs-remote-diagram-hello-names-features-only-when-given ()
+  (should-not (plist-member (w-emacs-remote-protocol-hello "c" 80 24) :features))
+  (should (equal (plist-get (w-emacs-remote-protocol-hello "c" 80 24 '("diagram"))
+                            :features)
+                 ["diagram"])))
+
+(ert-deftest w-emacs-remote-diagram-message-carries-the-source ()
+  (let ((message (w-emacs-remote-protocol-diagram 1 "k1" "flow.mmd" "graph TD" 0 5)))
+    (should (equal (plist-get message :type) "diagram"))
+    (should (equal (plist-get message :key) "k1"))
+    (should (equal (plist-get message :text) "graph TD"))
+    (should (equal (plist-get message :height) 5)))
+  (should (equal (w-emacs-remote-protocol-diagram-clear 1)
+                 '(:type "diagram-clear" :window 1))))
+
+(ert-deftest w-emacs-remote-diagram-sent-only-to-clients-that-name-the-feature ()
+  (let* ((snapshot (w-emacs-remote-test--diagram-snapshot
+                    (w-emacs-remote-test--diagram)))
+         (plain (car (w-emacs-remote-snapshot-messages snapshot nil)))
+         (named (w-emacs-remote-snapshot-messages snapshot nil '("diagram"))))
+    (should (null (w-emacs-remote-test--types (car plain) "diagram")))
+    (should (= 1 (length (w-emacs-remote-test--types (car named) "diagram"))))
+    (should (equal (plist-get (car (w-emacs-remote-test--types (car named) "diagram"))
+                              :text)
+                   "graph TD; A-->B"))))
+
+(ert-deftest w-emacs-remote-diagram-sent-once-until-it-changes ()
+  (let* ((diagram (w-emacs-remote-test--diagram))
+         (first (w-emacs-remote-snapshot-messages
+                 (w-emacs-remote-test--diagram-snapshot diagram) nil '("diagram")))
+         (again (w-emacs-remote-snapshot-messages
+                 (w-emacs-remote-test--diagram-snapshot diagram)
+                 (cdr first) '("diagram")))
+         (taller (w-emacs-remote-snapshot-messages
+                  (w-emacs-remote-test--diagram-snapshot
+                   (w-emacs-remote-test--diagram "k1" 3))
+                  (cdr again) '("diagram"))))
+    (should (= 1 (length (w-emacs-remote-test--types (car first) "diagram"))))
+    (should (null (w-emacs-remote-test--types (car again) "diagram")))
+    (should (= 1 (length (w-emacs-remote-test--types (car taller) "diagram"))))))
+
+(ert-deftest w-emacs-remote-diagram-clear-when-the-window-stops-showing-it ()
+  (let* ((first (w-emacs-remote-snapshot-messages
+                 (w-emacs-remote-test--diagram-snapshot
+                  (w-emacs-remote-test--diagram))
+                 nil '("diagram")))
+         (after (w-emacs-remote-snapshot-messages
+                 (w-emacs-remote-test--diagram-snapshot nil)
+                 (cdr first) '("diagram"))))
+    (should (= 1 (length (w-emacs-remote-test--types (car after) "diagram-clear"))))
+    (should (equal (plist-get (car (w-emacs-remote-test--types (car after) "diagram-clear"))
+                              :window)
+                   1))))
+
+(defvar w-emacs-remote-test--renders nil
+  "Calls made to a test renderer, newest first.")
+
+(defmacro w-emacs-remote-test--with-renderer (result &rest body)
+  "Run BODY with a renderer that answers each call with RESULT, a (PICTURE PROBLEM)."
+  (declare (indent 1))
+  `(let ((w-emacs-remote-test--renders nil)
+         (w-emacs-remote-diagram-render-function
+          (lambda (text name key callback)
+            (push (list text name key) w-emacs-remote-test--renders)
+            (funcall callback (car ,result) (cadr ,result)))))
+     ,@body))
+
+(defun w-emacs-remote-test--diagram-session ()
+  (make-w-emacs-remote-mirror-session :port 17853 :frame (selected-frame)))
+
+(defun w-emacs-remote-test--diagram-buffer (session)
+  "Show a three-row mirror for window 1 of SESSION, with body rows 1 and 2."
+  (let ((buffer (w-emacs-remote-mirror--buffer session 1)))
+    (set-window-buffer (selected-window) buffer)
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert "header\nbody one\nbody two\nmode\n")))
+    buffer))
+
+(ert-deftest w-emacs-remote-diagram-features-need-a-renderer ()
+  (let ((w-emacs-remote-diagram-render-function nil))
+    (should (null (w-emacs-remote-mirror--features))))
+  (let ((w-emacs-remote-diagram-render-function #'ignore))
+    (should (equal (w-emacs-remote-mirror--features) '("diagram")))))
+
+(ert-deftest w-emacs-remote-diagram-picture-covers-the-body-rows ()
+  (save-window-excursion
+    (let* ((session (w-emacs-remote-test--diagram-session))
+           (buffer (w-emacs-remote-test--diagram-buffer session)))
+      (w-emacs-remote-test--with-renderer '("/tmp/flow.ppm" nil)
+        (w-emacs-remote-mirror--apply-diagram
+         session 1 "k1" "flow.mmd" "graph TD" 1 2)
+        (should (equal (caar w-emacs-remote-test--renders) "graph TD"))
+        (with-current-buffer buffer
+          (let ((overlay w-emacs-remote-mirror--diagram-overlay))
+            (should (overlayp overlay))
+            (should (equal (buffer-substring (overlay-start overlay) (overlay-end overlay))
+                           "body one\nbody two"))
+            (should (eq (car-safe (overlay-get overlay 'display)) 'image))))))))
+
+(ert-deftest w-emacs-remote-diagram-problem-is-shown-over-the-rows ()
+  (save-window-excursion
+    (let* ((session (w-emacs-remote-test--diagram-session))
+           (buffer (w-emacs-remote-test--diagram-buffer session)))
+      (w-emacs-remote-test--with-renderer '(nil "mmdc failed")
+        (w-emacs-remote-mirror--apply-diagram
+         session 1 "k2" "flow.mmd" "graph TD" 1 2)
+        (with-current-buffer buffer
+          (should (equal (overlay-get w-emacs-remote-mirror--diagram-overlay 'display)
+                         "Diagram not shown: mmdc failed")))))))
+
+(ert-deftest w-emacs-remote-diagram-rendered-once-per-key-and-cleared ()
+  (save-window-excursion
+    (let* ((session (w-emacs-remote-test--diagram-session))
+           (buffer (w-emacs-remote-test--diagram-buffer session)))
+      (w-emacs-remote-test--with-renderer '("/tmp/flow.ppm" nil)
+        (w-emacs-remote-mirror--apply-diagram session 1 "k1" "flow.mmd" "graph TD" 1 2)
+        (w-emacs-remote-mirror--apply-diagram session 1 "k1" "flow.mmd" "graph TD" 1 2)
+        (should (= 1 (length w-emacs-remote-test--renders)))
+        (w-emacs-remote-mirror--apply-diagram-clear session 1)
+        (with-current-buffer buffer
+          (should-not (overlayp w-emacs-remote-mirror--diagram-overlay))
+          (should-not w-emacs-remote-mirror--diagram))))))
+
+(ert-deftest w-emacs-remote-diagram-stale-result-is-dropped ()
+  (save-window-excursion
+    (let* ((session (w-emacs-remote-test--diagram-session))
+           (buffer (w-emacs-remote-test--diagram-buffer session))
+           (callbacks nil)
+           (w-emacs-remote-diagram-render-function
+            (lambda (_text _name _key callback)
+              (setq callbacks (append callbacks (list callback))))))
+      (w-emacs-remote-mirror--apply-diagram session 1 "old" "a.mmd" "x" 1 2)
+      (w-emacs-remote-mirror--apply-diagram session 1 "new" "b.mmd" "y" 1 2)
+      ;; The answer for the old key (the first callback) arrives after the server moved on.
+      (funcall (nth 0 callbacks) "/tmp/old.ppm" nil)
+      (with-current-buffer buffer
+        (should (equal (car w-emacs-remote-mirror--diagram-result) "new"))
+        (should-not (nth 1 w-emacs-remote-mirror--diagram-result))))))
 
 (provide 'w-emacs-remote-tests)
 ;;; w-emacs-remote-tests.el ends here
