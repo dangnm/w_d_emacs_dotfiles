@@ -187,6 +187,9 @@ Data flow:
   The window is re-checked on every snapshot, so the error clears when the
   content becomes supported again.
 
+  A Code Reader diagram window is an exception for clients that name the
+  "diagram" feature. They receive its text instead (5.7).
+
 5.4 Delta engine
   - Each screen line gets a hash of its text and runs. M1 compares the rows
     directly (equal); hashes can come later with the same result.
@@ -233,6 +236,29 @@ Data flow:
     replaced stops and does not reconnect, so two clients cannot keep
     displacing each other. Its frame size is not restored, because the new
     client sets the size next.
+
+5.7 Diagrams (Code Reader)
+  A window that shows a Mermaid diagram from Code Reader is sent as text, not
+  as an image, to a client that named the "diagram" feature in hello. Other
+  clients keep the error panel (5.3). The protocol stays generic: only the
+  snapshot builder and the client renderer know what a diagram is.
+    - The server asks w-emacs-remote-diagram-source-function for the buffer's
+      diagram: (:name NAME :text TEXT :key KEY). KEY is the SHA-256 of the
+      Mermaid text. Code Reader sets this function in code-reader-diagram.el.
+    - The window's :top is its first body row (1 when it has a header line)
+      and :height is its body rows. The client draws the picture over them.
+    - A diagram message is sent when a window's (key, top, height) changes.
+      A window that stops showing its diagram gets a diagram-clear. A layout
+      change resends every diagram, as it resends every row.
+    - The client caches the text under its checksum, draws it with its own
+      renderer (w-emacs-remote-diagram-render-function), and shows the picture
+      over the body rows. If the renderer fails, its reason is shown there
+      instead (for example "Diagram not shown: mmdc was not found").
+    - Android draws with the app's WebView renderer. Other systems use mmdc.
+  A client only offers the feature if the hooks exist when it connects, so
+  Code Reader's remote loader (code-reader-remote.el) must be required before
+  then. Loading it does not load the diagram module; that waits for the first
+  diagram.
 
 
 6. Client side
@@ -524,7 +550,8 @@ Data flow:
   - A mismatch closes the connection with a readable message.
 
 7.3 Client to server
-  hello      version, client name, columns, rows
+  hello      version, client name, columns, rows, and optional features
+             (a list of names such as "diagram", for clients that can draw it)
   key        ordered list of key events
   resize     columns, rows
   ping       timestamp, used to measure latency
@@ -543,6 +570,9 @@ Data flow:
              window ID, start row, list of lines
              each line: text, list of runs (start, length, face ID)
   cursor     window ID, column, row, cursor type
+  diagram    window ID, checksum, name, Mermaid text, top row, height
+             (only to a client that named "diagram"; section 5.7)
+  diagram-clear  window ID, when the window stops showing its diagram
   status     chosen windows, selected window, echo area text
   error      window ID, reason (for unsupported content)
   pong       echoes the ping timestamp
@@ -553,6 +583,8 @@ Data flow:
   - A layout message resets all windows; the client rebuilds from scratch.
   - Messages are applied in order. The client keeps no pending state other
     than the last full layout.
+  - Diagram messages follow the lines of the same snapshot. A layout message
+    resets the client's diagrams with its windows, so no clear is needed then.
 
 
 8. Client and server state
@@ -562,6 +594,7 @@ Server:
   - window ID table (weak, keyed by window object)
   - face ID table
   - last sent snapshot (per window: line hashes, cursor, edges)
+  - last sent diagrams (per window: checksum, top row, height), per client
   - original frame size (for restore on disconnect)
   - dns-sd process handle (advertisement, server mode only)
 
@@ -570,6 +603,8 @@ Client:
   - ssh process and network process
   - mirror frame and its window map (server window ID -> client window)
   - face table and line cache (for the banner's greyed-out view)
+  - per mirror buffer: its diagram's checksum, top row and height, and the
+    rendering (picture or problem), for diagrams (5.7)
   - saved connections list (loaded at start, updated on each connect)
   - discovered servers (from the last sweep, in memory only)
   - platform profile and WSL2 mode (detected at each connect, section 6.1)
@@ -589,6 +624,12 @@ Client:
   Huge lines or huge frames Lines are cut at window width. Snapshot work
                             is limited to visible lines.
   Unsupported content       Error panel for that window (section 5.3).
+  Diagram cannot be drawn   Client shows "Diagram not shown: <reason>" over
+                            the window's rows (5.7). The text stays in the
+                            buffer.
+  Client connected before   The client does not name "diagram", so the server
+  Code Reader loaded        sends the error panel (5.7). Reconnect after the
+                            loader is required.
   Bad characters            Replaced with visible placeholders.
   History file corrupt      Renamed to a .bad copy, start with an empty
                             history, and show a message.
@@ -1114,6 +1155,15 @@ file names use hyphens, which is the Emacs convention (w-emacs-remote-*).
   a key for this. Not in this build: WSL2 mirrored or NAT detection and the
   last IP stored with each host (both come with discovery, M4b), and greying
   out the last state (the banner replaces it).
+
+  Diagrams for Code Reader (5.7), 2026-12-10: the client names "diagram" in
+  hello, and the server sends the Mermaid text instead of the error panel.
+  The batch end-to-end check passes all 11 steps (snapshot, wire, client
+  overlay, cache, clear) with a stub renderer. The author confirmed on Android
+  that the tablet draws the diagram. On WSL, with no mmdc installed, the client
+  shows "Diagram not shown: ... mmdc was not found", which is the expected
+  result there. Not yet tested: a layout change that removes the picture on the
+  client (read from the code, not run), and a Mac server.
 
   Decisions: D1 decided (C-c r). D2, D8, and D9 decided 2026-11-28 (see 13).
   Defaults proposed for D3, D4, D6, D7, D12, and D15; confirm. D5 looks
