@@ -3667,5 +3667,29 @@ under their names, as they are when the list is worked out.  The paths stay fold
     (should-not drawn)
     (should (string-match-p "checksum" problem))))
 
+(ert-deftest code-reader-test-remote-render-reports-a-missing-renderer ()
+  "A client with no renderer gets the reason as its problem, not a silent failure."
+  (let* ((dir (make-temp-file "cr-remote-missing" t))
+         (code-reader-state-directory dir)
+         (text "graph TD\n  A-->B\n")
+         (key (secure-hash 'sha256 (encode-coding-string text 'utf-8)))
+         (picture :unset)
+         (problem nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'code-reader-diagram--render)
+                   (lambda (&rest _) (user-error "Code Reader: mmdc was not found"))))
+          (code-reader-diagram--remote-render
+           text "flow.mmd" key
+           (lambda (pic text) (setq picture pic problem text))))
+      (delete-directory dir t))
+    (should-not picture)
+    (should (string-match-p "mmdc was not found" problem))))
+
+(ert-deftest code-reader-test-remote-loader-installs-the-hooks ()
+  "Requiring `code-reader-remote' is enough for w_emacs_remote to offer diagrams."
+  (require 'code-reader-remote)
+  (should (eq w-emacs-remote-diagram-source-function #'code-reader-diagram--remote-source))
+  (should (eq w-emacs-remote-diagram-render-function #'code-reader-diagram--remote-render)))
+
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

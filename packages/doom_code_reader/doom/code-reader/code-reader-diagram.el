@@ -1221,6 +1221,9 @@ The source is first kept in this client's cache under its checksum, so a
 diagram that was drawn before is not sent again.  CALLBACK gets PICTURE and
 ERROR-TEXT, as `code-reader-diagram--render' does.  A text whose checksum does
 not match KEY is refused."
+  ;; A client that connected before Code Reader was used has not loaded
+  ;; `code-reader', which defines the state directory used below.
+  (require 'code-reader)
   (let* ((bytes (encode-coding-string text 'utf-8))
          (digest (secure-hash 'sha256 bytes)))
     (if (not (equal digest key))
@@ -1236,7 +1239,11 @@ not match KEY is refused."
               (insert bytes)
               (write-region nil nil temp nil 'silent))
             (rename-file temp file t)))
-        (code-reader-diagram--render file code-reader-diagram-scale callback)))))
+        (condition-case err
+            (code-reader-diagram--render file code-reader-diagram-scale callback)
+          ;; No renderer here (for example mmdc is not installed): tell the user why,
+          ;; instead of leaving the diagram blank.
+          (error (funcall callback nil (error-message-string err))))))))
 
 (defvar w-emacs-remote-diagram-source-function)
 (defvar w-emacs-remote-diagram-render-function)
