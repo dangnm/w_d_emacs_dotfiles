@@ -3007,6 +3007,115 @@ Return (EXPLANATION VIEW WINDOW DIAGRAM-BUFFER)."
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
 
+(defconst code-reader-test--answers-org
+  "* Lines 1-2 Greet
+:PROPERTIES:
+:KIND: section
+:SECTION_ID: s1
+:LINES: 1-2
+:END:
+  Says hello.
+** Question: How does it flow?
+:PROPERTIES:
+:KIND: question
+:CREATED: 2026-12-15T10:00:00.000001+00:00
+:END:
+  It shows the flow.
+*** Diagram: [[file:flow.mmd][Flow]]
+:PROPERTIES:
+:KIND: diagram
+:DIAGRAM: flow.mmd
+:END:
+**** Question: Who calls it?
+:PROPERTIES:
+:KIND: diagram_question
+:CREATED: 2026-12-15T10:05:00.000001+00:00
+:END:
+  The caller answers.
+** Question: Other?
+:PROPERTIES:
+:KIND: question
+:CREATED: 2026-12-15T10:09:00.000001+00:00
+:END:
+  Other answer.
+*** Diagram: [[file:other.mmd][Other]]
+:PROPERTIES:
+:KIND: diagram
+:DIAGRAM: other.mmd
+:END:
+"
+  "An explanation with two diagrams.  The question about flow.mmd asked last is nested under its node.")
+
+(ert-deftest code-reader-test-diagram-last-answer-is-the-latest-question-about-the-picture ()
+  "The answer to the last question about a diagram is found, also when it is nested under the diagram's node."
+  (with-temp-buffer
+    (org-mode)
+    (insert code-reader-test--answers-org)
+    (goto-char (point-min))
+    (should (equal (code-reader-diagram--last-answer-point "flow.mmd")
+                   (save-excursion (search-forward "The caller answers.") (line-beginning-position))))
+    (should (equal (code-reader-diagram--last-answer-point "other.mmd")
+                   (save-excursion (search-forward "Other answer.") (line-beginning-position))))
+    (should-not (code-reader-diagram--last-answer-point "missing.mmd"))))
+
+(ert-deftest code-reader-test-diagram-moves-in-a-split-put-the-explanation-at-the-last-answer ()
+  "In a split, zoom and pan put the explanation's point at the last answer about the picture.
+The focus stays on the picture."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram)
+                       (code-reader-test--diagram-on-screen picture "/nonexistent/flow.mmd")))
+            (unwind-protect
+                (progn
+                  (with-current-buffer explanation
+                    (org-mode)
+                    (insert code-reader-test--answers-org)
+                    (goto-char (point-min)))
+                  (with-selected-window window
+                    (code-reader-diagram-toggle-split))
+                  (let ((top (code-reader-ui-explanation-window view))
+                        (picture-window (code-reader-diagram--window view))
+                        (answer (with-current-buffer explanation
+                                  (save-excursion (goto-char (point-min))
+                                                  (search-forward "The caller answers.")
+                                                  (line-beginning-position)))))
+                    (should (and top picture-window))
+                    (with-selected-window picture-window
+                      (with-current-buffer explanation (goto-char (point-min)))
+                      (code-reader-diagram-zoom-in)
+                      (should (eq (selected-window) picture-window))
+                      (should (= (with-current-buffer explanation (point)) answer))
+                      (with-current-buffer explanation (goto-char (point-min)))
+                      (code-reader-diagram-pan-right)
+                      (should (eq (selected-window) picture-window))
+                      (should (= (with-current-buffer explanation (point)) answer)))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-moves-in-the-full-view-leave-the-explanation-alone ()
+  "In the full diagram view the explanation is not on screen, so a picture move does not move it."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram)
+                       (code-reader-test--diagram-on-screen picture "/nonexistent/flow.mmd")))
+            (unwind-protect
+                (progn
+                  (with-current-buffer explanation
+                    (org-mode)
+                    (insert code-reader-test--answers-org)
+                    (goto-char (point-min)))
+                  (with-selected-window window
+                    (code-reader-diagram-pan-right))
+                  (should (= (with-current-buffer explanation (point)) (point-min))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-diagram-pan-moves-the-view-and-stops-at-the-edges ()
   "h, j, k and l move the view of a picture larger than the pane, and stop at its edges."
   (let* ((dir (make-temp-file "cr-diagram" t))

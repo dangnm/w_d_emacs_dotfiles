@@ -364,6 +364,10 @@ taller or wider than the pane can be moved with `h`, `j`, `k` and `l`: they move
 down, up and right, and stop at the picture's edges. Zoom in to see a large diagram in
 detail.
 
+In the split, each zoom or move in the picture also moves the explanation's cursor to the answer
+of the last question asked about that picture. The focus stays on the picture. In the full
+picture view, the explanation is left alone.
+
 **Clicking a part of the picture** opens the code behind it. The participants and messages of a
 sequence diagram, and the nodes of a flowchart, can each have a code link. Click the part, and the
 window to the left of the diagram shows the linked file at its line, with that line flashed. The

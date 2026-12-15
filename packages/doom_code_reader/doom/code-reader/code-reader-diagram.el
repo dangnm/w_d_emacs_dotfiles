@@ -537,7 +537,8 @@ the sharper one is ready, and the view keeps its place when it is swapped in."
     (code-reader-diagram--redraw (current-buffer) window)
     (code-reader-diagram--reset-scroll window)
     (code-reader-diagram--update-header)
-    (code-reader-diagram--sharpen)))
+    (code-reader-diagram--sharpen)
+    (code-reader-diagram--show-last-answer)))
 
 (defun code-reader-diagram-zoom-in ()
   "Make the picture larger."
@@ -549,6 +550,57 @@ the sharper one is ready, and the view keeps its place when it is swapped in."
   (interactive)
   (code-reader-diagram--zoom-by (/ 1.0 code-reader-diagram-zoom-step)))
 
+(defun code-reader-diagram--about-file-p (file)
+  "Return non-nil when the Org entry at point is a question about diagram FILE.
+That is a changed answer whose diagram it is, a question asked under the
+diagram's node, or a section question whose node shows the diagram."
+  (let ((kind (org-entry-get nil "KIND")))
+    (cond ((equal kind "changed_answer")
+           (equal (org-entry-get nil "DIAGRAM") file))
+          ((equal kind "diagram_question")
+           (save-excursion
+             (and (org-up-heading-safe)
+                  (equal (org-entry-get nil "DIAGRAM") file))))
+          ((equal kind "question")
+           (save-excursion
+             (let ((end (save-excursion (org-end-of-subtree t t) (point))))
+               (re-search-forward (format "^[ \t]*:DIAGRAM: %s[ \t]*$" (regexp-quote file)) end t))))
+          (t nil))))
+
+(defun code-reader-diagram--last-answer-point (file)
+  "Return where the answer to the last question about the diagram FILE begins.
+The last question is the one with the latest CREATED time.  Return nil when no
+question in the explanation is about FILE."
+  (let (best best-created)
+    (org-map-entries
+     (lambda ()
+       (let ((created (org-entry-get nil "CREATED")))
+         (when (and created
+                    (or (null best-created) (string> created best-created))
+                    (code-reader-diagram--about-file-p file))
+           (setq best-created created
+                 best (save-excursion (org-end-of-meta-data t) (point)))))))
+    best))
+
+(defun code-reader-diagram--show-last-answer ()
+  "In a split, move the explanation to the answer of the last question about it.
+The explanation's point moves to that answer.  The focus stays on the picture.
+The full diagram view, and a diagram that no question is about, leave the
+explanation as it is."
+  (let* ((window (get-buffer-window (current-buffer)))
+         (file (and code-reader-diagram--source
+                    (file-name-nondirectory code-reader-diagram--source)))
+         (explanation (and window file
+                           (code-reader-diagram--explanation-beside code-reader-diagram--view window)))
+         (target (and explanation
+                      (with-current-buffer (window-buffer explanation)
+                        (code-reader-diagram--last-answer-point file)))))
+    (when target
+      (with-selected-window explanation
+        (goto-char target)
+        (org-reveal)
+        (recenter 2)))))
+
 (defun code-reader-diagram--pan (columns pixels)
   "Move the view of the picture by COLUMNS to the right and PIXELS down.
 The view stops at the picture's edges, and a picture that fits does not move."
@@ -559,7 +611,8 @@ The view stops at the picture's edges, and a picture that fits does not move."
                                   (frame-char-width (window-frame window))))
             (max-vscroll (max 0 (- (cdr size) (window-body-height window t)))))
         (set-window-hscroll window (min max-hscroll (max 0 (+ (window-hscroll window) columns))))
-        (set-window-vscroll window (min max-vscroll (max 0 (+ (window-vscroll window t) pixels))) t)))))
+        (set-window-vscroll window (min max-vscroll (max 0 (+ (window-vscroll window t) pixels))) t))))
+  (code-reader-diagram--show-last-answer))
 
 (defun code-reader-diagram-pan-left ()
   "Move the view of the picture to the left."
