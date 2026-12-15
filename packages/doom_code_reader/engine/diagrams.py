@@ -98,7 +98,7 @@ class Diagram:
     @property
     def file_text(self) -> str:
         """The text of the .mmd file: the Mermaid source, then one jump comment per link."""
-        return with_jump_comments(self.mermaid, self.links)
+        return with_jump_comments(escape_statement_ends(self.mermaid), self.links)
 
 
 def diagram_slug(raw: object) -> str:
@@ -236,6 +236,26 @@ def normalize_diagrams(structured: dict[str, Any], *, file_links: bool = False) 
     if dropped:
         log.warning("dropped %d invalid or extra diagram(s) from the answer", dropped)
     return diagrams
+
+
+_ENTITY_OR_SEMICOLON = re.compile(r"(#\d+;)|;")
+
+
+def escape_statement_ends(mermaid: str) -> str:
+    """Return MERMAID with each semicolon outside a ``%%`` comment written as ``#59;``.
+
+    Mermaid reads a semicolon as the end of a statement, so a label such as
+    ``Note over P: one; two`` makes the diagram fail to parse. The entity code ``#59;``
+    draws the same character, so the diagram keeps its meaning. An entity code that is
+    already in the text, such as ``#59;``, is left as it is.
+    """
+    lines = []
+    for line in mermaid.split("\n"):
+        if line.lstrip().startswith("%%"):
+            lines.append(line)
+        else:
+            lines.append(_ENTITY_OR_SEMICOLON.sub(lambda m: m.group(1) or "#59;", line))
+    return "\n".join(lines)
 
 
 def with_jump_comments(mermaid: str, links: tuple[Link, ...] | list[Link]) -> str:

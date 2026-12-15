@@ -339,23 +339,72 @@ app writes the output or an error, or until the timeout."
                    (t (run-at-time code-reader-diagram--app-poll nil check))))))
         (funcall check)))))
 
+(defun code-reader-diagram--file-text (file)
+  "Return the text of FILE, decoded as UTF-8."
+  (decode-coding-string
+   (with-temp-buffer
+     (set-buffer-multibyte nil)
+     (insert-file-contents-literally file)
+     (buffer-string))
+   'utf-8))
+
+(defun code-reader-diagram--mermaid-text (text)
+  "Return the Mermaid TEXT with each semicolon outside a %% comment escaped.
+The escape is the entity code #59;.  Mermaid reads a bare semicolon as the end
+of a statement, so a label that has one breaks the diagram, while #59; draws
+the same character.  The engine writes diagrams this way now, and this covers
+the diagrams saved before that."
+  (mapconcat (lambda (line)
+               (if (string-prefix-p "%%" (string-trim-left line))
+                   line
+                 ;; An entity code already in the line (#59;) is kept as it is.
+                 (replace-regexp-in-string
+                  "#[0-9]+;\\|;"
+                  (lambda (match) (if (string= match ";") "#59;" match))
+                  line t t)))
+             (split-string text "\n")
+             "\n"))
+
+(defun code-reader-diagram--mermaid-input (source)
+  "Return the file that is drawn for the Mermaid file SOURCE.
+That is SOURCE itself when it has no semicolon to escape.  Otherwise it is a
+copy in the render folder, named by its text, with the semicolons escaped.  The
+saved file is not changed."
+  (let* ((text (code-reader-diagram--file-text source))
+         (escaped (code-reader-diagram--mermaid-text text)))
+    (if (string= text escaped)
+        source
+      (let ((copy (expand-file-name
+                   (concat (substring (secure-hash 'sha256 (encode-coding-string escaped 'utf-8)) 0 32)
+                           ".mmd")
+                   (code-reader-diagram--render-directory))))
+        (unless (file-exists-p copy)
+          (make-directory (file-name-directory copy) t)
+          (let ((coding-system-for-write 'utf-8))
+            (write-region escaped nil copy nil 'silent)))
+        copy))))
+
 (defun code-reader-diagram--render (source scale callback)
   "Render the Mermaid file SOURCE at SCALE, then call CALLBACK.
 CALLBACK gets PICTURE and ERROR-TEXT.  On success PICTURE is the file and
 ERROR-TEXT is nil.  On failure PICTURE is nil and ERROR-TEXT says what the
-renderer reported.  A picture rendered before is reused without a process."
-  (if (eq (code-reader-diagram--backend) 'app)
-      (code-reader-diagram--app-render source scale ".ppm" callback)
-    (code-reader-diagram--run source (code-reader-diagram--render-file source scale)
-                              (append (list "-s" (number-to-string scale)) code-reader-mermaid-args)
-                              callback)))
+renderer reported.  A picture rendered before is reused without a process.
+The file drawn is `code-reader-diagram--mermaid-input' of SOURCE."
+  (let ((input (code-reader-diagram--mermaid-input source)))
+    (if (eq (code-reader-diagram--backend) 'app)
+        (code-reader-diagram--app-render input scale ".ppm" callback)
+      (code-reader-diagram--run input (code-reader-diagram--render-file input scale)
+                                (append (list "-s" (number-to-string scale)) code-reader-mermaid-args)
+                                callback))))
 
 (defun code-reader-diagram--render-svg (source callback)
   "Render the Mermaid file SOURCE as SVG.  CALLBACK gets SVG and ERROR-TEXT.
-The SVG gives the positions of the diagram's parts, for clicks."
-  (if (eq (code-reader-diagram--backend) 'app)
-      (code-reader-diagram--app-render source code-reader-diagram-scale ".svg" callback)
-    (code-reader-diagram--run source (code-reader-diagram--svg-file source) nil callback)))
+The SVG gives the positions of the diagram's parts, for clicks.  The file drawn
+is `code-reader-diagram--mermaid-input' of SOURCE."
+  (let ((input (code-reader-diagram--mermaid-input source)))
+    (if (eq (code-reader-diagram--backend) 'app)
+        (code-reader-diagram--app-render input code-reader-diagram-scale ".svg" callback)
+      (code-reader-diagram--run input (code-reader-diagram--svg-file input) nil callback))))
 
 (defun code-reader-diagram--buffer (view)
   "Return VIEW's diagram buffer, made in `code-reader-diagram-mode' when needed."
@@ -1324,18 +1373,17 @@ m splits the pane with the explanation above the picture."
 (defun code-reader-diagram--remote-source (buffer)
   "Return the Mermaid source of BUFFER, a diagram buffer, for a remote client.
 The result is (:name NAME :text TEXT :key KEY), or nil when BUFFER is not a
-diagram of a readable Mermaid file.  KEY is the SHA-256 of the file's bytes, in
-hex.  TEXT is the same bytes decoded as UTF-8."
+diagram of a readable Mermaid file.  TEXT is the file's text with its semicolons
+escaped (see `code-reader-diagram--mermaid-text').  KEY is the SHA-256 of TEXT's
+UTF-8 bytes, in hex."
   (with-current-buffer buffer
     (let ((file code-reader-diagram--source))
       (when (and (derived-mode-p 'code-reader-diagram-mode)
                  (stringp file) (file-readable-p file))
-        (let ((bytes (with-temp-buffer
-                       (set-buffer-multibyte nil)
-                       (insert-file-contents-literally file)
-                       (buffer-string))))
+        (let* ((text (code-reader-diagram--mermaid-text (code-reader-diagram--file-text file)))
+               (bytes (encode-coding-string text 'utf-8)))
           (list :name (file-name-nondirectory file)
-                :text (decode-coding-string bytes 'utf-8)
+                :text text
                 :key (secure-hash 'sha256 bytes)))))))
 
 (defun code-reader-diagram--remote-render (text name key callback)

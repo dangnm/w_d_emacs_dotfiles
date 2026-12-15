@@ -1190,6 +1190,29 @@ class DiagramTests(unittest.TestCase):
         (diagram,) = self._linked(items, source="sequenceDiagram\n" + lines)
         self.assertEqual(len(diagram.links), MAX_LINKS)
 
+    def test_a_semicolon_in_a_label_is_written_as_an_entity_code(self) -> None:
+        # Mermaid reads a semicolon as the end of a statement, so the file must not have one there.
+        source = ("sequenceDiagram\n    participant P as Proxy\n"
+                  "    Note over P: Terminates TLS locally; no upstream call\n")
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text,
+                         "sequenceDiagram\n    participant P as Proxy\n"
+                         "    Note over P: Terminates TLS locally#59; no upstream call\n")
+        self.assertIn("locally; no", diagram.mermaid, "the source itself is not changed")
+
+    def test_a_semicolon_in_a_jump_comment_is_left_alone(self) -> None:
+        source = "sequenceDiagram\n    A->>B: [1] first; second\n"
+        (diagram,) = self._linked([self._link_item(element="first; second", symbol="go", number=1)],
+                                  source=source)
+        self.assertIn("A->>B: [1] first#59; second\n", diagram.file_text)
+        self.assertIn('%% jump {"element":"first; second"', diagram.file_text)
+
+    def test_an_entity_code_that_is_already_there_is_not_escaped_again(self) -> None:
+        # A label that already holds #59; must not become #59#59;, which Mermaid draws wrongly.
+        source = "sequenceDiagram\n    Note over P: a#59; b; c\n"
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text, "sequenceDiagram\n    Note over P: a#59; b#59; c\n")
+
     def test_a_diagram_without_links_is_written_as_its_mermaid_text(self) -> None:
         (diagram,) = self._linked([])
         self.assertEqual(diagram.file_text, diagram.mermaid)

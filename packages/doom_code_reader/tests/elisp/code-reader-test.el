@@ -2435,6 +2435,76 @@ exit 1"
             (should (equal again (car result)))))
       (delete-directory dir t))))
 
+(defconst code-reader-test--mmdc-refuses-semicolons
+  "input=\"\"
+out=\"\"
+prev=\"\"
+for arg in \"$@\"; do
+  if [ \"$prev\" = \"-i\" ]; then input=\"$arg\"; fi
+  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi
+  prev=\"$arg\"
+done
+if grep -v '^%%' \"$input\" | sed 's/#[0-9]*;//g' | grep -q ';'; then
+  echo 'Parse error on line 2: a semicolon ends the statement' >&2
+  exit 1
+fi
+printf 'PNG' > \"$out\"
+exit 0"
+  "Fake mmdc body: fails like Mermaid on a semicolon outside a %% comment, else writes PNG.
+An entity code such as #59; is a legal character reference, so its semicolon does not count.")
+
+(ert-deftest code-reader-test-diagram-mermaid-text-escapes-semicolons-outside-comments ()
+  "A semicolon outside a %% comment is written as the entity #59;, and the comments are left alone."
+  (should (equal (code-reader-diagram--mermaid-text
+                  "sequenceDiagram\n    Note over P: a; b\n%% jump {\"element\":\"a; b\"}\n")
+                 "sequenceDiagram\n    Note over P: a#59; b\n%% jump {\"element\":\"a; b\"}\n")))
+
+(ert-deftest code-reader-test-diagram-mermaid-text-keeps-an-entity-code-already-there ()
+  "An entity code such as #59; is not escaped again, so it does not become #59#59;."
+  (should (equal (code-reader-diagram--mermaid-text "    Note over P: a#59; b; c\n")
+                 "    Note over P: a#59; b#59; c\n")))
+
+(ert-deftest code-reader-test-diagram-render-escapes-semicolons-before-drawing ()
+  "A diagram saved with a semicolon in a label is drawn from a copy with the semicolon escaped.
+The saved file keeps its text."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (code-reader-state-directory dir)
+         (code-reader-mermaid-command (code-reader-test--fake-mmdc dir code-reader-test--mmdc-refuses-semicolons))
+         (source (expand-file-name "flow.mmd" dir))
+         (result nil)
+         (done nil))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert "sequenceDiagram\n    Note over P: Terminates TLS; no upstream call\n"))
+          (code-reader-diagram--render source 2
+                                       (lambda (picture error-text)
+                                         (setq result (cons picture error-text) done t)))
+          (should (code-reader-test--wait (lambda () done) 20))
+          (should-not (cdr result))
+          (should (file-exists-p (car result)))
+          (should (string-match-p "TLS; no upstream"
+                                  (with-temp-buffer (insert-file-contents source) (buffer-string)))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-remote-source-sends-the-escaped-text-with-its-checksum ()
+  "A remote client gets the escaped Mermaid text, and its checksum is the checksum of that text."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (source (expand-file-name "flow.mmd" dir))
+         (view (code-reader-view--create :file "/nonexistent/sample.el"))
+         (buffer (code-reader-diagram--buffer view)))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert "sequenceDiagram\n    Note over P: Terminates TLS; no upstream call\n"))
+          (with-current-buffer buffer
+            (setq code-reader-diagram--source source))
+          (let* ((sent (code-reader-diagram--remote-source buffer))
+                 (text (plist-get sent :text)))
+            (should (string-match-p "TLS#59; no upstream" text))
+            (should (equal (plist-get sent :key)
+                           (secure-hash 'sha256 (encode-coding-string text 'utf-8))))))
+      (kill-buffer buffer)
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-diagram-render-reports-the-cli-message-on-failure ()
   "A failed render gives the Mermaid CLI's message and leaves no picture behind."
   (let* ((dir (make-temp-file "cr-diagram" t))

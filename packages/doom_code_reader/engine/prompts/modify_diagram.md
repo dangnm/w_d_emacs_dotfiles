@@ -16,7 +16,7 @@ Its code links now (number, element, file and line):
 {{diagram_links}}
 
 Produce:
-- diagrams: exactly one diagram, the whole changed diagram as Mermaid source, starting with its diagram type and with no code fences. Keep the diagram's type, and keep the participants, nodes, messages and numbers that the reader did not ask to change. A new arrow or node gets a new number, after the highest number in use.
+- diagrams: exactly one diagram, the whole changed diagram as Mermaid source, starting with its diagram type and with no code fences. Keep the diagram's type, and keep the participants, nodes, messages and numbers that the reader did not ask to change. A new arrow or node gets a new number, after the highest number in use. Mermaid reads a semicolon as the end of a statement, so write a comma or the word "and" in a label, note or message instead of a semicolon.
 - links: one link for each part of the new diagram that has code behind it. For an arrow that calls a method, the line is where the method is called, and the symbol is the method's name. For a return arrow, the line is where the call that returns it is made, and the symbol is that call's method name. Keep a link from the list above when its code has not changed. Give a link only for a line you have read, and never guess a line number. A file in one of the extra folders named in your instructions is given by its absolute path. Arrows that point to the same line share that line's number. An arrow with no line of its own gets no link.
 - answer: one or two sentences saying what you changed in the diagram.
 
