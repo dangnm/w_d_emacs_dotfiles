@@ -118,8 +118,8 @@ It has no folder part, so it stays in the explanation's folder.")
     (("-" . "zoom out") . ("h j k l" . "move the picture"))
     (("click" . "open the code behind it") . ("e" . "open the Mermaid source"))
     (("0-9" . "type the number of a part") . ("RET" . "open the code of that number"))
-    (("a" . "ask to change the diagram") . ("DEL" . "take back a digit"))
-    (("m" . "split with the explanation") . nil))
+    (("c" . "ask to change the diagram") . ("a" . "ask about the diagram"))
+    (("m" . "split with the explanation") . ("DEL" . "take back a digit")))
   "Rows of the key table under a diagram.  Each cell is (KEY . TEXT), or nil.")
 
 (defvar-local code-reader-diagram--view nil
@@ -1247,16 +1247,20 @@ In a split, the explanation fills the column and the picture's pane closes."
         (unless (code-reader-diagram--restore-explanation window)
           (quit-window))))))
 
-(defun code-reader-diagram-ask ()
-  "Ask the agent to change this diagram.  The question box replaces the key table."
-  (interactive)
-  (let* ((view code-reader-diagram--view)
+(defun code-reader-diagram--ask-box (kind after)
+  "Show the question box for this diagram in the key table's strip.
+KIND is \"change\", to ask the agent to change the diagram, or \"question\", to
+ask about it and leave it as it is.  AFTER is called with the diagram's buffer
+and the engine's answer.  The question box replaces the key table."
+  (let* ((asking (equal kind "question"))
+         (verb (if asking "ask about" "change"))
+         (view code-reader-diagram--view)
          (buffer (current-buffer))
          (source code-reader-diagram--source))
     (unless (and view source)
-      (user-error "Code Reader: there is no diagram to change here"))
+      (user-error "Code Reader: there is no diagram to %s here" verb))
     (unless (code-reader-view-explanation-key view)
-      (user-error "Code Reader: there is no explanation to change the diagram in"))
+      (user-error "Code Reader: there is no explanation to %s the diagram in" verb))
     ;; Leave visual or operator state, so no region stays highlighted behind the question box.
     (when (bound-and-true-p evil-local-mode)
       (evil-motion-state))
@@ -1266,7 +1270,25 @@ In a split, the explanation fills the column and the picture's pane closes."
     (code-reader-chat-ask-diagram
      view code-reader-diagram--keys-window
      (list :diagram (file-name-nondirectory source)
-           :after (lambda (event) (code-reader-diagram--after-change buffer event))))))
+           :kind kind
+           :after (lambda (event) (funcall after buffer event))))))
+
+(defun code-reader-diagram-change ()
+  "Ask the agent to change this diagram.  The question box replaces the key table."
+  (interactive)
+  (code-reader-diagram--ask-box "change" #'code-reader-diagram--after-change))
+
+(defun code-reader-diagram-ask ()
+  "Ask a question about this diagram.  The diagram is not changed: the answer
+is added under it in the explanation.  The question box replaces the key table."
+  (interactive)
+  (code-reader-diagram--ask-box "question" #'code-reader-diagram--after-question))
+
+(defun code-reader-diagram--after-question (_buffer _event)
+  "Say that the answer to a question about a diagram is in the explanation.
+The diagram is not drawn again, as a question does not change it.  The answer is
+in the explanation whether or not the diagram is still open."
+  (message "Code Reader: answer added under the diagram"))
 
 (defun code-reader-diagram--after-change (buffer event)
   "Draw the diagram in BUFFER again after the agent answered, and bring keys back.
@@ -1330,6 +1352,7 @@ m splits the pane with the explanation above the picture."
 (define-key code-reader-diagram-mode-map (kbd "RET") #'code-reader-diagram-open-typed)
 (define-key code-reader-diagram-mode-map (kbd "DEL") #'code-reader-diagram-delete-digit)
 (define-key code-reader-diagram-mode-map "a" #'code-reader-diagram-ask)
+(define-key code-reader-diagram-mode-map "c" #'code-reader-diagram-change)
 (define-key code-reader-diagram-mode-map "m" #'code-reader-diagram-toggle-split)
 (define-key code-reader-explanation-mode-map "v" #'code-reader-diagram-show-at-point)
 (define-key code-reader-explanation-mode-map "m" #'code-reader-diagram-toggle-split)
@@ -1357,11 +1380,8 @@ m splits the pane with the explanation above the picture."
     (evil-define-key* 'motion code-reader-diagram-mode-map
       (kbd "RET") #'code-reader-diagram-open-typed
       (kbd "DEL") #'code-reader-diagram-delete-digit
-      "a" #'code-reader-diagram-ask)
-    ;; In visual and operator state evil reads a as the start of a text object,
-    ;; so the diagram binds a there too.  The picture has no text to select.
-    (evil-define-key* '(visual operator) code-reader-diagram-mode-map
-      "a" #'code-reader-diagram-ask)))
+      "a" #'code-reader-diagram-ask
+      "c" #'code-reader-diagram-change)))
 
 ;;; Remote clients (w_emacs_remote)
 

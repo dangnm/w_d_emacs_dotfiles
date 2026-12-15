@@ -328,10 +328,12 @@ picture and an SVG beside it. No Node.js or Chromium is needed. This is the defa
 (`~/.cache/doom-code-reader/`), so keep `code-reader-state-directory` at its default on Android.
 Elsewhere the Mermaid CLI draws the diagram, as described below.
 
-The answer keeps its text and adds one Org link for each diagram, after the text:
+The answer keeps its text. Each diagram it shows gets its own node under the answer, with the
+diagram's Org link in the node's heading. Questions asked about the diagram (`a`, below) are
+nested under that node:
 
 ```
-  Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]
+*** Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]
 ```
 
 The diagram is not written into the explanation. It is a separate file,
@@ -389,14 +391,20 @@ numbers work before the picture has been measured, so they do not wait for the S
 The first click needs the diagram's SVG, which Emacs renders in the background when you press `v`,
 once for each diagram. A click made in the first seconds can report that the links are not ready.
 
-**Changing a diagram by asking.** In the diagram view, press `a`. The question box replaces the key
+**Changing a diagram by asking.** In the diagram view, press `c`. The question box replaces the key
 table, so you can type what to change, for example "add a retry from Caller to Service" or "make
 the return arrow dashed", and press RET. The agent answers with the changed diagram, which is drawn
 again in the same view. The question and its answer are added to the explanation, under the
 section that holds the diagram. The diagram file is rewritten under the same name, and the version
 before it is kept beside it as `<name>.previous.mmd`, so you can copy it back by hand. A change that
 gives no valid diagram leaves the picture as it was, and the answer still appears in the
-explanation. Press `a` again to change the diagram once more, or `q` to go back.
+explanation. Press `c` again to change the diagram once more, or `q` to go back.
+
+**Asking about a diagram.** In the diagram view, press `a`. The question box is the same as for `c`,
+but the agent answers in text and the diagram is not changed. The answer is added under the
+diagram's node in the explanation, and it stays there when the file is reopened. A diagram under the
+Changed files list keeps its questions with its answer there, and the other explanations of the same
+commit take them the next time they work the list out.
 
 Install the Mermaid CLI once, with Node.js 18.19 or newer:
 

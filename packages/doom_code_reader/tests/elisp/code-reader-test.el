@@ -3336,17 +3336,15 @@ number starts with waits for the next digit, RET opens what was typed, and DEL t
       (kill-buffer explanation)
       (delete-directory dir t))))
 
-(ert-deftest code-reader-test-diagram-a-asks-to-change-the-diagram ()
-  "In the diagram view, a is bound to the ask that changes the diagram."
-  (should (eq (lookup-key code-reader-diagram-mode-map "a") #'code-reader-diagram-ask))
-  (should (cl-find "a" code-reader-diagram-guide-rows
+(ert-deftest code-reader-test-diagram-c-asks-to-change-the-diagram ()
+  "In the diagram view, c is bound to the ask that changes the diagram."
+  (should (eq (lookup-key code-reader-diagram-mode-map "c") #'code-reader-diagram-change))
+  (should (cl-find "c" code-reader-diagram-guide-rows
                    :key (lambda (row) (car (car row)))
                    :test #'equal)))
 
-(ert-deftest code-reader-test-diagram-a-asks-in-visual-and-operator-state ()
-  "Under evil, a asks in motion, visual and operator state.
-Visual and operator state read a as the prefix of a text object, so the diagram
-binds its own a there too.  The diagram has no text to select."
+(ert-deftest code-reader-test-diagram-c-asks-in-motion-state ()
+  "Under evil, c asks to change the diagram in motion state, the state the diagram view is in."
   (skip-unless (locate-library "evil"))
   (require 'evil)
   (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
@@ -3354,10 +3352,8 @@ binds its own a there too.  The diagram has no text to select."
     (unwind-protect
         (with-current-buffer diagram
           (evil-local-mode 1)
-          (should (equal (mapcar (lambda (enter) (funcall enter) (key-binding "a"))
-                                 '(evil-motion-state evil-visual-state evil-operator-state))
-                         '(code-reader-diagram-ask code-reader-diagram-ask
-                                                   code-reader-diagram-ask))))
+          (evil-motion-state)
+          (should (eq (key-binding "c") #'code-reader-diagram-change)))
       (kill-buffer diagram))))
 
 (ert-deftest code-reader-test-chat-header-names-the-diagram-it-changes ()
@@ -3404,6 +3400,162 @@ binds its own a there too.  The diagram has no text to select."
   (let ((buffer (generate-new-buffer " *cr-diagram-gone*")))
     (kill-buffer buffer)
     (should-not (code-reader-diagram--after-change buffer (list :answer "Done." :diagrams nil)))))
+
+(ert-deftest code-reader-test-diagram-a-asks-about-the-diagram ()
+  "In the diagram view, a is bound to the question about the diagram, and the key table lists it."
+  (should (eq (lookup-key code-reader-diagram-mode-map "a") #'code-reader-diagram-ask))
+  (should (cl-find "a" code-reader-diagram-guide-rows
+                   :key (lambda (row) (car (cdr row)))
+                   :test #'equal))
+  (should (string-match-p "c: ask to change the diagram +| a: ask about the diagram"
+                          (mapconcat #'identity (code-reader-diagram--key-lines) "\n"))))
+
+(ert-deftest code-reader-test-diagram-a-asks-in-motion-state ()
+  "Under evil, a asks about the diagram in motion state, and c still asks to change it.
+a is not bound in visual state, so it does not ask about a selection."
+  (skip-unless (locate-library "evil"))
+  (require 'evil)
+  (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
+         (diagram (code-reader-diagram--buffer view)))
+    (unwind-protect
+        (with-current-buffer diagram
+          (evil-local-mode 1)
+          (evil-motion-state)
+          (should (eq (key-binding "a") #'code-reader-diagram-ask))
+          (should (eq (key-binding "c") #'code-reader-diagram-change))
+          (evil-visual-state)
+          (should-not (eq (key-binding "a") #'code-reader-diagram-ask)))
+      (kill-buffer diagram))))
+
+(ert-deftest code-reader-test-diagram-a-opens-a-question-box-and-c-still-opens-a-change-box ()
+  "a shows a question box in the key table's strip, and c shows the change box in the same place."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (progn
+                  (setf (code-reader-view-explanation-key view) code-reader-test--key)
+                  (with-current-buffer diagram
+                    (code-reader-diagram-ask))
+                  (let ((box (code-reader-chat--buffer-of view)))
+                    (should (eq (window-buffer (with-current-buffer diagram code-reader-diagram--keys-window)) box))
+                    (should (string-match-p "Question about diagram sample.mmd. The diagram is not changed."
+                                            (with-current-buffer box header-line-format)))
+                    (should (equal (plist-get (code-reader-chat--subject view) :kind) "question"))
+                    ;; The diagram stays in its window.
+                    (should (eq (window-buffer window) diagram)))
+                  (with-current-buffer diagram
+                    (code-reader-diagram-change))
+                  (let ((box (code-reader-chat--buffer-of view)))
+                    (should (eq (window-buffer (with-current-buffer diagram code-reader-diagram--keys-window)) box))
+                    (should (string-match-p "Change the diagram sample.mmd" (with-current-buffer box header-line-format)))
+                    (should (equal (plist-get (code-reader-chat--subject view) :kind) "change"))))
+              (when (buffer-live-p (code-reader-chat--buffer-of view))
+                (kill-buffer (code-reader-chat--buffer-of view)))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-chat-question-header-says-the-diagram-is-not-changed ()
+  "The question box of a question about a diagram says that the diagram is not changed."
+  (let ((header (code-reader-chat--subject-header (list :diagram "x.mmd" :kind "question" :after #'ignore))))
+    (should (string-match-p "Question about diagram x.mmd. The diagram is not changed." header))
+    (should (string-match-p "RET sends" header))
+    (should-not (string-match-p "Change the diagram" header))))
+
+(ert-deftest code-reader-test-chat-diagram-question-request-has-the-change-fields ()
+  "A question about a diagram sends the fields of the change request, with the task diagram_question."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-question" t)))
+         (file (expand-file-name "a.el" dir))
+         (key (make-string 64 ?a)))
+    (with-temp-file file (insert "one\ntwo\n"))
+    (let* ((source (find-file-noselect file))
+           (view (code-reader-view--create :file file :project-root dir
+                                           :source-buffer source :explanation-key key)))
+      (unwind-protect
+          (let* ((change (code-reader-chat--modify-request view (list :diagram "x.mmd") "Add a retry" "c-9"))
+                 (question (code-reader-chat--question-request
+                            view (list :diagram "x.mmd" :kind "question") "Why a retry?" "q-9")))
+            (should (equal (plist-get change :task) "modify_diagram"))
+            (should (equal (plist-get question :task) "diagram_question"))
+            (should (equal (plist-get question :diagram) "x.mmd"))
+            (should (equal (plist-get question :file) file))
+            (should (equal (plist-get question :question) "Why a retry?"))
+            (should (equal (plist-get question :explanation_key) key))
+            (should (equal (plist-get question :id) "q-9"))
+            (should (string-suffix-p "#diagram-question-q-9" (plist-get question :view)))
+            ;; Every field of the change request is in the question request, with the same value.
+            (should (equal (cl-loop for k in question by #'cddr collect k)
+                           (cl-loop for k in change by #'cddr collect k)))
+            (dolist (field (cl-loop for k in change by #'cddr collect k))
+              (unless (memq field '(:id :task :view :question))
+                (should (equal (plist-get question field) (plist-get change field))))))
+        (kill-buffer source)
+        (delete-directory dir t)))))
+
+(ert-deftest code-reader-test-chat-diagram-box-sends-by-its-kind ()
+  "RET in a diagram's box sends diagram_question for a question, and modify_diagram for a change."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-send" t)))
+         (file (expand-file-name "a.el" dir))
+         (key (make-string 64 ?a)))
+    (with-temp-file file (insert "one\ntwo\n"))
+    (let* ((source (find-file-noselect file))
+           (view (code-reader-view--create :file file :project-root dir
+                                           :source-buffer source :explanation-key key))
+           (sent nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                    ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+            (dolist (case '(("question" . "diagram_question") (nil . "modify_diagram")))
+              (with-current-buffer (code-reader-chat--ensure-buffer view)
+                (erase-buffer)
+                (insert "Why a retry?")
+                (setq code-reader-chat--subject (list :diagram "x.mmd" :kind (car case)))
+                (code-reader-chat-send))
+              (should (equal (plist-get sent :task) (cdr case)))
+              (should (equal (plist-get sent :diagram) "x.mmd"))
+              (should (equal (plist-get sent :question) "Why a retry?"))
+              (setq code-reader-chat--pending nil
+                    code-reader-chat--subjects nil)))
+        (when (buffer-live-p (code-reader-view-chat-buffer view))
+          (kill-buffer (code-reader-view-chat-buffer view)))
+        (kill-buffer source)
+        (delete-directory dir t)))))
+
+(ert-deftest code-reader-test-diagram-question-answer-is-added-to-the-explanation ()
+  "The answer to a question about a diagram is shown in the explanation, and the diagram's after is told."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (let* ((seen nil)
+           (subject (list :diagram "x.mmd" :kind "question" :after (lambda (event) (setq seen event))))
+           (document (concat (code-reader-test--document code-reader-test--window-sections)
+                             "* Diagram question\n  :PROPERTIES:\n  :KIND: question\n  :END:\n"
+                             "  The retry is for timeouts.\n\n")))
+      (push (cons "dq-1" view) code-reader-chat--pending)
+      (push (cons "dq-1" subject) code-reader-chat--subjects)
+      (code-reader-session-handle-event
+       (list :type "result" :id "dq-1" :task "diagram_question"
+             :explanation_key code-reader-test--key
+             :sections code-reader-test--window-sections
+             :document document))
+      (should (equal (code-reader-view-explanation-key view) code-reader-test--key))
+      (should (string-match-p "The retry is for timeouts." (code-reader-view-document view)))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should (save-excursion (goto-char (point-min))
+                                (search-forward "The retry is for timeouts." nil t))))
+      (should (equal (plist-get seen :task) "diagram_question"))
+      (should-not code-reader-chat--pending)
+      (should-not code-reader-chat--subjects))))
+
+(ert-deftest code-reader-test-diagram-question-answer-is-announced-and-the-picture-kept ()
+  "The answer to a question about a diagram is announced in the message log, and the picture is not drawn again."
+  (cl-letf (((symbol-function 'code-reader-diagram--reopen)
+             (lambda (_buffer) (error "A question must not redraw the diagram"))))
+    (let ((inhibit-message t))
+      (code-reader-diagram--after-question nil (list :answer "Yes."))))
+  (with-current-buffer (messages-buffer)
+    (should (string-match-p "Code Reader: answer added under the diagram\n\\'" (buffer-string)))))
 
 ;;; Changed files
 

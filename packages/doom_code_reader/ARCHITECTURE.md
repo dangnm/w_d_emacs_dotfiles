@@ -235,12 +235,19 @@ The path goes to the kill ring and the clipboard, and the echo area shows it. Cl
 3. A link's shapes are the participant boxes that hold its label, the box of its message (the label and the nearest arrow), or its node box. `code-reader-diagram--link-at` takes the link whose shape is nearest the click, within 6 pixels, in the picture's own pixels.
 4. `code-reader-diagram--jump` opens the linked file in the window left of the diagram (found with `window-in-direction`, or made by splitting), puts point on the line, and pulses it. The file is read with `find-file-noselect`, so it can be any project file. The diagram keeps the focus.
 
-**8.11 Change a diagram by asking (`a` in the diagram view)**
-1. `code-reader-diagram-ask` takes the diagram's strip (the key table's window) and shows the question box there, with the diagram as its subject (`code-reader-chat-ask-diagram`). The box's header says which diagram it changes.
+**8.11 Change a diagram by asking (`c` in the diagram view)**
+1. `code-reader-diagram-change` takes the diagram's strip (the key table's window) and shows the question box there, with the diagram as its subject (`code-reader-chat-ask-diagram`). The box's header says which diagram it changes.
 2. RET sends the question as a `modify_diagram` request (`code-reader-chat--send-change`), with the diagram's file name, the explanation key, and a view id of its own. The request's target is the whole file, which the engine does not need.
 3. The engine (`_run_modify_diagram`) finds the section whose question links to the diagram (`_section_linking`), and reads the diagram file. It asks Claude with the diagram's source and its links (`_modify_values`, the `modify_diagram.md` prompt), and takes the answer's one diagram. That diagram is checked as any other (`_checked_links`, `complete_links`), and the file is rewritten under its own name, after the old one is kept as `<name>.previous.mmd`.
 4. The question and answer are added under the section, and the result carries the diagram. The explanation's document is updated as for a follow-up.
 5. The answer is routed back by request id: `code-reader-chat-handle-event` calls the subject's `:after` function, which draws the diagram again (`code-reader-diagram--reopen`), and restores the key table in the strip (`code-reader-diagram--show-keys`).
+
+**8.12 Ask about a diagram (`a` in the diagram view)**
+1. `code-reader-diagram-ask` shows the same question box as `c`, with the subject's `:kind` set to "question". RET sends a `diagram_question` request (`code-reader-chat--question-request`), with the same fields as the change request.
+2. The engine (`_run_diagram_question`) finds where the diagram is shown (`_diagram_owner`): the section question whose answer links it, or the answer under the Changed files list whose diagram it is. It asks Claude with `_modify_values` and the `diagram_question.md` prompt, which asks for text only. The diagram file is never written.
+3. For a section question, the answer goes into `Question.diagram_followups`, keyed by the diagram's file name. `org.render` writes it under the diagram's node: `*** Diagram: [[file:NAME][TITLE]]`, with the questions as `****` headings. For an answer under the list, the question is added to that answer in the list's store (`changed_store.save`), and then pulled into this explanation (`changed_store.pull`), so the store keeps it for the other explanations.
+4. The result carries the explanation's document, and `code-reader-chat--on-diagram-answer` draws the explanation again from it. The diagram is not drawn again.
+5. `org.parse` reads both layouts. A diagram link that sits in an answer's text, from before the node, is read as the answer's link, and the next write moves it into the node.
 
 Under evil, the diagram opens in motion state, where `a` is bound to the ask. In visual and operator state evil reads `a` as the start of a text object, so the diagram binds its own `a` there too (`evil-define-key*` with `'(visual operator)`). The ask leaves those states before the question box opens, so no region stays highlighted. The test `code-reader-test-diagram-a-asks-in-visual-and-operator-state` runs only with evil on the load path.
 

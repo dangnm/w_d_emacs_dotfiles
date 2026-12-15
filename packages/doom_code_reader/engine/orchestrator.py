@@ -50,6 +50,7 @@ from engine.models.request import (
     DELETE_QUESTION_TASK,
     DETAIL_SECTION_TASK,
     DETAIL_TASK,
+    DIAGRAM_QUESTION_TASK,
     FOLLOW_UP_LINE_TASK,
     FOLLOW_UP_TASK,
     MODIFY_DIAGRAM_TASK,
@@ -247,6 +248,9 @@ class Orchestrator:
     async def _run(self, req: ExplainRequest, emit: Emit) -> None:
         if req.task == MODIFY_DIAGRAM_TASK:
             await self._run_modify_diagram(req, emit)
+            return
+        if req.task == DIAGRAM_QUESTION_TASK:
+            await self._run_diagram_question(req, emit)
             return
         if req.task in (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK):
             await self._run_follow_up(req, emit)
@@ -681,6 +685,73 @@ class Orchestrator:
             self._cache.put(path.parent / f"{stem}.previous.mmd", old_text)
             self._cache.put(diagram_path, diagrams[0].file_text)
         await emit(self._followup_message(section_req, ctx, entry, call, path, text, updated, diagrams))
+
+    async def _run_diagram_question(self, req: ExplainRequest, emit: Emit) -> None:
+        """Answer one question about a diagram in text, and write the answer under its node.
+
+        The diagram itself is not changed. Its node is under the section question that shows it,
+        or under its answer under the Changed files list. A diagram under the list has its question
+        written to the list's store first, and then pulled into this explanation, so the other
+        explanations of the same commit take it the next time they work the list out.
+        """
+        stored = self._load(req, req.explanation_key or "")
+        if stored is None:
+            raise EngineError("explanation_missing",
+                              "this explanation is no longer cached; press g to explain the file again")
+        path, _text, doc = stored
+        owner = _diagram_owner(doc, req.diagram or "")
+        if owner is None:
+            raise EngineError("explanation_missing", "that diagram is no longer in the explanation")
+        section, _changed = owner
+        diagram_path = path.parent / (req.diagram or "")
+        try:
+            old_text = diagram_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise EngineError("explanation_missing", "the diagram file is no longer there") from exc
+        ask_req = req
+        if section is not None:
+            ask_req = replace(req, target=Target(start_line=section.source_start, end_line=section.source_end))
+        ctx, call = await self._ask_model(ask_req, emit, DIAGRAM_QUESTION_TASK, FOLLOW_UP_SCHEMA,
+                                          extra=_modify_values(req, old_text))
+        try:
+            answer = normalize_answer(call.structured)
+        except InvalidResponse as exc:
+            raise EngineError("invalid_response", str(exc), retryable=True) from exc
+        entry = Question(question=req.question or "", answer=answer, created_at=_timestamp())
+        file_name = req.diagram or ""
+
+        if section is not None:
+            def add(target: Section) -> None:
+                for question in target.followups:
+                    if file_name in linked_files(question.answer):
+                        question.diagram_followups.setdefault(file_name, []).append(entry)
+                        return
+                raise EngineError("explanation_missing", "that diagram is no longer in the explanation")
+
+            path, text, updated, _section = self._edit_section(ask_req, add)
+        else:
+            root = str(req.project_root)
+            head = head_commit(root)
+            store = changed_store.load(self._cache, root, head) if head else None
+            reloaded = self._load(req, req.explanation_key or "")
+            if store is None or head is None or reloaded is None:
+                raise EngineError("explanation_missing",
+                                  "the changed files are no longer listed; press D first")
+            path, _text, updated = reloaded
+            # Read again after the model ran: the answer may have been deleted meanwhile.
+            owner_answer = next((a for a in updated.changed_answers if a.file == file_name), None)
+            held = None
+            if owner_answer is not None:
+                key = changed_store.answer_key(owner_answer)
+                held = next((a for a in store.changed_answers if changed_store.answer_key(a) == key), None)
+            if held is None:
+                raise EngineError("explanation_missing", "that answer is no longer under the changed files list")
+            held.followups.append(entry)
+            changed_store.save(self._cache, root, head, store)
+            changed_store.pull(self._cache, changed_store.store_dir(self._cache, root, head), path, updated, store)
+            text = render_document(updated)
+            self._cache.put(path, text)
+        await emit(self._followup_message(ask_req, ctx, entry, call, path, text, updated, []))
 
     async def _run_follow_up(self, req: ExplainRequest, emit: Emit) -> None:
         """Answer one question about a section, or about one line of it, and store the answer.
@@ -1160,7 +1231,8 @@ class Orchestrator:
 
     def _with_saved_explanation(self, req: ExplainRequest, user_prompt: str) -> str:
         """Put the explanation a question is about into its prompt. The CLI keeps it in the session; the API has none."""
-        if req.task not in (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK, MODIFY_DIAGRAM_TASK) or not req.explanation_key:
+        if req.task not in (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK, MODIFY_DIAGRAM_TASK,
+                            DIAGRAM_QUESTION_TASK) or not req.explanation_key:
             return user_prompt
         stored = self._load(req, req.explanation_key)
         if stored is None:
@@ -1398,6 +1470,20 @@ def _section_linking(doc: Document, file_name: str) -> Section | None:
         for entry in [*section.followups, *section.line_followups]:
             if file_name in linked_files(entry.answer):
                 return section
+    return None
+
+
+def _diagram_owner(doc: Document, file_name: str) -> tuple[Section | None, ChangedAnswer | None] | None:
+    """Return where the diagram FILE_NAME is shown: (section, None) when a section question links to
+    it, or (None, answer) for the answer under the Changed files list whose diagram it is. None when
+    no part of the explanation shows it."""
+    for section in doc.sections:
+        for question in section.followups:
+            if file_name in linked_files(question.answer):
+                return section, None
+    for answer in doc.changed_answers:
+        if answer.file == file_name:
+            return None, answer
     return None
 
 

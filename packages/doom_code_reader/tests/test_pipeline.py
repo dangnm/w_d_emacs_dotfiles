@@ -1186,6 +1186,35 @@ class ModifyDiagramPipelineTests(PipelineCase):
         self.assertIn("[[file:checkout-url.mmd][Flow with a retry]]", result["document"])
         self.assertNotIn("participant Caller", result["document"], "the document keeps the link, not the diagram")
 
+    async def test_a_question_about_a_diagram_is_nested_under_its_node_and_the_diagram_is_kept(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._diagram(orchestrator)
+        folder = Path(explained["cache_path"]).parent
+        original = (folder / "checkout-url.mmd").read_text(encoding="utf-8")
+        section = explained["sections"][0]
+        asked = explain_message(self.project, self.source, task="diagram_question",
+                                target=(section["source_start"], section["source_end"]),
+                                view="view-ask", request_id="q-2", explanation_key=explained["explanation_key"],
+                                question="Who calls it?", diagram="checkout-url.mmd")
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="ok")):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(asked, emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "diagram_question")
+        self.assertEqual(result["diagrams"], [], "the answer is text, so no diagram is drawn")
+        self.assertEqual((folder / "checkout-url.mmd").read_text(encoding="utf-8"), original)
+        document = result["document"]
+        self.assertIn("The checkout service calls it.", document)
+        self.assertEqual(document.count("Diagram: [[file:checkout-url.mmd]"), 1, "the link is written once")
+        self.assertLess(document.index("*** Diagram: [[file:checkout-url.mmd]["),
+                        document.index("**** Question: Who calls it?"))
+        stored = parse_document(document)
+        self.assertEqual([entry.question for entry in stored.sections[0].followups[0].diagram_followups["checkout-url.mmd"]],
+                         ["Who calls it?"])
+
     async def test_a_diagram_the_explanation_does_not_link_to_is_refused(self) -> None:
         with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
             orchestrator, _ = self._orchestrator()
@@ -1523,6 +1552,31 @@ class ChangedFilesPipelineTests(PipelineCase):
         stored_diagram = Path(explained["cache_path"]).parent / "checkout-url.mmd"
         self.assertIn("sequenceDiagram", stored_diagram.read_text(encoding="utf-8"))
         self.assertNotIn("%% jump", stored_diagram.read_text(encoding="utf-8"))
+
+    async def test_a_question_about_a_diagram_under_the_list_is_kept_in_the_store(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            listed = await self._ask_about_the_change(orchestrator, explained,
+                                                      "How do the changed files relate?", "q-1")
+            file = listed.of_type("result")[0]["diagrams"][0]["file"]
+            asked = explain_message(self.project, self.source, task="diagram_question", view="view-ask",
+                                    request_id="q-2", explanation_key=explained["explanation_key"],
+                                    question="Who calls it?", diagram=file)
+            emit = Collector()
+            await orchestrator.handle_explain(asked, emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "diagram_question")
+        document = result["document"]
+        self.assertIn("** Diagrams\n*** Sequence diagram of checkoutUrl\n", document)
+        self.assertLess(document.index("*** Sequence diagram of checkoutUrl\n"),
+                        document.index("**** Question: Who calls it?"))
+        (store,) = list(self.state.rglob("changed_files.org"))
+        held = parse_document(store.read_text(encoding="utf-8")).changed_answers[0]
+        self.assertEqual([entry.question for entry in held.followups], ["Who calls it?"])
 
     async def test_a_second_diagram_gets_its_own_file_and_entry(self) -> None:
         self._start_feature_branch()
