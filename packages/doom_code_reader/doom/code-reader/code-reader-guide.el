@@ -5,14 +5,13 @@
 ;; The key guide is a table of keys.  It is shown in the bottom panel under the
 ;; explanation pane.  The panel is on screen only while the cursor is in it, or
 ;; while the key table is up, so the explanation takes the whole column otherwise.
-;; The table appears
-;; when the selection moves from the source pane into the explanation pane.  It
-;; goes away when the cursor moves inside the explanation pane, or when the
-;; selection moves back to the source.  Selecting the panel (for example with
+;; The table appears when the selection moves from the source pane into the
+;; explanation pane.  The next command after that clears it, whether or not the
+;; cursor moves: any key typed in the explanation pane or in the picture of a
+;; diagram, and any move back to the source.  Selecting the panel (for example with
 ;; `C-w j') also clears it, so the question box is ready to type in at once.
-;; Commands that leave the cursor where it was, such as mouse movement, do not
-;; hide it.  Nothing here reads or writes explanation text, and no window is
-;; created, deleted or resized: only the panel's buffer changes.
+;; Nothing here reads or writes explanation text, and no window is created,
+;; deleted or resized: only the panel's buffer changes.
 
 ;;; Code:
 
@@ -44,9 +43,6 @@ Each row is (LEFT . RIGHT), and each cell is (KEY . TEXT), or nil for an empty c
 
 (defvar code-reader-guide--last-window nil
   "Window that was selected after the previous command.")
-
-(defvar code-reader-guide--point nil
-  "Point of the explanation pane when the key guide appeared.")
 
 (defvar code-reader-guide--view nil
   "View whose explanation pane the key guide was shown for.")
@@ -108,7 +104,6 @@ Each row is (LEFT . RIGHT), and each cell is (KEY . TEXT), or nil for an empty c
 (defun code-reader-guide-hide ()
   "Clear the key table, and hide the bottom panel unless the cursor is in it."
   (setq code-reader-guide--shown nil
-        code-reader-guide--point nil
         code-reader-guide--view nil)
   (code-reader-chat-release-panel))
 
@@ -122,15 +117,14 @@ Each row is (LEFT . RIGHT), and each cell is (KEY . TEXT), or nil for an empty c
         (code-reader-guide--fill (concat (mapconcat #'identity (code-reader-guide--lines) "\n") "\n"))
         (code-reader-chat-panel-show (code-reader-guide--buffer))
         (setq code-reader-guide--shown t
-              code-reader-guide--point (window-point explanation)
               code-reader-guide--view view)))))
 
 (defun code-reader-guide--post-command ()
   "Manage the key table after each command, in the explanation pane and in the panel.
 The table appears when the cursor enters the explanation pane from the source.
-It stays while the cursor in the explanation pane does not move, and it is
-cleared when the cursor moves there, when the selection leaves the pane, or when
-the panel is selected.  Selecting the panel shows the question box."
+The next command clears it, whether or not the cursor moves, and so does a
+command in the picture of a diagram, or in the source.  Selecting the panel
+shows the question box."
   (code-reader--safely "key guide"
     (let ((current (selected-window))
           (previous code-reader-guide--last-window)
@@ -154,10 +148,7 @@ the panel is selected.  Selecting the panel shows the question box."
             (unless (mouse-event-p last-command-event)
               (code-reader-sync-enter-explanation view))
             (code-reader-guide--show view))
-           ((and in-explanation
-                 code-reader-guide--shown
-                 (eql (window-point current) code-reader-guide--point))
-            nil)
+           ;; Any other command clears the table, in the explanation or elsewhere.
            (t (code-reader-guide-hide)))))))))
 
 (provide 'code-reader-guide)

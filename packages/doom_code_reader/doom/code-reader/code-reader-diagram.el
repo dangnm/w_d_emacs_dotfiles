@@ -11,7 +11,10 @@
 ;; picture in the explanation pane, with a key table under it.  + and - zoom, and
 ;; h, j, k and l move the picture when it is larger than the pane.  q goes back to
 ;; the explanation.  The explanation buffer is not rebuilt, so its folds and cursor
-;; stay.  e opens the Mermaid source, for example after a render error.
+;; stay.  e opens the Mermaid source, for example after a render error.  m splits the
+;; pane: the explanation goes on top and the picture below, with the key table under
+;; the picture.  m in either half shows that half alone again, and q in the picture
+;; half closes it.
 ;;
 ;; Clicking a part of the picture opens the code behind it.  The engine writes code
 ;; links into the .mmd file as `%% jump' comment lines, which Mermaid ignores.  Emacs
@@ -115,7 +118,8 @@ It has no folder part, so it stays in the explanation's folder.")
     (("-" . "zoom out") . ("h j k l" . "move the picture"))
     (("click" . "open the code behind it") . ("e" . "open the Mermaid source"))
     (("0-9" . "type the number of a part") . ("RET" . "open the code of that number"))
-    (("a" . "ask to change the diagram") . ("DEL" . "take back a digit")))
+    (("a" . "ask to change the diagram") . ("DEL" . "take back a digit"))
+    (("m" . "split with the explanation") . nil))
   "Rows of the key table under a diagram.  Each cell is (KEY . TEXT), or nil.")
 
 (defvar-local code-reader-diagram--view nil
@@ -361,6 +365,9 @@ The SVG gives the positions of the diagram's parts, for clicks."
     (with-current-buffer buffer
       (unless (derived-mode-p 'code-reader-diagram-mode)
         (code-reader-diagram-mode))
+      ;; The key guide hides when the cursor leaves the explanation, so the picture
+      ;; runs the guide's hook too.  Otherwise the guide's panel stays on screen.
+      (add-hook 'post-command-hook #'code-reader-guide--post-command nil t)
       (setq code-reader-diagram--view view))
     buffer))
 
@@ -966,9 +973,12 @@ typed.  A number that no link has starts the typing again."
                       "| " (code-reader-guide--cell (cdr row))))
             code-reader-diagram-guide-rows)))
 
+(defconst code-reader-diagram--keys-buffer-name "*code-reader diagram keys*"
+  "Name of the buffer that holds the key table under a picture.")
+
 (defun code-reader-diagram--keys-buffer ()
   "Return the buffer that holds the key table of a diagram."
-  (let ((buffer (get-buffer-create "*code-reader diagram keys*")))
+  (let ((buffer (get-buffer-create code-reader-diagram--keys-buffer-name)))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
@@ -1009,6 +1019,8 @@ ERROR-TEXT."
          (target (if (window-live-p window) window (selected-window))))
     (set-window-buffer target buffer)
     (select-window target)
+    ;; The picture is the cursor's place now, so the explanation's key guide goes.
+    (code-reader-guide-hide)
     (with-current-buffer buffer
       (setq code-reader-diagram--source source
             code-reader-diagram--return return
@@ -1037,6 +1049,33 @@ ERROR-TEXT."
       (code-reader-diagram--update-header))
     (code-reader-diagram--show-keys buffer target)))
 
+;; The key table goes at the next key.  It is cleared before each command, so the
+;; key that comes next, in the picture, in the explanation or in the table itself,
+;; takes it away.  A question box in the same window is another buffer, so it stays.
+
+(defun code-reader-diagram--key-table-windows ()
+  "Return the windows in this frame that show a key table under a picture."
+  (let ((buffer (get-buffer code-reader-diagram--keys-buffer-name)))
+    (and buffer (get-buffer-window-list buffer nil nil))))
+
+(defun code-reader-diagram--clear-key-table ()
+  "Delete the windows that show a key table under a picture."
+  (dolist (window (code-reader-diagram--key-table-windows))
+    (when (window-live-p window)
+      (delete-window window))))
+
+(defun code-reader-diagram--pre-command ()
+  "Before a command, clear a picture's key table, if the key is typed in Code Reader.
+Code Reader means the explanation, its source, the picture and the key table."
+  (when (and (code-reader-diagram--key-table-windows)
+             (or (derived-mode-p 'code-reader-diagram-mode)
+                 (eq (current-buffer) (get-buffer code-reader-diagram--keys-buffer-name))
+                 (code-reader-session-view-of (current-buffer))))
+    (code-reader--safely "diagram key table"
+      (code-reader-diagram--clear-key-table))))
+
+(add-hook 'pre-command-hook #'code-reader-diagram--pre-command)
+
 ;;;###autoload
 (defun code-reader-diagram-show-at-point ()
   "Show the diagram that the answer on this line links to, in the explanation pane."
@@ -1049,36 +1088,115 @@ ERROR-TEXT."
          (title (cdr link))
          (source (code-reader-diagram--source-file view file))
          (window (or (get-buffer-window (current-buffer)) (selected-window)))
-         (return (list (current-buffer) (window-point window) (window-start window))))
+         (return (list (current-buffer) (window-point window) (window-start window)))
+         ;; In a split the picture takes the pane below the explanation, which stays.
+         (target (or (code-reader-diagram--window view) window)))
     (message "Code Reader: rendering %s..." file)
     (code-reader-diagram--render
      source
      code-reader-diagram-scale
      (lambda (picture error-text)
        (when (buffer-live-p (code-reader-view-explanation-buffer view))
-         (code-reader-diagram--show view title source return window picture error-text)
+         (code-reader-diagram--show view title source return target picture error-text)
          (when picture
            (code-reader-diagram--load-map view source)))))))
 
-(defun code-reader-diagram-back ()
-  "Show the explanation again, where it was before the diagram."
-  (interactive)
+(defun code-reader-diagram--restore-explanation (window)
+  "Show the explanation in WINDOW, where it was before the diagram.
+Return nil, and leave WINDOW as it is, when there is no such place."
   (let ((return code-reader-diagram--return)
-        (view code-reader-diagram--view)
-        (strip code-reader-diagram--keys-window)
-        (window (selected-window)))
-    (when (window-live-p strip)
-      (delete-window strip))
-    (setq code-reader-diagram--keys-window nil)
-    (if (and return (buffer-live-p (car return)))
-        (pcase-let ((`(,explanation ,point ,start) return))
-          (set-window-buffer window explanation)
-          (with-current-buffer explanation
-            (set-window-point window (min point (point-max)))
-            (set-window-start window (min start (point-max)) t))
-          (when (and view (eq (code-reader-view-explanation-buffer view) explanation))
-            (code-reader-session-note-explanation view window)))
-      (quit-window))))
+        (view code-reader-diagram--view))
+    (when (and return (buffer-live-p (car return)))
+      (pcase-let ((`(,explanation ,point ,start) return))
+        (set-window-buffer window explanation)
+        (with-current-buffer explanation
+          (set-window-point window (min point (point-max)))
+          (set-window-start window (min start (point-max)) t))
+        (when (and view (eq (code-reader-view-explanation-buffer view) explanation))
+          (code-reader-session-note-explanation view window))
+        t))))
+
+(defun code-reader-diagram--window (view)
+  "Return the window in this frame that shows VIEW's diagram, or nil."
+  (seq-find (lambda (window)
+              (with-current-buffer (window-buffer window)
+                (and (derived-mode-p 'code-reader-diagram-mode)
+                     (eq code-reader-diagram--view view))))
+            (window-list nil 'no-minibuf)))
+
+(defun code-reader-diagram--explanation-beside (view window)
+  "Return the window that shows VIEW's explanation, when it is not WINDOW."
+  (let ((explanation (and view (code-reader-ui-explanation-window view))))
+    (and explanation (not (eq explanation window)) explanation)))
+
+(defun code-reader-diagram--close-pane (window)
+  "Close WINDOW, a diagram pane, together with the key table under it.
+The caller selects another window first when WINDOW is the selected one."
+  (with-current-buffer (window-buffer window)
+    (let ((strip code-reader-diagram--keys-window))
+      (setq code-reader-diagram--keys-window nil)
+      (when (window-live-p strip)
+        (delete-window strip))))
+  (when (window-live-p window)
+    (delete-window window)))
+
+(defun code-reader-diagram--split (view window)
+  "Put VIEW's explanation above WINDOW, and the diagram below it.
+WINDOW shows the diagram now.  The explanation goes back to its place before
+the diagram, and the diagram keeps the focus.  The diagram's key table goes
+under it.  Nothing changes when WINDOW is too short to split."
+  (let ((below (condition-case nil
+                   (split-window window nil 'below)
+                 (error nil))))
+    (unless below
+      (user-error "Code Reader: the pane is too short to split"))
+    ;; WINDOW keeps the top half, and BELOW, which shows the diagram, the bottom half.
+    (unless (code-reader-diagram--restore-explanation window)
+      (set-window-buffer window (code-reader-view-explanation-buffer view)))
+    (select-window below)
+    (code-reader-diagram--show-keys (window-buffer below) below)))
+
+(defun code-reader-diagram-toggle-split ()
+  "Split the pane with m, or show one half of the split alone again.
+In the picture's half of a split, m shows the picture alone.  In the
+explanation's half, m shows the explanation alone and closes the picture.  In
+the full explanation, m does nothing."
+  (interactive)
+  (if (derived-mode-p 'code-reader-diagram-mode)
+      (let* ((view code-reader-diagram--view)
+             (window (selected-window))
+             (explanation-window (code-reader-diagram--explanation-beside view window)))
+        (if explanation-window
+            (progn
+              ;; Remember the explanation's place, so that the next split returns to it.
+              (setq code-reader-diagram--return
+                    (list (window-buffer explanation-window)
+                          (window-point explanation-window)
+                          (window-start explanation-window)))
+              (delete-window explanation-window))
+          (code-reader-diagram--split view window)))
+    (let* ((view (code-reader-session-view-of (current-buffer)))
+           (diagram-window (and view (code-reader-diagram--window view))))
+      (when (and diagram-window (not (eq diagram-window (selected-window))))
+        (code-reader-diagram--close-pane diagram-window)))))
+
+(defun code-reader-diagram-back ()
+  "Show the explanation again, where it was before the diagram.
+In a split, the explanation fills the column and the picture's pane closes."
+  (interactive)
+  (let* ((window (selected-window))
+         (explanation-window (code-reader-diagram--explanation-beside
+                              code-reader-diagram--view window)))
+    (if explanation-window
+        (progn
+          (select-window explanation-window)
+          (code-reader-diagram--close-pane window))
+      (let ((strip code-reader-diagram--keys-window))
+        (when (window-live-p strip)
+          (delete-window strip))
+        (setq code-reader-diagram--keys-window nil)
+        (unless (code-reader-diagram--restore-explanation window)
+          (quit-window))))))
 
 (defun code-reader-diagram-ask ()
   "Ask the agent to change this diagram.  The question box replaces the key table."
@@ -1144,7 +1262,8 @@ picture as it was."
 (define-derived-mode code-reader-diagram-mode special-mode "Code-Reader-Diagram"
   "Major mode for a Mermaid diagram shown in the explanation pane.
 Click a part of the picture to open its code.  + and - zoom the picture, h, j,
-k and l move it, q goes back to the explanation, and e opens the Mermaid source."
+k and l move it, q goes back to the explanation, e opens the Mermaid source, and
+m splits the pane with the explanation above the picture."
   (setq-local truncate-lines t)
   (setq-local cursor-type nil))
 
@@ -1162,15 +1281,19 @@ k and l move it, q goes back to the explanation, and e opens the Mermaid source.
 (define-key code-reader-diagram-mode-map (kbd "RET") #'code-reader-diagram-open-typed)
 (define-key code-reader-diagram-mode-map (kbd "DEL") #'code-reader-diagram-delete-digit)
 (define-key code-reader-diagram-mode-map "a" #'code-reader-diagram-ask)
+(define-key code-reader-diagram-mode-map "m" #'code-reader-diagram-toggle-split)
 (define-key code-reader-explanation-mode-map "v" #'code-reader-diagram-show-at-point)
+(define-key code-reader-explanation-mode-map "m" #'code-reader-diagram-toggle-split)
 
 (with-eval-after-load 'evil
   (when (fboundp 'evil-set-initial-state)
     (evil-set-initial-state 'code-reader-diagram-mode 'motion))
   (when (fboundp 'evil-define-key*)
     (evil-define-key* 'motion code-reader-explanation-mode-map
-      "v" #'code-reader-diagram-show-at-point)
+      "v" #'code-reader-diagram-show-at-point
+      "m" #'code-reader-diagram-toggle-split)
     (evil-define-key* 'motion code-reader-diagram-mode-map
+      "m" #'code-reader-diagram-toggle-split
       "q" #'code-reader-diagram-back
       "e" #'code-reader-diagram-open-source
       "+" #'code-reader-diagram-zoom-in

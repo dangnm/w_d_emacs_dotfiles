@@ -586,8 +586,8 @@ Binds `view', `source', `src-win' and `exp-win'."
                                     (buffer-string)))))
       (code-reader-guide-hide))))
 
-(ert-deftest code-reader-test-key-guide-hides-while-moving-inside-explanation ()
-  "Moving the cursor inside the explanation pane hides the guide; re-entering shows it again."
+(ert-deftest code-reader-test-key-guide-hides-on-any-key-in-the-explanation ()
+  "Any key typed in the explanation hides the guide, even one that leaves the cursor where it was."
   (code-reader-test--with-panes 200 code-reader-test--window-sections
     (unwind-protect
         (progn
@@ -596,7 +596,20 @@ Binds `view', `source', `src-win' and `exp-win'."
           (select-window exp-win)
           (code-reader-guide--post-command)
           (should code-reader-guide--shown)
-          ;; A command that leaves the cursor where it is keeps the guide.
+          ;; A key that does not move the cursor, such as m with no picture on screen.
+          (code-reader-guide--post-command)
+          (should-not code-reader-guide--shown)
+          (should-not (code-reader-chat-panel-window)))
+      (code-reader-guide-hide))))
+
+(ert-deftest code-reader-test-key-guide-hides-while-moving-inside-explanation ()
+  "A command in the explanation pane hides the guide; re-entering shows it again."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (progn
+          (select-window src-win)
+          (setq code-reader-guide--last-window src-win)
+          (select-window exp-win)
           (code-reader-guide--post-command)
           (should code-reader-guide--shown)
           ;; Moving the cursor inside the explanation pane hides it.
@@ -937,7 +950,7 @@ A genuine scroll of the explanation still does."
 
 (ert-deftest code-reader-test-entering-the-explanation-puts-the-cursor-on-the-highlighted-section ()
   "Moving from the source into the explanation puts the cursor on the highlighted section.
-The key guide does not hide again on the next command, which the cursor move could cause."
+The key guide shows for that move, and the next key typed in the explanation hides it."
   (code-reader-test--with-panes 200 code-reader-test--window-sections
     (let ((src-win (code-reader-ui-source-window view)))
       (code-reader-sync--highlight-active view (code-reader-session-section-by-id view "w-s2"))
@@ -947,9 +960,9 @@ The key guide does not hide again on the next command, which the cursor move cou
       (code-reader-guide--post-command)
       (should (= (window-point exp-win) (code-reader-test--heading-pos view "w-s2")))
       (should code-reader-guide--shown)
-      ;; The next command, in the explanation pane, does not move the cursor.
+      ;; The next command, in the explanation pane, hides the guide.
       (code-reader-guide--post-command)
-      (should code-reader-guide--shown))
+      (should-not code-reader-guide--shown))
     (code-reader-guide-hide)))
 
 (ert-deftest code-reader-test-clicking-into-the-explanation-keeps-the-click-point ()
@@ -2527,7 +2540,322 @@ exit 1"
   (should (eq (lookup-key code-reader-diagram-mode-map "j") #'code-reader-diagram-pan-down))
   (should (eq (lookup-key code-reader-diagram-mode-map "k") #'code-reader-diagram-pan-up))
   (should (eq (lookup-key code-reader-diagram-mode-map "l") #'code-reader-diagram-pan-right))
-  (should (eq (lookup-key code-reader-explanation-mode-map "q") #'code-reader-close)))
+  (should (eq (lookup-key code-reader-explanation-mode-map "q") #'code-reader-close))
+  (should (eq (lookup-key code-reader-diagram-mode-map "m") #'code-reader-diagram-toggle-split))
+  (should (eq (lookup-key code-reader-explanation-mode-map "m") #'code-reader-diagram-toggle-split))
+  (should (string-match-p "m: split with the explanation"
+                          (mapconcat #'identity (code-reader-diagram--key-lines) "\n"))))
+
+(ert-deftest code-reader-test-diagram-takes-the-key-guide-panel-away ()
+  "A picture in the explanation pane hides the key guide, and the picture's buffer runs the guide's hook."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (progn
+          (select-window src-win)
+          (setq code-reader-guide--last-window src-win)
+          (select-window exp-win)
+          (code-reader-guide--post-command)
+          (should (code-reader-chat-panel-window))
+          (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                     (list (code-reader-view-explanation-buffer view)
+                                           (window-point exp-win) (window-start exp-win))
+                                     exp-win nil "Parse error")
+          (should-not (code-reader-chat-panel-window))
+          (should-not code-reader-guide--shown)
+          (should (memq #'code-reader-guide--post-command
+                        (buffer-local-value 'post-command-hook (code-reader-diagram--buffer view)))))
+      (code-reader-guide-hide)
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view))))))
+
+(ert-deftest code-reader-test-diagram-key-guide-hides-when-the-cursor-moves-to-the-picture ()
+  "In a split, the key guide shown for the explanation goes when the cursor moves to the picture."
+  ;; The batch frame has 25 lines, and the split leaves the explanation about 8, which is
+  ;; too short for the 9-line panel.  A shorter panel shows the same thing, so use one.
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (let ((explanation (code-reader-view-explanation-buffer view))
+              (code-reader-chat-lines 3))
+          (select-window exp-win)
+          (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                     (list explanation (window-point exp-win) (window-start exp-win))
+                                     exp-win nil "Parse error")
+          (code-reader-diagram-toggle-split)
+          (let ((top (code-reader-ui-explanation-window view))
+                (picture (code-reader-diagram--window view)))
+            (should (and top picture))
+            ;; The cursor comes into the explanation from the source, as it does in use.
+            (select-window src-win)
+            (setq code-reader-guide--last-window src-win)
+            (select-window top)
+            (code-reader-guide--post-command)
+            (should (code-reader-chat-panel-window))
+            ;; Then the cursor moves into the picture, and the command's hooks run there.
+            (select-window picture)
+            (with-current-buffer (window-buffer picture)
+              (run-hooks 'post-command-hook))
+            (should-not (code-reader-chat-panel-window))
+            (should-not code-reader-guide--shown)))
+      (code-reader-guide-hide)
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view))))))
+
+(ert-deftest code-reader-test-diagram-key-table-goes-at-the-next-key ()
+  "The key table under a picture goes at the next key typed in the picture."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (let ((explanation (code-reader-view-explanation-buffer view)))
+          (select-window exp-win)
+          (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                     (list explanation (window-point exp-win) (window-start exp-win))
+                                     exp-win nil "Parse error")
+          (should (get-buffer-window-list (code-reader-diagram--keys-buffer) nil nil))
+          (with-current-buffer (window-buffer (selected-window))
+            (run-hooks 'pre-command-hook))
+          (should-not (get-buffer-window-list (code-reader-diagram--keys-buffer) nil nil)))
+      (code-reader-guide-hide)
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view))))))
+
+(ert-deftest code-reader-test-diagram-key-table-of-a-split-goes-at-the-next-key-in-the-explanation ()
+  "In a split the key table is under the picture, and a key typed in the explanation takes it away."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (let ((explanation (code-reader-view-explanation-buffer view)))
+          (select-window exp-win)
+          (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                     (list explanation (window-point exp-win) (window-start exp-win))
+                                     exp-win nil "Parse error")
+          (code-reader-diagram-toggle-split)
+          (let* ((top (code-reader-ui-explanation-window view))
+                 (picture (code-reader-diagram--window view))
+                 (keys (car (get-buffer-window-list (code-reader-diagram--keys-buffer) nil nil))))
+            (should (and top picture keys))
+            (should (eq (window-in-direction 'below picture) keys))
+            (with-current-buffer explanation
+              (run-hooks 'pre-command-hook))
+            (should-not (get-buffer-window-list (code-reader-diagram--keys-buffer) nil nil))
+            (should (eq (window-buffer top) explanation))
+            (should (eq (window-in-direction 'below top) picture))))
+      (code-reader-guide-hide)
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view))))))
+
+(ert-deftest code-reader-test-diagram-key-table-leaves-another-buffer-in-its-window ()
+  "The key table goes at the next key, but a question box in the same window stays."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (let ((explanation (code-reader-view-explanation-buffer view))
+              (box (generate-new-buffer " *cr-box*")))
+          (select-window exp-win)
+          (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                     (list explanation (window-point exp-win) (window-start exp-win))
+                                     exp-win nil "Parse error")
+          (let ((strip (car (get-buffer-window-list (code-reader-diagram--keys-buffer) nil nil))))
+            (should strip)
+            (set-window-buffer strip box)
+            (with-current-buffer (window-buffer (selected-window))
+              (run-hooks 'pre-command-hook))
+            (should (window-live-p strip))
+            (should (eq (window-buffer strip) box)))
+          (kill-buffer box))
+      (code-reader-guide-hide)
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view))))))
+
+(defun code-reader-test--diagram-line (buffer line)
+  "Return the position at the start of LINE (counted from 1) in BUFFER."
+  (with-current-buffer buffer
+    (save-excursion
+      (goto-char (point-min))
+      (forward-line (1- line))
+      (point))))
+
+(defun code-reader-test--diagram-split-window (view explanation)
+  "Show VIEW's diagram in the selected window, split with the explanation above it.
+The explanation's window starts at line 101 and its point is at line 104.
+Return the window of the diagram."
+  (let ((window (selected-window)))
+    (set-window-buffer window explanation)
+    (set-window-start window (code-reader-test--diagram-line explanation 101) t)
+    (set-window-point window (code-reader-test--diagram-line explanation 104))
+    (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                               (list explanation (window-point window) (window-start window))
+                               window nil "Parse error")
+    ;; The diagram window is selected now, as it is after v, so m runs in it.
+    (code-reader-diagram-toggle-split)
+    (code-reader-diagram--window view)))
+
+(ert-deftest code-reader-test-diagram-m-splits-the-pane-with-the-explanation-above ()
+  "m in the diagram puts the explanation above the picture, at the place it had."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number))))
+          (let* ((picture (code-reader-test--diagram-split-window view explanation))
+                 (top (code-reader-ui-explanation-window view)))
+            (should picture)
+            (should top)
+            (should (eq (window-in-direction 'below top) picture))
+            (should (eq (selected-window) picture))
+            (should (eq (window-buffer top) explanation))
+            (should (= (window-start top) (code-reader-test--diagram-line explanation 101)))
+            (should (= (window-point top) (code-reader-test--diagram-line explanation 104)))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-m-in-the-picture-shows-the-picture-alone-and-back ()
+  "m in the picture half shows the picture alone; m again splits it, with the explanation where it was."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number))))
+          (let ((picture (code-reader-test--diagram-split-window view explanation)))
+            (with-selected-window picture
+              (code-reader-diagram-toggle-split))
+            (should-not (code-reader-ui-explanation-window view))
+            (should (eq (window-buffer picture) (code-reader-diagram--buffer view)))
+            (should (eq (selected-window) picture))
+            (with-selected-window picture
+              (code-reader-diagram-toggle-split))
+            (let ((top (code-reader-ui-explanation-window view)))
+              (should top)
+              (should (eq (window-in-direction 'below top) (code-reader-diagram--window view)))
+              (should (= (window-point top) (code-reader-test--diagram-line explanation 104))))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-m-in-the-explanation-half-closes-the-picture-and-its-keys ()
+  "m in the explanation half of a split shows the explanation alone, and the picture's key table goes with it."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number))))
+          (code-reader-test--diagram-split-window view explanation)
+          (let ((top (code-reader-ui-explanation-window view)))
+            (with-selected-window top
+              (code-reader-diagram-toggle-split))
+            (should-not (code-reader-diagram--window view))
+            (should (eq (selected-window) top))
+            (should (eq (window-buffer top) explanation))
+            (should (= 1 (length (window-list nil 'no-minibuf))))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-m-in-the-full-explanation-does-nothing ()
+  "m in the explanation with no picture on screen changes nothing."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view))
+         (window (selected-window)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (set-window-buffer window explanation)
+          (with-selected-window window
+            (code-reader-diagram-toggle-split))
+          (should (eq (window-buffer window) explanation))
+          (should (= 1 (length (window-list nil 'no-minibuf)))))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-q-in-a-split-closes-the-picture-pane ()
+  "q in the picture half of a split closes that half, and the explanation fills the column."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number))))
+          (let ((picture (code-reader-test--diagram-split-window view explanation)))
+            (with-selected-window picture
+              (code-reader-diagram-back))
+            (should-not (code-reader-diagram--window view))
+            (let ((top (code-reader-ui-explanation-window view)))
+              (should top)
+              (should (eq (selected-window) top))
+              (should (= 1 (length (window-list nil 'no-minibuf))))
+              (should (= (window-point top) (code-reader-test--diagram-line explanation 104))))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-v-in-a-split-shows-the-picture-below-the-explanation ()
+  "v in the explanation half of a split draws the new picture in the half below, and the explanation stays."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (code-reader-state-directory dir)
+         (code-reader-mermaid-command (code-reader-test--fake-mmdc dir code-reader-test--mmdc-writes-png))
+         (explanation (generate-new-buffer " *cr-explanation*"))
+         (cache-path (expand-file-name "whole-file-English-abc.org" dir))
+         (view (code-reader-view--create :file "/nonexistent/sample.el"
+                                         :explanation-buffer explanation
+                                         :cache-path cache-path))
+         (code-reader-session--views (list view))
+         (window (selected-window)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-temp-file (expand-file-name "first.mmd" dir)
+            (insert "sequenceDiagram\n    A->>B: first\n"))
+          (with-temp-file (expand-file-name "second.mmd" dir)
+            (insert "sequenceDiagram\n    A->>B: second\n"))
+          (with-current-buffer explanation
+            (insert "** Question: first?\n  Diagram: [[file:first.mmd][First diagram]]\n"
+                    "** Question: second?\n  Diagram: [[file:second.mmd][Second diagram]]\n"))
+          (set-window-buffer window explanation)
+          (with-selected-window window
+            (set-window-point window (code-reader-test--diagram-line explanation 2))
+            (code-reader-diagram-show-at-point))
+          (should (code-reader-test--wait
+                   (lambda () (eq (window-buffer window) (code-reader-diagram--buffer view)))
+                   20))
+          (with-selected-window window
+            (code-reader-diagram-toggle-split))
+          (let ((top (code-reader-ui-explanation-window view))
+                (picture (code-reader-diagram--window view)))
+            (should (and top picture))
+            (with-selected-window top
+              (set-window-point top (code-reader-test--diagram-line explanation 4))
+              (code-reader-diagram-show-at-point))
+            (should (code-reader-test--wait
+                     (lambda ()
+                       (string-match-p "Second diagram"
+                                       (format "%s" (with-current-buffer (code-reader-diagram--buffer view)
+                                                      header-line-format))))
+                     20))
+            (should (eq (window-buffer top) explanation))
+            (should (eq (window-in-direction 'below top) (code-reader-diagram--window view)))
+            (should (eq (code-reader-diagram--window view) picture))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows)
+      (delete-directory dir t))))
 
 (defconst code-reader-test--png-base64
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="

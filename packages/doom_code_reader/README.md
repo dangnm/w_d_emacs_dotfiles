@@ -298,7 +298,7 @@ In the explanation pane: `RET` or click jumps to the source (on a folded detail 
 unfolds a section, `g` refreshes (bypasses the cache; it asks yes or no first, because it replaces the saved file), `r` refreshes only the
 highlighted section (the lines the question box is about) and leaves the rest of
 the explanation as it is, `c` cancels, `p` shows the explanation's cache file and copies its path, `d` deletes the question
-at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `C` collapses every section (only the headings show), `t` toggles
+at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `m` splits the pane with a shown diagram, `C` collapses every section (only the headings show), `t` toggles
 the pane, `q` closes it. A
 section refresh is kept with its section, so it survives later explanations until a
 full refresh (`g`) replaces the whole explanation. It also resets the section: its
@@ -346,7 +346,14 @@ The explanation is not redrawn, so its folds and cursor are where you left them.
 in the picture to open the Mermaid source. A picture is named after its source, so it is
 drawn once, and a second `v` is instant.
 
-A key table under the picture lists its keys. `+` and `-` zoom the picture in and out, by
+Press `m` to see the picture beside the explanation. The explanation goes on top and the picture
+below, each half of the pane, with the key table under the picture. Press `v` on another diagram's
+link line to draw that diagram in the lower half. `m` in the picture half shows the picture alone,
+and `m` in the explanation half shows the explanation alone and closes the picture. `q` in the
+picture half also closes it. In the full explanation, `m` does nothing.
+
+A key table under the picture lists its keys. It goes at the next key you type, in the picture or
+in the explanation, and it comes back with the picture, when `v` or `m` shows one. `+` and `-` zoom the picture in and out, by
 25% a step, from 20% to 800%. Zooming in draws the diagram again at a higher resolution, in
 the background, and the sharper picture replaces the old one when it is ready. The old one
 stays on screen until then, so the first zoom-in can look soft for a few seconds. A diagram
