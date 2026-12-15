@@ -1215,6 +1215,49 @@ class ModifyDiagramPipelineTests(PipelineCase):
         self.assertEqual([entry.question for entry in stored.sections[0].followups[0].diagram_followups["checkout-url.mmd"]],
                          ["Who calls it?"])
 
+    async def test_deleting_a_question_about_a_diagram_removes_it_from_under_its_node(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._diagram(orchestrator)
+        folder = Path(explained["cache_path"]).parent
+        section = explained["sections"][0]
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="ok")):
+            orchestrator, _ = self._orchestrator()
+            asked = explain_message(self.project, self.source, task="diagram_question",
+                                    target=(section["source_start"], section["source_end"]),
+                                    view="view-ask-del", request_id="q-3",
+                                    explanation_key=explained["explanation_key"],
+                                    question="Who calls it?", diagram="checkout-url.mmd")
+            answer = Collector()
+            await orchestrator.handle_explain(asked, answer, "o")
+            created = parse_document(answer.of_type("result")[0]["document"]).sections[0] \
+                .followups[0].diagram_followups["checkout-url.mmd"][0].created_at
+            calls_before = len(self._calls())
+            emit = Collector()
+            await orchestrator.handle_explain(
+                explain_message(self.project, self.source, task="delete_diagram_question",
+                                view="view-del-diagram", request_id="dd-1", content="",
+                                explanation_key=explained["explanation_key"], question_at=created,
+                                diagram="checkout-url.mmd"),
+                emit, "o")
+            again = Collector()
+            await orchestrator.handle_explain(
+                explain_message(self.project, self.source, task="delete_diagram_question",
+                                view="view-del-diagram", request_id="dd-2", content="",
+                                explanation_key=explained["explanation_key"], question_at=created,
+                                diagram="checkout-url.mmd"),
+                again, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(len(self._calls()), calls_before, "deleting calls no model")
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "delete_diagram_question")
+        self.assertNotIn("Who calls it?", result["document"])
+        self.assertIn("Diagram: [[file:checkout-url.mmd]", result["document"], "the node stays")
+        self.assertTrue((folder / "checkout-url.mmd").exists(), "the diagram file stays")
+        stored = parse_document(result["document"])
+        self.assertEqual(stored.sections[0].followups[0].diagram_followups.get("checkout-url.mmd", []), [])
+        self.assertEqual(again.of_type("error")[0]["code"], "explanation_missing")
+
     async def test_a_diagram_the_explanation_does_not_link_to_is_refused(self) -> None:
         with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
             orchestrator, _ = self._orchestrator()
@@ -1577,6 +1620,73 @@ class ChangedFilesPipelineTests(PipelineCase):
         (store,) = list(self.state.rglob("changed_files.org"))
         held = parse_document(store.read_text(encoding="utf-8")).changed_answers[0]
         self.assertEqual([entry.question for entry in held.followups], ["Who calls it?"])
+
+    async def test_a_change_to_a_diagram_under_the_list_rewrites_it_and_nests_the_change(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            listed = await self._ask_about_the_change(orchestrator, explained,
+                                                      "How do the changed files relate?", "q-1")
+            listed_result = listed.of_type("result")[0]
+            file = listed_result["diagrams"][0]["file"]
+        folder = Path(listed_result["cache_path"]).parent
+        original = (folder / file).read_text(encoding="utf-8")
+        change = explain_message(self.project, self.source, task="modify_diagram", view="view-change",
+                                 request_id="m-2", explanation_key=explained["explanation_key"],
+                                 question="Add a retry", diagram=file)
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="modify")):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(change, emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "modify_diagram")
+        changed = (folder / file).read_text(encoding="utf-8")
+        self.assertNotEqual(changed, original)
+        self.assertIn("[4] retry()", changed)
+        previous = file[: -len(".mmd")] + ".previous.mmd"
+        self.assertEqual((folder / previous).read_text(encoding="utf-8"), original)
+        document = result["document"]
+        self.assertLess(document.index("*** Sequence diagram of checkoutUrl\n"),
+                        document.index("**** Question: Add a retry"))
+        (store,) = list(self.state.rglob("changed_files.org"))
+        held = parse_document(store.read_text(encoding="utf-8")).changed_answers[0]
+        self.assertEqual([entry.question for entry in held.followups], ["Add a retry"])
+
+    async def test_deleting_a_question_about_a_diagram_under_the_list_removes_it_from_the_store(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            listed = await self._ask_about_the_change(orchestrator, explained,
+                                                      "How do the changed files relate?", "q-1")
+            file = listed.of_type("result")[0]["diagrams"][0]["file"]
+            asked = Collector()
+            await orchestrator.handle_explain(
+                explain_message(self.project, self.source, task="diagram_question", view="view-ask-list",
+                                request_id="q-2", explanation_key=explained["explanation_key"],
+                                question="Who calls it?", diagram=file),
+                asked, "o")
+            created = parse_document(asked.of_type("result")[0]["document"]).changed_answers[0] \
+                .followups[0].created_at
+            calls_before = len(self._calls())
+            emit = Collector()
+            await orchestrator.handle_explain(
+                explain_message(self.project, self.source, task="delete_diagram_question", view="view-del-list",
+                                request_id="dd-1", content="", explanation_key=explained["explanation_key"],
+                                question_at=created, diagram=file),
+                emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(len(self._calls()), calls_before, "deleting calls no model")
+        result = emit.of_type("result")[0]
+        self.assertNotIn("Who calls it?", result["document"])
+        self.assertEqual(len(parse_document(result["document"]).changed_answers), 1, "the answer stays")
+        (store,) = list(self.state.rglob("changed_files.org"))
+        held = parse_document(store.read_text(encoding="utf-8")).changed_answers[0]
+        self.assertEqual(held.followups, [], "the store no longer has the question")
 
     async def test_a_second_diagram_gets_its_own_file_and_entry(self) -> None:
         self._start_feature_branch()

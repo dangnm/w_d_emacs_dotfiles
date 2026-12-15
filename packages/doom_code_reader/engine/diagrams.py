@@ -238,7 +238,10 @@ def normalize_diagrams(structured: dict[str, Any], *, file_links: bool = False) 
     return diagrams
 
 
-_ENTITY_OR_SEMICOLON = re.compile(r"(#\d+;)|;")
+# Mermaid reads "#name;" as an entity code, whatever the name: #59;, #quot;, #amp;, and
+# also a colour such as #fff; in a style line. Its word characters are these.
+_ESCAPED_ENTITY = re.compile(r"(#[A-Za-z0-9_]+)#59;")  # #quot#59; from an earlier escape
+_ENTITY_OR_SEMICOLON = re.compile(r"(#[A-Za-z0-9_]+;)|;")
 
 
 def escape_statement_ends(mermaid: str) -> str:
@@ -246,15 +249,17 @@ def escape_statement_ends(mermaid: str) -> str:
 
     Mermaid reads a semicolon as the end of a statement, so a label such as
     ``Note over P: one; two`` makes the diagram fail to parse. The entity code ``#59;``
-    draws the same character, so the diagram keeps its meaning. An entity code that is
-    already in the text, such as ``#59;``, is left as it is.
+    draws the same character, so the diagram keeps its meaning. A semicolon that ends an
+    entity code, such as the one in ``#quot;``, is part of the code, so it stays. A code
+    escaped by an earlier version, ``#quot#59;``, is written back as ``#quot;``.
     """
     lines = []
     for line in mermaid.split("\n"):
         if line.lstrip().startswith("%%"):
             lines.append(line)
         else:
-            lines.append(_ENTITY_OR_SEMICOLON.sub(lambda m: m.group(1) or "#59;", line))
+            repaired = _ESCAPED_ENTITY.sub(r"\1;", line)
+            lines.append(_ENTITY_OR_SEMICOLON.sub(lambda m: m.group(1) or "#59;", repaired))
     return "\n".join(lines)
 
 

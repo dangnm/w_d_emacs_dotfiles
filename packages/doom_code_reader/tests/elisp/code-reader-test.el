@@ -2444,14 +2444,14 @@ for arg in \"$@\"; do
   if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi
   prev=\"$arg\"
 done
-if grep -v '^%%' \"$input\" | sed 's/#[0-9]*;//g' | grep -q ';'; then
+if grep -v '^%%' \"$input\" | sed 's/#[A-Za-z0-9_]*;//g' | grep -q ';'; then
   echo 'Parse error on line 2: a semicolon ends the statement' >&2
   exit 1
 fi
 printf 'PNG' > \"$out\"
 exit 0"
   "Fake mmdc body: fails like Mermaid on a semicolon outside a %% comment, else writes PNG.
-An entity code such as #59; is a legal character reference, so its semicolon does not count.")
+An entity code such as #59; or #quot; is a legal character reference, so its semicolon does not count.")
 
 (ert-deftest code-reader-test-diagram-mermaid-text-escapes-semicolons-outside-comments ()
   "A semicolon outside a %% comment is written as the entity #59;, and the comments are left alone."
@@ -2463,6 +2463,21 @@ An entity code such as #59; is a legal character reference, so its semicolon doe
   "An entity code such as #59; is not escaped again, so it does not become #59#59;."
   (should (equal (code-reader-diagram--mermaid-text "    Note over P: a#59; b; c\n")
                  "    Note over P: a#59; b#59; c\n")))
+
+(ert-deftest code-reader-test-diagram-mermaid-text-keeps-a-named-entity-semicolon ()
+  "A named entity such as #quot; keeps its semicolon, and a plain semicolon is still escaped."
+  (should (equal (code-reader-diagram--mermaid-text "    Note over P: say #quot;hi#quot; then; go\n")
+                 "    Note over P: say #quot;hi#quot; then#59; go\n")))
+
+(ert-deftest code-reader-test-diagram-mermaid-text-keeps-a-colour-semicolon ()
+  "A colour such as #fff; in a style line keeps its semicolon, so the colour still applies."
+  (should (equal (code-reader-diagram--mermaid-text "    style A fill:#fff;\n")
+                 "    style A fill:#fff;\n")))
+
+(ert-deftest code-reader-test-diagram-mermaid-text-writes-back-an-earlier-escaped-entity ()
+  "A code that an earlier escape made into #quot#59; is written back as #quot;."
+  (should (equal (code-reader-diagram--mermaid-text "    Note over P: say #quot#59;hi#quot#59;\n")
+                 "    Note over P: say #quot;hi#quot;\n")))
 
 (ert-deftest code-reader-test-diagram-render-escapes-semicolons-before-drawing ()
   "A diagram saved with a semicolon in a label is drawn from a copy with the semicolon escaped.
@@ -4104,6 +4119,49 @@ The diagram's link line is in view, so v can open it."
       (re-search-forward "The change adds a retry")
       (should (code-reader-ui-in-changed-section-p))
       (should-not (code-reader-ui-in-changed-files-p)))))
+
+(ert-deftest code-reader-test-d-on-a-question-under-a-diagram-deletes-it-after-a-yes-or-no ()
+  "d on a question under a diagram's node asks yes or no.  No sends nothing.  Yes asks the
+engine to delete that question, named by its time and its diagram, and it leaves the pane."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (with-current-buffer (code-reader-view-explanation-buffer view)
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert code-reader-test--answers-org)))
+    (let ((sent nil))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (goto-char (point-min))
+        (search-forward "Who calls it?")
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) nil))
+                  ((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-delete-question)))
+      (should-not sent)
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should (string-match-p "Who calls it\\?" (buffer-string))))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (goto-char (point-min))
+        (search-forward "Who calls it?")
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) t))
+                  ((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-delete-question)))
+      (should (equal (plist-get sent :task) "delete_diagram_question"))
+      (should (equal (plist-get sent :question_at) "2026-12-15T10:05:00.000001+00:00"))
+      (should (equal (plist-get sent :diagram) "flow.mmd"))
+      (should (equal (plist-get sent :explanation_key) code-reader-test--key))
+      (should (= (length code-reader-session--delete-requests) 1))
+      (code-reader-session-handle-event
+       (list :type "result" :id (plist-get sent :id) :task "delete_diagram_question"
+             :explanation_key code-reader-test--key
+             :sections code-reader-test--window-sections
+             :document (string-replace
+                        "**** Question: Who calls it?\n:PROPERTIES:\n:KIND: diagram_question\n:CREATED: 2026-12-15T10:05:00.000001+00:00\n:END:\n  The caller answers.\n"
+                        "" code-reader-test--answers-org)))
+      (should-not code-reader-session--delete-requests)
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should-not (string-match-p "Who calls it" (buffer-string)))
+        (should (string-match-p "Flow" (buffer-string)))))))
 
 (ert-deftest code-reader-test-d-on-a-changed-answer-deletes-it-after-a-yes-or-no ()
   "d on an answer under the Changed files list asks yes or no.  No sends nothing.  Yes asks the

@@ -1264,6 +1264,25 @@ class DiagramTests(unittest.TestCase):
         (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
         self.assertEqual(diagram.file_text, "sequenceDiagram\n    Note over P: a#59; b#59; c\n")
 
+    def test_a_named_entity_keeps_its_semicolon_and_a_plain_one_is_escaped(self) -> None:
+        # #quot; draws a quote only while its semicolon stays. The label's own ";" is still escaped.
+        source = 'sequenceDiagram\n    Note over P: say #quot;hi#quot; then; go\n'
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text,
+                         'sequenceDiagram\n    Note over P: say #quot;hi#quot; then#59; go\n')
+
+    def test_a_colour_in_a_style_line_keeps_its_semicolon(self) -> None:
+        # Mermaid reads "#fff;" as the end of the style statement, so escaping it would break the colour.
+        source = "flowchart TD\n    A --> B\n    style A fill:#fff;\n"
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text, source)
+
+    def test_an_entity_code_escaped_by_an_earlier_version_is_written_back(self) -> None:
+        # An earlier version turned #quot; into #quot#59;, which Mermaid draws as the literal text.
+        source = 'sequenceDiagram\n    Note over P: say #quot#59;hi#quot#59;\n'
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text, 'sequenceDiagram\n    Note over P: say #quot;hi#quot;\n')
+
     def test_a_diagram_without_links_is_written_as_its_mermaid_text(self) -> None:
         (diagram,) = self._linked([])
         self.assertEqual(diagram.file_text, diagram.mermaid)

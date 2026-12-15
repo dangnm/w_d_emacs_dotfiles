@@ -352,16 +352,20 @@ app writes the output or an error, or until the timeout."
   "Return the Mermaid TEXT with each semicolon outside a %% comment escaped.
 The escape is the entity code #59;.  Mermaid reads a bare semicolon as the end
 of a statement, so a label that has one breaks the diagram, while #59; draws
-the same character.  The engine writes diagrams this way now, and this covers
-the diagrams saved before that."
+the same character.  A semicolon that ends an entity code such as #quot; is
+part of the code and stays.  A code that an earlier escape turned into #quot#59;
+is written back as #quot;.  The engine writes diagrams this way now, and this
+covers the diagrams saved before that."
   (mapconcat (lambda (line)
                (if (string-prefix-p "%%" (string-trim-left line))
                    line
-                 ;; An entity code already in the line (#59;) is kept as it is.
-                 (replace-regexp-in-string
-                  "#[0-9]+;\\|;"
-                  (lambda (match) (if (string= match ";") "#59;" match))
-                  line t t)))
+                 ;; Entity codes already in the line are kept as they are.
+                 (let ((repaired (replace-regexp-in-string
+                                  "\\(#[A-Za-z0-9_]+\\)#59;" "\\1;" line t)))
+                   (replace-regexp-in-string
+                    "#[A-Za-z0-9_]+;\\|;"
+                    (lambda (match) (if (string= match ";") "#59;" match))
+                    repaired t t))))
              (split-string text "\n")
              "\n"))
 
