@@ -235,6 +235,10 @@ which is the section that holds the source point. Type a question and press
 section, `** Question: ...`, and the section opens to show it. The answer stays
 folded until you press `TAB` on the question.
 
+To close an empty question box without sending, press `DEL` (backspace) twice. The first press
+says "Beginning of buffer"; the second closes the box. The same works for the boxes in the diagram
+view.
+
 **Asking about a line.** When the highlighted line has a detail entry (the source
 point is on it, or you pointed at it in the explanation), `a` asks about that line
 instead. The header then says `About line 19 of lines 1–60`. The answer appears under

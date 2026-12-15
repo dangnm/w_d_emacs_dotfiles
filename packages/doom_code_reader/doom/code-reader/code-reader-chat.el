@@ -44,6 +44,8 @@ line below it; the rest of the panel stays blank.")
 (defvar code-reader-chat-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'code-reader-chat-send)
+    (define-key map (kbd "DEL") #'code-reader-chat-backspace)
+    (define-key map (kbd "<backspace>") #'code-reader-chat-backspace)
     map)
   "Keymap for `code-reader-chat-mode'.")
 
@@ -61,7 +63,9 @@ RET sends the question about the highlighted section."
     (evil-set-initial-state 'code-reader-chat-mode 'insert))
   (when (fboundp 'evil-define-key*)
     (evil-define-key* 'insert code-reader-chat-mode-map
-      (kbd "RET") #'code-reader-chat-send)))
+      (kbd "RET") #'code-reader-chat-send
+      (kbd "DEL") #'code-reader-chat-backspace
+      (kbd "<backspace>") #'code-reader-chat-backspace)))
 
 (defvar-local code-reader-chat--view nil
   "The view whose question box this buffer is.")
@@ -73,7 +77,12 @@ RET sends the question about the highlighted section."
   "The diagram this box asks about, or nil for a question about the text.
 A plist: :diagram is the diagram's file name; :kind is \"change\" (the agent
 changes the diagram) or \"question\" (the agent answers, and the diagram stays
-as it is); :after is called with the answer.")
+as it is); :after is called with the answer; :cancel, when given, closes the
+box (see `code-reader-chat-cancel').")
+
+(defvar-local code-reader-chat--empty-backspace nil
+  "Non-nil when the last backspace found the question box empty.
+A second backspace in a row then closes the box.")
 
 (defvar code-reader-chat--subjects nil
   "Alist of (REQUEST-ID . SUBJECT) for the diagram requests not yet answered.")
@@ -369,6 +378,38 @@ highlighted line, or else the highlighted section."
         (if (plist-get subject :changed-files)
             (code-reader-chat--send-changed view subject question)
           (code-reader-chat--send-diagram view subject question))))))
+
+(defun code-reader-chat-backspace ()
+  "Delete the character before point in the question box.
+When the box is empty, the first backspace says \"Beginning of buffer\", and a
+second one in a row closes the box without sending anything."
+  (interactive)
+  (cond
+   ((/= (point-min) (point-max))
+    (setq code-reader-chat--empty-backspace nil)
+    (call-interactively (or (command-remapping #'delete-backward-char)
+                            #'delete-backward-char)))
+   ((and code-reader-chat--empty-backspace
+         (eq last-command 'code-reader-chat-backspace))
+    (setq code-reader-chat--empty-backspace nil)
+    (code-reader-chat-cancel))
+   (t
+    (setq code-reader-chat--empty-backspace t)
+    (message "Beginning of buffer"))))
+
+(defun code-reader-chat-cancel ()
+  "Close the question box, which is empty, without sending anything.
+In a diagram's strip, the diagram's key table comes back and the picture keeps
+the focus.  In the explanation's bottom panel, the explanation takes the focus
+and the panel goes away."
+  (let ((cancel (plist-get code-reader-chat--subject :cancel))
+        (explanation (and code-reader-chat--view
+                          (code-reader-ui-explanation-window code-reader-chat--view))))
+    (if cancel
+        (funcall cancel)
+      (when (window-live-p explanation)
+        (select-window explanation))
+      (code-reader-chat-release-panel))))
 
 (defun code-reader-chat--send-section ()
   "Send the question typed in the box about the highlighted line, or else the highlighted section."

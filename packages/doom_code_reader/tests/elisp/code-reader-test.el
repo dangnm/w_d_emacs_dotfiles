@@ -3567,6 +3567,90 @@ a is not bound in visual state, so it does not ask about a selection."
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
 
+(ert-deftest code-reader-test-chat-box-backspace-is-bound-to-the-close-command ()
+  "DEL and backspace in a question box run `code-reader-chat-backspace', also in evil insert state."
+  (should (eq (lookup-key code-reader-chat-mode-map (kbd "DEL")) #'code-reader-chat-backspace))
+  (should (eq (lookup-key code-reader-chat-mode-map (kbd "<backspace>")) #'code-reader-chat-backspace))
+  (skip-unless (locate-library "evil"))
+  (require 'evil)
+  (with-temp-buffer
+    (code-reader-chat-mode)
+    (evil-local-mode 1)
+    (evil-insert-state)
+    (should (eq (key-binding (kbd "DEL")) #'code-reader-chat-backspace))
+    (should (eq (key-binding (kbd "<backspace>")) #'code-reader-chat-backspace))))
+
+(ert-deftest code-reader-test-backspace-in-an-empty-box-closes-the-explanation-box ()
+  "In the explanation's question box, the first backspace on an empty box says so.
+A second one in a row closes the box: the panel goes away and the explanation has the focus."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-chat-focus)
+    (let ((box (code-reader-chat--buffer-of view))
+          (shown nil))
+      (should (eq (selected-window) (code-reader-chat-panel-window)))
+      (should (= (with-current-buffer box (point-min)) (with-current-buffer box (point-max))))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest args) (setq shown (apply #'format format args)))))
+        (let ((last-command nil))
+          (with-current-buffer box (code-reader-chat-backspace)))
+        (should (equal shown "Beginning of buffer"))
+        (should (eq (selected-window) (code-reader-chat-panel-window)))
+        (let ((last-command 'code-reader-chat-backspace))
+          (with-current-buffer box (code-reader-chat-backspace))))
+      (should-not (code-reader-chat-panel-window))
+      (should (eq (selected-window) exp-win)))))
+
+(ert-deftest code-reader-test-backspace-that-empties-the-box-does-not-close-it ()
+  "Deleting the last letter does not close the box.  Two backspaces on the empty box after it do."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-chat-focus)
+    (let ((box (code-reader-chat--buffer-of view))
+          (previous nil))
+      (with-current-buffer box (insert "a"))
+      (cl-flet ((press ()
+                  (let ((last-command previous))
+                    (with-current-buffer box (code-reader-chat-backspace)))
+                  (setq previous 'code-reader-chat-backspace)))
+        (press)
+        (should (equal (with-current-buffer box (buffer-string)) ""))
+        (should (code-reader-chat-panel-window))
+        (press)
+        (should (code-reader-chat-panel-window))
+        (press)
+        (should-not (code-reader-chat-panel-window))))))
+
+(ert-deftest code-reader-test-backspace-in-an-empty-diagram-box-brings-the-key-table-back ()
+  "In a diagram's question box, two backspaces on an empty box show the key table again.
+The picture keeps the focus, and the box is not killed."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (progn
+                  (setf (code-reader-view-explanation-key view) code-reader-test--key)
+                  (with-current-buffer diagram
+                    (code-reader-diagram-ask))
+                  (let* ((box (code-reader-chat--buffer-of view))
+                         (strip (with-current-buffer diagram code-reader-diagram--keys-window)))
+                    (should (eq (window-buffer strip) box))
+                    (should (= (with-current-buffer box (point-min)) (with-current-buffer box (point-max))))
+                    (let ((last-command nil))
+                      (with-current-buffer box (code-reader-chat-backspace)))
+                    (should (eq (window-buffer strip) box))
+                    (let ((last-command 'code-reader-chat-backspace))
+                      (with-current-buffer box (code-reader-chat-backspace)))
+                    (should (eq (window-buffer strip)
+                                (with-current-buffer diagram (code-reader-diagram--keys-buffer))))
+                    (should (eq (selected-window) window))
+                    (should (eq (window-buffer window) diagram))))
+              (when (buffer-live-p (code-reader-chat--buffer-of view))
+                (kill-buffer (code-reader-chat--buffer-of view)))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-chat-question-header-says-the-diagram-is-not-changed ()
   "The question box of a question about a diagram says that the diagram is not changed."
   (let ((header (code-reader-chat--subject-header (list :diagram "x.mmd" :kind "question" :after #'ignore))))

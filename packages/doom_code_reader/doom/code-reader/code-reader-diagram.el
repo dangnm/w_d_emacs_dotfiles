@@ -1324,7 +1324,16 @@ and the engine's answer.  The question box replaces the key table."
      view code-reader-diagram--keys-window
      (list :diagram (file-name-nondirectory source)
            :kind kind
-           :after (lambda (event) (funcall after buffer event))))))
+           :after (lambda (event) (funcall after buffer event))
+           :cancel (lambda () (code-reader-diagram--close-ask buffer))))))
+
+(defun code-reader-diagram--close-ask (buffer)
+  "Close the question box in the key table's strip, and show the key table again.
+The picture of the diagram in BUFFER keeps the focus."
+  (let ((picture (get-buffer-window buffer)))
+    (code-reader-diagram--show-keys buffer (or picture (selected-window)))
+    (when (window-live-p picture)
+      (select-window picture))))
 
 (defun code-reader-diagram-change ()
   "Ask the agent to change this diagram.  The question box replaces the key table."
