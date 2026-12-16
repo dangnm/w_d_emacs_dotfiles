@@ -6,7 +6,9 @@
 ;; left of the picture against the main branch of that file's own git
 ;; repository.  The file can be any file, not only the explanation's.  Added
 ;; lines get the `diff-added' face.  Removed lines appear as `diff-removed'
-;; lines above the line where they were.
+;; lines above the line where they were.  Unchanged lines are drawn in the
+;; theme's default text colour, so the changes stand out; changed lines keep
+;; their syntax colours.
 ;;
 ;; The marks are overlays.  The buffer text, its line numbers and the
 ;; diagram's jump links do not change.  The changes compare the file on disk
@@ -143,6 +145,30 @@ They are drawn in `diff-removed'."
                               (propertize (concat "- " text "\n") 'face 'diff-removed))
                             lines ""))))
 
+(defun code-reader-diff--default-foreground ()
+  "Return the theme's default text colour, or nil when it is not a real colour.
+In batch Emacs the colour is \"unspecified-fg\", which is not one."
+  (let ((colour (face-foreground 'default nil t)))
+    (and (stringp colour) (color-defined-p colour) colour)))
+
+(defun code-reader-diff--mark-unchanged (added)
+  "Draw the unchanged lines of the current buffer in the default text colour.
+ADDED lists the changed lines.  Only the runs of unchanged lines between them
+are covered, so the changed lines keep their syntax colours.  Nothing is
+drawn when the theme has no real default colour."
+  (let ((colour (code-reader-diff--default-foreground))
+        (start-line 1)
+        (end-line (1+ (line-number-at-pos (point-max)))))
+    (when colour
+      (dolist (line (append (sort (copy-sequence added) #'<) (list end-line)))
+        (when (< start-line line)
+          (let ((overlay (make-overlay
+                          (code-reader-diff--line-start start-line)
+                          (or (code-reader-diff--line-start line) (point-max)))))
+            (overlay-put overlay code-reader-diff--property t)
+            (overlay-put overlay 'face (list :foreground colour))))
+        (setq start-line (1+ line))))))
+
 (defun code-reader-diff-hide (buffer)
   "Remove the diff marks from BUFFER."
   (with-current-buffer buffer
@@ -191,6 +217,7 @@ Return non-nil when marks are shown."
             (with-current-buffer buffer
               (code-reader-diff-hide buffer)
               (save-excursion
+                (code-reader-diff--mark-unchanged (car changes))
                 (dolist (line (car changes))
                   (code-reader-diff--mark-added line))
                 (dolist (hunk (cdr changes))

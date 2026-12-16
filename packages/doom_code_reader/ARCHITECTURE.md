@@ -313,7 +313,7 @@ Under evil, the diagram opens in motion state, where `a` is bound to the ask. In
 1. `code-reader-diagram-toggle-diff` takes the buffer in the window to the left of the picture (`code-reader-diagram--left-buffer`) and passes it to `code-reader-diff-toggle`. It does not use the explanation's view, so any file works. Turning the marks on refuses a file outside git and a buffer with unsaved edits.
 2. The file's repository is the top that `git rev-parse --show-toplevel` gives for its folder. The main branch is `code-reader-diff-base` when it is set. Otherwise it is the remote's default branch (`origin/HEAD`), then a local `main` or `master`. The comparison uses `origin/<branch>` when that exists, and the local branch otherwise.
 3. `git diff -U0 <merge point> -- <file>` gives the changed hunks of the file on disk. `code-reader-diff-parse` returns the new line numbers that were added, and the removed lines above each new line.
-4. Each added line gets an overlay with the `diff-added` face. Each group of removed lines gets an empty overlay whose `before-string` is in `diff-removed`. The buffer text does not change, so line numbers and jump links stay the same.
+4. Each added line gets an overlay with the `diff-added` face. Each group of removed lines gets an empty overlay whose `before-string` is in `diff-removed`. Each run of unchanged lines between them gets an overlay whose face is the theme's default text colour (`code-reader-diff--mark-unchanged`), so the changed lines keep their syntax colours. Nothing is drawn when the theme gives no real colour, as in batch Emacs. The buffer text does not change, so line numbers and jump links stay the same.
 5. A second press removes the overlays. A file that git does not track, or a file with no change, gets a message and no marks.
 
 ## 9. Scroll and cursor sync
@@ -362,7 +362,7 @@ In a split, zoom and pan in the picture also move the explanation's point to the
 
 - **Python** (401 tests): unit tests for parsing, validation, the Org round trip, the cache, diagrams and the CLI's argv (including `--add-dir`); the Changed files list, with real git repositories in temporary folders (the main branch, uncommitted edits, a folder inside a repository, the remote's default branch, no main branch); the pipeline for the list (added by `D`, kept by `D` and `g`, worked out again by `s` without a model call, left out with a warning outside git); pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. Sibling folders: the CLI argv gets `--add-dir` with the project's folder, a link into a sibling project holds while one elsewhere does not, and a project in the home folder reads nothing extra. Pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. The diagram pipeline tests cover storage, naming, the three-diagram limit, deletion, refresh, regeneration, clearing, and rollback when an answer cannot be stored.
   `python3 -m unittest discover -s tests -t . -p 'test_*.py'`
-- **ERT** (253 tests, batch; without evil on the load path six are skipped, and with it one is skipped; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
+- **ERT** (255 tests, batch; without evil on the load path six are skipped, and with it one is skipped; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
   `emacs -Q --batch -L doom/code-reader -L tests/elisp -l tests/elisp/code-reader-test.el -f ert-run-tests-batch-and-exit`
 - **Real CLI** (manual, not in CI): a 77-line file took 23 s and about 1.8 cents. A follow-up question took about 8 s.
 
@@ -429,7 +429,7 @@ In a split, zoom and pan in the picture also move the explanation's point to the
 21. `c` on a diagram listed under Changed files: the picture is drawn again, the old file is kept as `<name>.previous.mmd`, and the question appears under the diagram's node.
 22. `x` on a flowchart: paste the clipboard into a PR description on GitHub. The click links should open the file diffs of that pull request, and the diagram should draw as it does in Emacs.
 23. In an empty question box, press backspace twice. The first shows "Beginning of buffer", and the second closes the box.
-24. `D` in the picture: the file in the window to the left shows the changes against the main branch. Try a file that a diagram link opened, too. Added lines have the diff background, and removed lines appear in red above where they were. For a repository whose main branch is `staging`, the comparison is with `staging`. Press `D` again to remove the marks. On a file with unsaved edits, `D` asks you to save first.
+24. `D` in the picture: the file in the window to the left shows the changes against the main branch. Try a file that a diagram link opened, too. Added lines have the diff background, and removed lines appear in red above where they were. Unchanged lines should be in the normal text colour, and the changed lines should keep their syntax colours. For a repository whose main branch is `staging`, the comparison is with `staging`. Press `D` again to remove the marks. On a file with unsaved edits, `D` asks you to save first.
 
 ## 15. Decisions
 
@@ -522,7 +522,7 @@ only writer; the picture is drawn once per source.
 
 **Clicks.** A click on a part opens its code (§8.9). The engine checks each code link before it is written (§18 flow): the file must be in the project, the element must be in the Mermaid source, and the symbol must be on the line. A link that fails is dropped, and the rest of the diagram keeps its links. Cross-file jumps open the other file in the left window, and the explanation stays for the diagram's own file.
 
-**Status.** The Python tests (401) pass. The ERT tests (253) pass: with evil on the load path one
+**Status.** The Python tests (401) pass. The ERT tests (255) pass: with evil on the load path one
 is skipped, and without it six are (§12). The real `mmdc` has been run on this Mac for the
 escape fix and the export check, but the render step inside Emacs is still covered only by the
 fake CLI. Items 10 and 11 of §14 are the checks for `v`, and the look of the picture on screen

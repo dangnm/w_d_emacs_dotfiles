@@ -370,7 +370,7 @@ so a sequence diagram is copied without them. The program is `code-reader-diagra
 **Diff with the main branch.** Press `D` in the picture to mark the changes of the file in the
 window to its left against the main branch. That can be any file, such as one that a diagram link
 opened, and the main branch is the one of the file's own git repository. Added lines get the `diff-added` face,
-and removed lines appear as `diff-removed` lines above the line where they were. Press `D` again
+and removed lines appear as `diff-removed` lines above the line where they were. Unchanged lines are drawn in the theme's default text colour, so the changes stand out; changed lines keep their syntax colours. Press `D` again
 to remove the marks. The comparison is with the merge point of the main branch and HEAD, and it
 includes uncommitted edits. The main branch is the remote's default branch (`origin/HEAD`, for
 example `staging`), and otherwise a local `main` or `master`. Set `code-reader-diff-base` to name

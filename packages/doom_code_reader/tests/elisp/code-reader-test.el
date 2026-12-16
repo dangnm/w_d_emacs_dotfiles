@@ -4779,6 +4779,55 @@ under their names, as they are when the list is worked out.  The paths stay fold
                               (list (car row) (cdr row))))
                    code-reader-diagram-guide-rows)))
 
+(ert-deftest code-reader-test-diff-unchanged-lines-take-the-default-colour ()
+  "With the marks on, unchanged lines use the theme's default colour, and changed lines keep theirs."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-plain-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (let ((file (expand-file-name "a.txt" dir)))
+          (code-reader-test--git dir "init" "-q" "-b" "main")
+          (code-reader-test--commit-file dir "a.txt" "one\ntwo\nthree\n")
+          (code-reader-test--git dir "checkout" "-q" "-b" "feature")
+          (with-temp-file file (insert "one\nTWO\nthree\n"))
+          (let ((buffer (find-file-noselect file)))
+            (unwind-protect
+                (cl-letf (((symbol-function 'face-foreground)
+                           (lambda (face &rest _) (and (eq face 'default) "#ffffff"))))
+                  (should (code-reader-diff-toggle buffer))
+                  (with-current-buffer buffer
+                    (goto-char (point-min))
+                    (should (equal (get-char-property (point) 'face) '(:foreground "#ffffff")))
+                    (forward-line 1)
+                    (should (eq (get-char-property (point) 'face) 'diff-added))
+                    (forward-line 1)
+                    (should (equal (get-char-property (point) 'face) '(:foreground "#ffffff"))))
+                  (should-not (code-reader-diff-toggle buffer))
+                  (should-not (code-reader-test--diff-marks buffer)))
+              (kill-buffer buffer))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diff-unchanged-lines-are-left-alone-without-a-default-colour ()
+  "A theme with no real default colour gets no plain-text marks, but the changes are still marked."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-nocolour-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (let ((file (expand-file-name "a.txt" dir)))
+          (code-reader-test--git dir "init" "-q" "-b" "main")
+          (code-reader-test--commit-file dir "a.txt" "one\ntwo\nthree\n")
+          (code-reader-test--git dir "checkout" "-q" "-b" "feature")
+          (with-temp-file file (insert "one\nTWO\nthree\n"))
+          (let ((buffer (find-file-noselect file)))
+            (unwind-protect
+                (cl-letf (((symbol-function 'face-foreground) (lambda (&rest _) "unspecified-fg")))
+                  (should (code-reader-diff-toggle buffer))
+                  (let ((marks (code-reader-test--diff-marks buffer)))
+                    (should-not (cl-some (lambda (overlay) (consp (overlay-get overlay 'face)))
+                                         marks))
+                    (should (cl-some (lambda (overlay) (eq (overlay-get overlay 'face) 'diff-added))
+                                     marks))))
+              (kill-buffer buffer))))
+      (delete-directory dir t))))
+
 (defun code-reader-test--toggle-from-picture (left-buffer)
   "Show LEFT-BUFFER in the window to the left of a picture, and press D in the picture."
   (let ((picture (code-reader-diagram--buffer
