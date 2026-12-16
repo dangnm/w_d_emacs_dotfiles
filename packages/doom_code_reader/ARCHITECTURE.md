@@ -132,7 +132,8 @@ on steps, tool calls and tokens.
 | `code-reader-chat.el` | Question box in the bottom panel. Sends `follow_up`. The same box, with the diagram as its subject, shows in a picture's key strip for `c` and `a`. Two backspaces in an empty box close it (`code-reader-chat-backspace`). |
 | `code-reader-guide.el` | Key table in the bottom panel, and the rules for entering and leaving the explanation pane. The table hides on the next command (`code-reader-guide--post-command`). |
 | `code-reader-commands.el` | Interactive commands: open, explain, refresh (confirms), refresh section, delete question (confirms), copy cache path, clear cache (confirms), toggle, close, status, shutdown. |
-| `code-reader-diagram.el` | Shows the diagram that an answer links to (`v`), in the explanation's window or, with `m`, in a split under the explanation (§8.14, §19). Renders the file with `mmdc` in a process into the render folder, and restores the explanation on `q` (§18). Reads the `%% jump` links, builds the click map from the SVG render, and opens the linked file on a click (§8.9). In the picture, `c` and `a` ask about it (§8.11, §8.12), and `x` copies it for GitHub (§8.15). `d` on a question under its node, in the explanation, deletes that question (§8.13). |
+| `code-reader-diagram.el` | Shows the diagram that an answer links to (`v`), in the explanation's window or, with `m`, in a split under the explanation (§8.14, §19). Renders the file with `mmdc` in a process into the render folder, and restores the explanation on `q` (§18). Reads the `%% jump` links, builds the click map from the SVG render, and opens the linked file on a click (§8.9). In the picture, `c` and `a` ask about it (§8.11, §8.12), `x` copies it for GitHub (§8.15), and `D` marks the changes against the main branch (§8.16). `d` on a question under its node, in the explanation, deletes that question (§8.13). |
+| `code-reader-diff.el` | Marks the changes of the file in the window to the left of the picture against the main branch of its own repository, with overlays (`D` in the picture, §8.16). Finds the main branch as the engine does, and refuses a file outside git and a buffer with unsaved edits. |
 
 ## 5. The explanation document
 
@@ -308,6 +309,13 @@ Under evil, the diagram opens in motion state, where `a` is bound to the ask. In
 3. The Mermaid source goes to the kill ring and the clipboard, in a `mermaid` block. A flowchart also gets a `click` line for each element that is a node name and has a code link. The line points at `pull/N/changes#diff-` followed by the SHA-256 of the file's path. Sequence diagrams get no click lines, because Mermaid rejects them there.
 4. Only the links stored in the diagram are used. No Claude call is made, and no file changes. The only data sent to GitHub is the owner, the repository and the commit.
 
+**8.16 Mark the changes against the main branch (`D` in the picture)**
+1. `code-reader-diagram-toggle-diff` takes the buffer in the window to the left of the picture (`code-reader-diagram--left-buffer`) and passes it to `code-reader-diff-toggle`. It does not use the explanation's view, so any file works. Turning the marks on refuses a file outside git and a buffer with unsaved edits.
+2. The file's repository is the top that `git rev-parse --show-toplevel` gives for its folder. The main branch is `code-reader-diff-base` when it is set. Otherwise it is the remote's default branch (`origin/HEAD`), then a local `main` or `master`. The comparison uses `origin/<branch>` when that exists, and the local branch otherwise.
+3. `git diff -U0 <merge point> -- <file>` gives the changed hunks of the file on disk. `code-reader-diff-parse` returns the new line numbers that were added, and the removed lines above each new line.
+4. Each added line gets an overlay with the `diff-added` face. Each group of removed lines gets an empty overlay whose `before-string` is in `diff-removed`. The buffer text does not change, so line numbers and jump links stay the same.
+5. A second press removes the overlays. A file that git does not track, or a file with no change, gets a message and no marks.
+
 ## 9. Scroll and cursor sync
 
 | Rule | Trigger | Effect | Guard |
@@ -354,7 +362,7 @@ In a split, zoom and pan in the picture also move the explanation's point to the
 
 - **Python** (401 tests): unit tests for parsing, validation, the Org round trip, the cache, diagrams and the CLI's argv (including `--add-dir`); the Changed files list, with real git repositories in temporary folders (the main branch, uncommitted edits, a folder inside a repository, the remote's default branch, no main branch); the pipeline for the list (added by `D`, kept by `D` and `g`, worked out again by `s` without a model call, left out with a warning outside git); pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. Sibling folders: the CLI argv gets `--add-dir` with the project's folder, a link into a sibling project holds while one elsewhere does not, and a project in the home folder reads nothing extra. Pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. The diagram pipeline tests cover storage, naming, the three-diagram limit, deletion, refresh, regeneration, clearing, and rollback when an answer cannot be stored.
   `python3 -m unittest discover -s tests -t . -p 'test_*.py'`
-- **ERT** (243 tests, batch; without evil on the load path five are skipped, and with it one is skipped; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
+- **ERT** (253 tests, batch; without evil on the load path six are skipped, and with it one is skipped; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
   `emacs -Q --batch -L doom/code-reader -L tests/elisp -l tests/elisp/code-reader-test.el -f ert-run-tests-batch-and-exit`
 - **Real CLI** (manual, not in CI): a 77-line file took 23 s and about 1.8 cents. A follow-up question took about 8 s.
 
@@ -392,6 +400,9 @@ In a split, zoom and pan in the picture also move the explanation's point to the
 | 26 | The export needs `gh` on Emacs's PATH and a commit that is in a pull request | Without them, the reader is asked for the number, and nothing is looked up | By design. `code-reader-diagram-gh-program` sets the program |
 | 27 | The `#name;` rule: a literal `#word;` in a label is read as a named entity | An unknown name draws as `&word;` | Accepted. The prompts ask for a comma or "and" in place of a semicolon |
 | 28 | The split halves the pane's height | On a small screen, the picture and its key table may be too short. The key table is dropped when it does not fit | Not checked on a small screen. §14, item 17 |
+| 29 | `D` finds the main branch by git: origin/HEAD, then a local main or master | A clone without origin/HEAD compares with the wrong branch, such as main where the team uses staging | Set `code-reader-diff-base`. The Changed files list uses the same rule (§15) |
+| 30 | The marks are made when `D` is pressed, and then follow the file on disk | After a later save or edit, the marks are stale until `D` is pressed twice. The buffer text is never changed | Press `D` twice to refresh. Unsaved edits are refused |
+| 31 | The colours and the removed-line placement were tested in batch Emacs only | The look in a window, with the colours of the theme, is not checked | Check §14, item 24 |
 
 ## 14. Manual review checklist (GUI)
 
@@ -418,6 +429,7 @@ In a split, zoom and pan in the picture also move the explanation's point to the
 21. `c` on a diagram listed under Changed files: the picture is drawn again, the old file is kept as `<name>.previous.mmd`, and the question appears under the diagram's node.
 22. `x` on a flowchart: paste the clipboard into a PR description on GitHub. The click links should open the file diffs of that pull request, and the diagram should draw as it does in Emacs.
 23. In an empty question box, press backspace twice. The first shows "Beginning of buffer", and the second closes the box.
+24. `D` in the picture: the file in the window to the left shows the changes against the main branch. Try a file that a diagram link opened, too. Added lines have the diff background, and removed lines appear in red above where they were. For a repository whose main branch is `staging`, the comparison is with `staging`. Press `D` again to remove the marks. On a file with unsaved edits, `D` asks you to save first.
 
 ## 15. Decisions
 
@@ -450,6 +462,9 @@ In a split, zoom and pan in the picture also move the explanation's point to the
 | The GitHub export copies only the stored links, with no Claude call | It is quick and repeatable, and it copies links the reader has already checked | Ask Claude at export time (a cost each time, and the links can change between runs) |
 | Links to files come from the prompt, and the validator is unchanged | The existing check (the symbol is on the named line) still holds. A file-only link needs a validator change and new tests, so it stays limited to the Changed files list | Allow file-only links everywhere now (not done for this change) |
 | The pull request is found from the commit with `gh api` | The commit is already known from the diagram's folder or `HEAD`, and the pull request is one lookup | Ask for the number every time (more typing) |
+| `D` marks the source buffer with overlays, rather than showing a generated diff | The buffer stays the file, so line numbers, jump links and the explanation sync keep working. Turning the marks off removes the overlays | Replace the left buffer with a unified diff, as on GitHub. The sync and jump code would then need a second buffer, and the file would not be shown while the diff is |
+| The changes compare the file on disk with the merge point of the main branch and HEAD | The marks need the line numbers of the file on screen, so uncommitted edits must count, and the colours then match what is shown | Committed changes only, as in the pull request. The colours would be off for any uncommitted edit |
+| The main branch is found by the engine's rule, and the remote-tracking branch is compared | Both places agree on the branch, and a stale local branch is not used | Ask for the branch each time (more typing) |
 
 ## 16. Questions for reviewers
 
@@ -507,8 +522,8 @@ only writer; the picture is drawn once per source.
 
 **Clicks.** A click on a part opens its code (§8.9). The engine checks each code link before it is written (§18 flow): the file must be in the project, the element must be in the Mermaid source, and the symbol must be on the line. A link that fails is dropped, and the rest of the diagram keeps its links. Cross-file jumps open the other file in the left window, and the explanation stays for the diagram's own file.
 
-**Status.** The Python tests (401) pass. The ERT tests (243) pass: with evil on the load path one
-is skipped, and without it five are (§12). The real `mmdc` has been run on this Mac for the
+**Status.** The Python tests (401) pass. The ERT tests (253) pass: with evil on the load path one
+is skipped, and without it six are (§12). The real `mmdc` has been run on this Mac for the
 escape fix and the export check, but the render step inside Emacs is still covered only by the
 fake CLI. Items 10 and 11 of §14 are the checks for `v`, and the look of the picture on screen
 is not tested.

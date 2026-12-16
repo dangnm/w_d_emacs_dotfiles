@@ -20,6 +20,7 @@
 ;;   code-reader-guide.el       key guide shown under the explanation pane
 ;;   code-reader-chat.el        question box under the explanation, follow-up answers
 ;;   code-reader-commands.el    interactive commands
+;;   code-reader-diff.el        marks the changes against the main branch (D in the diagram view)
 ;;
 ;; Key bindings are not defined here.  Bind the commands in your own
 ;; configuration.  The explanation buffer's own keymap uses RET, mouse-1, g, c,
@@ -146,6 +147,7 @@ key that may be exhausted."
 (require 'code-reader-guide)
 (require 'code-reader-chat)
 (require 'code-reader-commands)
+(require 'code-reader-diff)
 (require 'code-reader-diagram)
 
 (provide 'code-reader)
