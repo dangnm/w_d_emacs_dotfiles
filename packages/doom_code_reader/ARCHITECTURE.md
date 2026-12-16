@@ -1,7 +1,9 @@
 # Architecture: Org-mode Code Reader
 
 Design for [PR #2](https://github.com/dangnm/w_d_emacs_dotfiles/pull/2), `doom_code_reader_org_mode` into `main`.
-It describes the code committed as `342138f`, which matches the working tree.
+It was first written for the code committed as `342138f`. The diagram work since then is on branch
+`code-reader-diagram-split`, [PR #15](https://github.com/dangnm/w_d_emacs_dotfiles/pull/15). It is described in
+§8.13 to §8.15, §18 and §19, and drawn in the component diagram in §3.
 
 This is not the user manual (see [README.md](README.md)) or the wire contract (see [PROTOCOL.md](PROTOCOL.md)).
 It explains how the parts fit, why they are split this way, and what a reviewer should check.
@@ -38,24 +40,52 @@ Size: 26 files, about 3,600 lines added and about 400 removed. Tests: 123 Python
 
 ## 3. System overview
 
-```
- Emacs (doom/code-reader/*.el)                       Python engine (engine/)
- +------------------------------------+  UNIX socket  +---------------------------------------+
- | layout, org-mode explanation pane  |<--- NDJSON -->| server.py -> requests.py (registry)   |
- | question box, key table, sync      |               |   -> orchestrator.py                  |
- | transport (start, connect, retry)  |               |        models/  request, response    |
- | cache reader: saved explanation    |               |        context/ numbered snapshot    |
- +-----------------+------------------+               |        prompts/ templates            |
-                   | reads, no engine                |        claude/  cli, stream, session |
-                   v                                 |        org.py   document format      |
- ~/.cache/doom-code-reader/cache/  <---- writes ------|        cache.py ExplanationCache     |
-                                                     +-----------------+---------------------+
-                                                                       | claude -p (read-only)
-                                                                       v
-                                                                 Claude Code CLI
+```mermaid
+flowchart LR
+  subgraph EMACS["Emacs front end (doom/code-reader)"]
+    UI["code-reader-ui.el<br/>explanation pane (Org)"]
+    DIA["code-reader-diagram.el<br/>picture, split, keys a c x"]
+    CHAT["code-reader-chat.el<br/>question box"]
+    GUIDE["code-reader-guide.el<br/>key table"]
+    SESS["code-reader-session.el<br/>requests and events"]
+    TR["code-reader-transport.el<br/>NDJSON over UNIX socket"]
+  end
+  subgraph ENGINE["Python engine (engine/)"]
+    SRV["server.py and requests.py"]
+    ORC["orchestrator.py<br/>task pipelines"]
+    DG["diagrams.py<br/>checks, escapes, code links"]
+    CS["changed_store.py<br/>Changed files store"]
+    ORG["org.py<br/>document format"]
+    CACHE["cache.py<br/>folders, .org and .mmd files"]
+    PR["prompts/<br/>templates"]
+    CLI["claude/cli.py"]
+  end
+  FS[("Cache folder<br/>.org and .mmd files")]
+  RF[("Render folder<br/>PNG and SVG")]
+  CC["Claude Code CLI<br/>read-only tools"]
+  MMDC["mmdc<br/>renders Mermaid"]
+  GH["gh and git<br/>export only"]
+
+  UI --> SESS
+  CHAT --> SESS
+  DIA --> CHAT
+  DIA --> GUIDE
+  DIA --> SESS
+  SESS --> TR --> SRV --> ORC
+  ORC --> DG
+  ORC --> CS
+  ORC --> ORG
+  ORC --> PR
+  ORC --> CLI --> CC
+  ORC --> CACHE --> FS
+  DIA --> MMDC --> RF
+  DIA --> GH
+  UI -. "reads a saved explanation" .-> FS
 ```
 
-The cache directory is the shared state. Emacs may read it without the engine. Only the engine writes it.
+The cache folder is the shared state. Emacs reads it without the engine, and writes only the
+render folder. The engine is the only writer of explanation files (`.org`) and diagram files
+(`.mmd`). Claude is started through the CLI, with read-only tools only.
 
 ## 4. Components
 
@@ -77,15 +107,16 @@ on steps, tool calls and tokens.
 | `models/request.py` | Validates every `explain` message: task, project root, file under the project (after `realpath`), target range, explanation key (64 hex, since it becomes a file name), size limits. |
 | `models/response.py`, `schema.py` | Normalises Claude's structured output. Line numbers are checked against the snapshot, and text is capped. Holds the JSON schemas. |
 | `context/collector.py` | Builds the numbered snapshot sent to Claude. `explain_file` sends the whole file (up to 300 000 characters). Other tasks send a window around the target. |
-| `prompts/` | `base_system.md` (read-only charter, output language, Org formatting rule) and one template per task. The prompt fingerprint is part of the cache key. |
+| `prompts/` | `base_system.md` (read-only charter, output language, Org formatting rule) and one template per task. The prompt fingerprint is part of the cache key. The `follow_up`, `follow_up_line` and `modify_diagram` templates ask Claude to search the project for each element that names a file, class, function or service, and to link it (§19). `changed_question` has no such rule. |
 | `claude/cli.py` | Finds the `claude` binary, checks required flags, builds argv (read-only tools, `--restricted`, `dontAsk`, budget cap, `--effort low`, session flags). No shell. |
 | `claude/stream_parser.py` | Reads `stream-json` output. Counts progress and extracts the result. |
 | `claude/session.py` | `SessionStore`: one Claude session per (project root, explanation language), in `sessions.json`. Resumed with `--resume`. |
 | `org.py` | The document format. `render()` is the only writer, `parse()` the only reader. Body text is indented, so model text cannot start a heading. |
 | `cache.py` | `ExplanationCache`: folder layout, `locate()` by key prefix then full-key check, atomic `put()`, `count()`, `clear()`. Also writes and removes diagram files beside the documents. |
-| `diagrams.py` | Mermaid diagrams in answers (§18): checks the source, makes the file name, writes the Org link line, checks the code links against the element names, writes the `%% jump` lines. Claude returns the source; the engine stores it. |
+| `diagrams.py` | Mermaid diagrams in answers (§18): checks the source, makes the file name, writes the Org link line, checks the code links against the element names, writes the `%% jump` lines. Escapes a `;` that ends a statement as `#59;`, keeps named entities such as `#quot;`, and repairs `#name#59;` left by an earlier escape (§19). Claude returns the source; the engine stores it. |
 | `changed_files.py` | The Changed files list: the main branch's name, and the files the current branch changed since it left it (`git diff --diff-filter=d main...HEAD`, run in the project folder). Git makes it, not Claude. |
-| `orchestrator.py` | Pipeline for `explain`, `follow_up`, `explain_section`, `delete_question`, and `changed_files`. Carries questions and the changed files over on full regeneration. Builds result messages. |
+| `changed_store.py` | The store of the Changed files list for one commit: its answers and the diagram questions under them. Each explanation of that commit reads it, so a question asked in one shows in the others. |
+| `orchestrator.py` | Pipeline for `explain`, `follow_up`, `explain_section`, `delete_question`, `changed_files`, `changed_question` and `delete_changed_answer`, and for the diagram tasks `modify_diagram` (`c`), `diagram_question` (`a`) and `delete_diagram_question` (`d`). Carries questions and the changed files over on full regeneration. Builds result messages. |
 
 ### 4.2 Emacs frontend (`doom/code-reader/`)
 
@@ -98,10 +129,10 @@ on steps, tool calls and tokens.
 | `code-reader-ui.el` | Two-window layout. Explanation mode, derived from `org-mode`. Keymap, including evil motion state. Renders the document, restores folds and cursor anchors, indexes sections. |
 | `code-reader-sync.el` | Scroll and cursor sync rules A to E, with idle-timer debounce and recursion guards (§9). |
 | `code-reader-highlight.el` | Fringe bars and range marks. Pure section-lookup functions, unit-testable without buffers. |
-| `code-reader-chat.el` | Question box in the bottom panel. Sends `follow_up`. |
-| `code-reader-guide.el` | Key table in the bottom panel, and the rules for entering and leaving the explanation pane. |
+| `code-reader-chat.el` | Question box in the bottom panel. Sends `follow_up`. The same box, with the diagram as its subject, shows in a picture's key strip for `c` and `a`. Two backspaces in an empty box close it (`code-reader-chat-backspace`). |
+| `code-reader-guide.el` | Key table in the bottom panel, and the rules for entering and leaving the explanation pane. The table hides on the next command (`code-reader-guide--post-command`). |
 | `code-reader-commands.el` | Interactive commands: open, explain, refresh (confirms), refresh section, delete question (confirms), copy cache path, clear cache (confirms), toggle, close, status, shutdown. |
-| `code-reader-diagram.el` | Shows the diagram that an answer links to (`v`). Renders the file with `mmdc` in a process into the render folder, shows the picture in the explanation window, and restores the explanation on `q` (§18). Reads the `%% jump` links, builds the click map from the SVG render, and opens the linked file on a click (§8.9). |
+| `code-reader-diagram.el` | Shows the diagram that an answer links to (`v`), in the explanation's window or, with `m`, in a split under the explanation (§8.14, §19). Renders the file with `mmdc` in a process into the render folder, and restores the explanation on `q` (§18). Reads the `%% jump` links, builds the click map from the SVG render, and opens the linked file on a click (§8.9). In the picture, `c` and `a` ask about it (§8.11, §8.12), and `x` copies it for GitHub (§8.15). `d` on a question under its node, in the explanation, deletes that question (§8.13). |
 
 ## 5. The explanation document
 
@@ -182,6 +213,11 @@ Explanation tasks go through `explain`:
 | `follow_up_line` | Yes | Adds a question under one line's detail item | Yes | `answer`, `line`, `document`, `sections` |
 | `explain_section` | Yes | Replaces the section text and removes its questions | Yes | `explanation`, `document`, `sections` |
 | `delete_question` | **No** | Removes one question | Yes | `document`, `sections`, `cache_path` |
+| `modify_diagram` (`c`) | Yes | Rewrites one diagram file, keeping the old one as `<name>.previous.mmd`, and adds a question under the diagram's node | Yes | `answer`, `document`, `sections`, `diagrams` |
+| `diagram_question` (`a`) | Yes | Adds a text question under the diagram's node. The diagram file is not changed | Yes | `document`, `sections` |
+| `delete_diagram_question` (`d`) | **No** | Removes one question under the diagram's node | Yes | `document`, `sections`, `cache_path` |
+
+The wire format of each task is in [PROTOCOL.md](PROTOCOL.md).
 
 Other messages: `ping`/`pong`, `cancel`/`cancel_ack`, `reset_session`, `clear_cache`, `status`, `shutdown`/`bye`, `progress`, `cancelled`, `error`.
 
@@ -257,6 +293,21 @@ Under evil, the diagram opens in motion state, where `a` is bound to the ask. In
 3. Digits 0 to 9 call `code-reader-diagram-type-digit`, which adds the digit to `code-reader-diagram--typed`. A link opens at once when no longer number starts with what is typed. Otherwise the typed digits wait for the next digit or RET. `RET` calls `code-reader-diagram-open-typed`, and `DEL` calls `code-reader-diagram-delete-digit`. The header shows the digits typed.
 4. The number opens through the same `code-reader-diagram--jump` as a click.
 
+**8.13 Delete a question under a diagram (`d` in the explanation)**
+1. Point must be on the `****` question under a `*** Diagram:` node, or in its text. `code-reader-session-delete-diagram-question` asks first (`y-or-n-p`), showing the question.
+2. `delete_diagram_question` removes it with no Claude call. A question under the Changed files list is removed from that list's store first, and then from the explanation. The diagram file stays, because the node still shows it.
+
+**8.14 Split the diagram with the explanation (`m` in the picture)**
+1. `code-reader-diagram-toggle-split` in a full picture calls `code-reader-diagram--split`. The explanation window is split in half: the explanation goes on top, at its place, and the picture with its key table goes below. The picture keeps the focus.
+2. The split is read from the windows on screen. No variable holds it, so a redraw cannot leave it out of step.
+3. In the full explanation `m` does nothing. The other `m` transitions are in §19.
+
+**8.15 Copy the diagram for GitHub (`x` in the picture)**
+1. `code-reader-diagram-export-github` finds the commit: the one in the diagram's folder when the file is under `commits/<sha>/`, otherwise `HEAD`. It reads the GitHub repository from `origin`.
+2. `gh api repos/OWNER/REPO/commits/SHA/pulls` names the pull request, preferring an open one. If the commit is in none, or `gh` fails, the reader is asked for the number.
+3. The Mermaid source goes to the kill ring and the clipboard, in a `mermaid` block. A flowchart also gets a `click` line for each element that is a node name and has a code link. The line points at `pull/N/changes#diff-` followed by the SHA-256 of the file's path. Sequence diagrams get no click lines, because Mermaid rejects them there.
+4. Only the links stored in the diagram are used. No Claude call is made, and no file changes. The only data sent to GitHub is the owner, the repository and the commit.
+
 ## 9. Scroll and cursor sync
 
 | Rule | Trigger | Effect | Guard |
@@ -272,6 +323,8 @@ A detail line is one `  - N` entry of a section's `** Detail explanation`, with 
 Also: entering the explanation from the source with a key puts the cursor on the highlighted section's heading, or on the highlighted detail line. If that place is out of view, the pane scrolls to it first. The key table is shown after the cursor is placed, so the next command does not hide it.
 
 Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-target` and `sync-detail-line` (the section and detail line last placed), and the recorded start and size of the pane after every programmatic change. Scroll events are debounced with idle timers.
+
+In a split, zoom and pan in the picture also move the explanation's point to the answer of the last question about that picture (`code-reader-diagram--show-last-answer`). The last question is the one with the latest `:CREATED:`, whether it hangs under the diagram's node or under the Changed files list. The focus stays on the picture. In the full picture the explanation does not move.
 
 ## 10. State, concurrency and redraws
 
@@ -295,16 +348,17 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 - The engine has no network port. It listens on a UNIX socket in the state directory.
 - Explanation files hold model output and text from the source. They are ordinary files in the user's cache directory.
 - Diagram files are Mermaid text that the engine writes from the model's answer. Claude has no write tools. The client runs `mmdc` with an argument array and no shell, and writes the picture only into the render folder.
+- The GitHub export (§8.15) runs `gh api` with the user's own `gh` login, and `git` for the commit and `origin`. Each call is a read, and the only data it sends is the owner, the repository and the commit. The diagram text goes to the clipboard and nowhere else.
 
 ## 12. Testing
 
-- **Python** (237 tests): unit tests for parsing, validation, the Org round trip, the cache, diagrams and the CLI's argv (including `--add-dir`); the Changed files list, with real git repositories in temporary folders (the main branch, uncommitted edits, a folder inside a repository, the remote's default branch, no main branch); the pipeline for the list (added by `D`, kept by `D` and `g`, worked out again by `s` without a model call, left out with a warning outside git); pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. Sibling folders: the CLI argv gets `--add-dir` with the project's folder, a link into a sibling project holds while one elsewhere does not, and a project in the home folder reads nothing extra. Pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. The diagram pipeline tests cover storage, naming, the three-diagram limit, deletion, refresh, regeneration, clearing, and rollback when an answer cannot be stored.
+- **Python** (401 tests): unit tests for parsing, validation, the Org round trip, the cache, diagrams and the CLI's argv (including `--add-dir`); the Changed files list, with real git repositories in temporary folders (the main branch, uncommitted edits, a folder inside a repository, the remote's default branch, no main branch); the pipeline for the list (added by `D`, kept by `D` and `g`, worked out again by `s` without a model call, left out with a warning outside git); pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. Sibling folders: the CLI argv gets `--add-dir` with the project's folder, a link into a sibling project holds while one elsewhere does not, and a project in the home folder reads nothing extra. Pipeline tests for the orchestrator (fake CLI), cancellation and supersede, the socket server, and a subprocess engine. The diagram pipeline tests cover storage, naming, the three-diagram limit, deletion, refresh, regeneration, clearing, and rollback when an answer cannot be stored.
   `python3 -m unittest discover -s tests -t . -p 'test_*.py'`
-- **ERT** (163 tests, batch; two are skipped unless evil is on the load path: the evil-snipe test and the `a` test in §8.11; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
+- **ERT** (243 tests, batch; without evil on the load path five are skipped, and with it one is skipped; the diagram tests use a fake `mmdc` script and a one-pixel PNG): sync, highlight, detail-line and fold logic; the question box; the key table; saved-explanation lookup; deletion and confirmations; and an end-to-end test through the real engine with the fake CLI. The end-to-end test also checks that Emacs finds the file the engine wrote.
   `emacs -Q --batch -L doom/code-reader -L tests/elisp -l tests/elisp/code-reader-test.el -f ert-run-tests-batch-and-exit`
 - **Real CLI** (manual, not in CI): a 77-line file took 23 s and about 1.8 cents. A follow-up question took about 8 s.
 
-**Gaps.** Batch Emacs has no layout, so it cannot check what is on screen. `pos-visible-in-window-p` reads the last redisplay, so the code counts lines with `vertical-motion` instead, and the tests state their premises with the same helper. Not covered: GUI rendering, fringe bars, evil keys other than `a` (§8.11), the author's Doom configuration, several Emacs instances on one state directory, and Org versions other than 9.6.15. Diagrams: no test runs the real `mmdc`, and no test looks at the picture on screen (see §18).
+**Gaps.** Batch Emacs has no layout, so it cannot check what is on screen. `pos-visible-in-window-p` reads the last redisplay, so the code counts lines with `vertical-motion` instead, and the tests state their premises with the same helper. Not covered: GUI rendering, fringe bars, evil keys other than `a` (§8.11), the author's Doom configuration, several Emacs instances on one state directory, and Org versions other than 9.6.15. Diagrams: no test runs the real `mmdc` from Emacs, and no test looks at the picture on screen (see §18). The GitHub export is tested with a fake `gh`, so no test calls GitHub. The split is tested with real windows in batch Emacs, but its look on a small screen is not tested (§19).
 
 ## 13. Risks and limitations
 
@@ -323,7 +377,7 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 | 11 | Mermaid syntax errors | A diagram that Mermaid cannot draw shows the CLI's message in the pane | The engine checks only the diagram type. `e` opens the source to fix it, and a changed source is drawn again |
 | 12 | `mmdc` is an extra install (Node.js 18.19+, Puppeteer, about 500 MB of Chromium) | Diagrams do not render without it | Optional. Text answers do not need it, and the pane names what is missing |
 | 13 | A render takes seconds, and the first one starts Chromium | The reader waits for the picture | The render is a process, so Emacs keeps running. Each picture is kept by its source hash |
-| 14 | The real `mmdc` has not been run on the author's Mac for this feature | The render path is tested with a fake CLI only | Before relying on it: render one diagram with the real CLI and open it with `v` (§14, items 10 and 11) |
+| 14 | The render path has not been run from Emacs with the real `mmdc` | The render path is tested with a fake CLI only | `mmdc` has been run on this Mac for the escape fix and the export check, but not through `v`. Before relying on it: render one diagram with the real CLI and open it with `v` (§14, items 10 and 11) |
 | 15 | A zoomed picture is soft until its sharper render is ready, and each render starts Chromium | The first zoom-in can look blurry for a few seconds | The old picture stays on screen until the new one is ready. Scale is capped by `code-reader-diagram-max-pixels` |
 | 16 | The click positions were read from the installed Mermaid 11.17.2 source (class names `actor`, `messageLine0`, `messageText`, the `flowchart-<id>-<n>` ids), not from a rendered SVG | Clicks may miss, or hit the wrong part, if the real output differs | Check §14 item 12 on the Mac, with the real `mmdc`, before relying on clicks |
 | 17 | The SVG is parsed with libxml, and HTML labels can hold other constructs than `<br>` and `&nbsp;` | A diagram whose SVG does not parse has no clicks | The message shows the parse error. Only `<br>`, `<hr>`, `<wbr>` and `&nbsp;` are made XML so far |
@@ -332,6 +386,12 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 | 20 | `complete_links` rewrites the Mermaid source (it adds `[n]` to arrows and removes numbers that link nothing) | A rewritten label could draw differently from what Claude wrote | The rewrite is tested on the text only. Check §14 item 16 on the Mac |
 | 21 | A change is made by Claude to a diagram that is already drawn, and the engine rewrites the file in place | A bad change replaces a good diagram | The old version is kept as `<name>.previous.mmd`. A change that gives no valid diagram leaves the file alone |
 | 22 | The question box in a diagram view shares the key table's window, so the keys are not shown while a change is asked | The reader cannot see the keys while typing | The keys come back when the answer arrives, or when `q` closes the diagram |
+| 23 | The Changed-files question prompt (`changed_question.md`) has no link-mapping rule | Diagrams answered from the Changed files list link fewer elements than the others | Open. Its links are also limited to the changed files (`_listed_file_links`), by design. §16, question 6 |
+| 24 | The link-mapping rule has not been checked with a live model run | The number of new links, the time and the cost are unknown | Open. Needs one live run on a real file, for example the `control.go` explanation, before and after |
+| 25 | The GitHub click links are checked only with `mmdc`, which accepts them | GitHub may draw or route them differently | Open. Paste a copied block into a PR description and check the links (§14, item 22) |
+| 26 | The export needs `gh` on Emacs's PATH and a commit that is in a pull request | Without them, the reader is asked for the number, and nothing is looked up | By design. `code-reader-diagram-gh-program` sets the program |
+| 27 | The `#name;` rule: a literal `#word;` in a label is read as a named entity | An unknown name draws as `&word;` | Accepted. The prompts ask for a comma or "and" in place of a semicolon |
+| 28 | The split halves the pane's height | On a small screen, the picture and its key table may be too short. The key table is dropped when it does not fit | Not checked on a small screen. §14, item 17 |
 
 ## 14. Manual review checklist (GUI)
 
@@ -351,6 +411,13 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 14. Ask for a sequence diagram of a function: each linked part shows `[n]` in its label on the picture. Type a number and RET, or type a single digit that no longer number starts with: the code opens, and the line is flashed.
 15. Press `a` in a diagram and ask for a change, for example "add a retry from Caller to Service". The box says which diagram it changes; the diagram is drawn again with the new path, its new part has a number, and the explanation gets the question under its section. `q` goes back to the explanation, and the file `<name>.previous.mmd` holds the old version.
 16. Ask for the submit flow of `UkPayRunAutomatedPaymentsController`: the `CheckoutUrl` return arrow opens the line that calls `SubmitAsync` and shows `[4]`, as `SubmitAsync` does. An arrow the answer gave no line of its own opens the class line and says "approximate".
+17. `m` in a picture: the explanation goes above, at its place, and the picture with its key table goes below. `m` in the picture half shows the picture alone, and `m` in the explanation half shows the explanation alone and closes the picture. `q` in the picture half closes the picture. On a small or tablet screen, check that the half-height pane is still usable and that nothing overlaps.
+18. In the split, `v` on another diagram link draws it below, and the explanation stays above. The key guide shows only in the bottom pane, and it hides on the next key typed in either pane.
+19. In the split, zoom with `+` or `-`, or pan with `h`, `j`, `k` or `l`: the explanation moves to the answer of the last question about that picture, and the focus stays on the picture.
+20. `a` in a picture asks a text question. The answer appears under the diagram's `*** Diagram:` node in the explanation, and the diagram file does not change. `d` on that question, in the explanation, asks first, removes the question, and leaves the `.mmd` file.
+21. `c` on a diagram listed under Changed files: the picture is drawn again, the old file is kept as `<name>.previous.mmd`, and the question appears under the diagram's node.
+22. `x` on a flowchart: paste the clipboard into a PR description on GitHub. The click links should open the file diffs of that pull request, and the diagram should draw as it does in Emacs.
+23. In an empty question box, press backspace twice. The first shows "Beginning of buffer", and the second closes the box.
 
 ## 15. Decisions
 
@@ -375,6 +442,14 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 | Every arrow into code gets a link, and one without its own line is linked to its target class's line, marked approximate | A rule the reader can rely on: every arrow points somewhere, and the approximate ones say so | Leaving unlinked arrows without a target (the reader gets nothing); pointing them at the top of the file (line 1 is usings, not the class) |
 | One number per code location, shared by the arrows that land on it | The return arrow `CheckoutUrl` and the call `SubmitAsync` both open line 121, so both show `[4]` | One number per link (the same line would get several numbers) |
 | A cross-file jump opens the file in the left window, and the explanation stays for the diagram's file | The explanation and its sync are per file. A second explanation would be a bigger change | A new explanation view for each file the diagram touches |
+| `m` splits the picture's window with the explanation, and the split is read from the windows on screen | Nothing stores the layout, so a redraw or a closed window cannot leave a stale state behind | A stored layout state (one more thing to restore after each redraw) |
+| Diagram questions sit under a `*** Diagram:` node, and each question is a `****` heading | The questions fold with their picture, and the heading says which picture a question is about | Indented text under the link line (it has no heading to fold with, and the questions would not sit under the picture) |
+| `a` answers in text only (`diagram_question`), and `c` rewrites the file (`modify_diagram`) | A question must not change the picture. Two tasks with two prompts keep each rule simple | One task with a mode flag (the prompt would have to switch its rules) |
+| A `;` is escaped as `#59;`, but `#name;` entities and colours such as `#fff;` are kept | Mermaid reads `#quot;` as a quote and `#fff;` as a colour. Escaping every `;` broke both | Escape every `;` (the earlier rule, which broke `#quot;` and colours) |
+| Changed-files diagram questions are stored in the list's store, shared by the explanations of one commit | A question about a changed file should show in each explanation of that commit | Keep the question only in the explanation that asked it (the others would not show it) |
+| The GitHub export copies only the stored links, with no Claude call | It is quick and repeatable, and it copies links the reader has already checked | Ask Claude at export time (a cost each time, and the links can change between runs) |
+| Links to files come from the prompt, and the validator is unchanged | The existing check (the symbol is on the named line) still holds. A file-only link needs a validator change and new tests, so it stays limited to the Changed files list | Allow file-only links everywhere now (not done for this change) |
+| The pull request is found from the commit with `gh api` | The commit is already known from the diagram's folder or `HEAD`, and the pull request is one lookup | Ask for the number every time (more typing) |
 
 ## 16. Questions for reviewers
 
@@ -383,6 +458,8 @@ Guards: `code-reader-sync--syncing` (set while code moves a window), `sync-targe
 3. Are the keys `g`, `r`, `a`, `c`, `d`, `p`, `t`, `q`, `TAB` and `S-TAB` free in your Doom setup, and do they fit with evil motion state?
 4. Should `r` (section refresh) ask for confirmation too? It currently does not, since it changes one section.
 5. Should the summary stay open by default?
+6. Should the Changed-files question prompt (`changed_question.md`) get the same link-mapping rule as the other prompts, as a separate change (§13, item 23)?
+7. Is a half-height split usable on a small screen, or should the key table be left out of the split by default (§13, item 28)?
 
 ## 17. Suggested PR description
 
@@ -430,7 +507,83 @@ only writer; the picture is drawn once per source.
 
 **Clicks.** A click on a part opens its code (§8.9). The engine checks each code link before it is written (§18 flow): the file must be in the project, the element must be in the Mermaid source, and the symbol must be on the line. A link that fails is dropped, and the rest of the diagram keeps its links. Cross-file jumps open the other file in the left window, and the explanation stays for the diagram's own file.
 
-**Status.** The Python tests (237) pass. The ERT tests pass with evil on the load path (162 passing, one skipped for evil-snipe); without evil, 161 pass and two are skipped. The
-real `mmdc` has not been run for this feature yet, so the render step is covered only by the
-fake CLI. Items 10 and 11 of §14 are the checks on the author's Mac, and the look of the
-picture on screen is not tested.
+**Status.** The Python tests (401) pass. The ERT tests (243) pass: with evil on the load path one
+is skipped, and without it five are (§12). The real `mmdc` has been run on this Mac for the
+escape fix and the export check, but the render step inside Emacs is still covered only by the
+fake CLI. Items 10 and 11 of §14 are the checks for `v`, and the look of the picture on screen
+is not tested.
+
+## 19. Diagram view: layout, questions, changes and export
+
+The diagram view (§8.8 to §8.15) has three layouts. The picture can be shown alone, or split
+with the explanation, or the explanation can be shown alone. The diagram below shows how `v`,
+`m` and `q` move between them. A split is the picture's window with the explanation above it.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Explanation
+  Explanation --> Picture: v on a diagram link
+  Picture --> Split: m
+  Split --> Split: v on another diagram link
+  Split --> Picture: m in the picture half
+  Split --> Explanation: m in the explanation half
+  Split --> Explanation: q in the picture half
+  Picture --> Explanation: q
+```
+
+- In the full explanation, `m` does nothing, because no picture is on screen.
+- The key guide of the explanation and the picture's own key table are cleared by the next key typed in Code Reader (`code-reader-guide--post-command`, `code-reader-diagram--pre-command`). In a split the guide shows only in the bottom pane.
+- In a split, zoom and pan move the explanation to the last answer about the picture (§9).
+
+Asking (`a`) and changing (`c`) use the same question box, shown in the picture's key strip. They
+are separate tasks, so a question never changes the picture. Deleting (`d`) is in the explanation.
+
+```mermaid
+sequenceDiagram
+  actor R as Reader
+  participant P as Picture and question box
+  participant E as Explanation
+  participant T as Engine
+  participant C as Claude CLI
+  participant F as Cache folder
+
+  R->>P: c or a on the picture
+  P->>P: question box in the key strip
+  R->>P: type the question and RET
+  P->>T: modify_diagram (c) or diagram_question (a)
+  T->>F: read the diagram file and the explanation
+  T->>C: question, diagram source and code links (read-only)
+  C-->>T: text answer, and a diagram for c
+  opt c, when the answer gives one valid diagram
+    T->>F: keep the old file as name.previous.mmd and write the new one
+  end
+  T->>F: nest the question under the diagram's node
+  T-->>P: result with the document
+  P->>P: draw the picture again and restore the keys
+  R->>E: d on a question under the node
+  E->>T: delete_diagram_question, no Claude call
+  T->>F: remove the question and keep the diagram file
+```
+
+**Escaping labels.** Mermaid ends a statement at a bare `;`, so the engine (`escape_statement_ends`
+in `diagrams.py`) writes such a `;` as `#59;`. A named entity such as `#quot;`, and a colour such
+as `#fff;`, keep their `;`. A stored `#name#59;`, from an earlier escape, is repaired to `#name;`.
+The Emacs loader (`code-reader-diagram--mermaid-text`) applies the same rule when it draws, so
+a file on disk does not change. One cost: a literal `#word;` in a label is read as an entity, so
+an unknown name draws as `&word;`.
+
+**Mapping elements to project files.** The `follow_up`, `follow_up_line` and `modify_diagram`
+prompts ask Claude to search the project with Glob and Grep for each element that names a file,
+class, function, module, configuration block or service, and to Read the file to confirm the
+line. A whole-file element gets the line of the file's main definition and an identifier written
+on that line, and it is labelled with the file name, such as `A["[3] rules.go"]`. An element the
+project does not define gets no link. Each place a link opens has one number, and elements that
+open the same file and line share it.
+
+The validator is unchanged. `_link_holds` still requires the symbol to be on the line it names,
+and only the Changed-files flow (`file_links=True`) accepts a file-only link. The
+`changed_question` prompt has no such rule (§13, item 23).
+
+**Export.** `x` copies the stored diagram to the clipboard, with pull-request links for its
+flowchart elements (§8.15). It uses only the links the model already gave. It does not ask the
+model for more.
