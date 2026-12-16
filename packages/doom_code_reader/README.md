@@ -235,6 +235,10 @@ which is the section that holds the source point. Type a question and press
 section, `** Question: ...`, and the section opens to show it. The answer stays
 folded until you press `TAB` on the question.
 
+To close an empty question box without sending, press `DEL` (backspace) twice. The first press
+says "Beginning of buffer"; the second closes the box. The same works for the boxes in the diagram
+view.
+
 **Asking about a line.** When the highlighted line has a detail entry (the source
 point is on it, or you pointed at it in the explanation), `a` asks about that line
 instead. The header then says `About line 19 of lines 1–60`. The answer appears under
@@ -281,7 +285,7 @@ with a main branch, the list is left out and the warnings say why.
 about the whole change, not about one file. The answer goes under the list, in a `Diagrams`
 heading: each diagram the agent draws gets its own heading, and `v` on its link line shows it. The boxes for changed files are numbered, so typing a
 number opens that file, and each box shows only its file name.
-Adding a diagram folds every file of the list again, so the diagrams are in view. `d` on an answer, or on a diagram's heading, deletes it after a yes or no, with its diagram file.
+Adding a diagram folds every file of the list again, so the diagrams are in view. `d` on an answer, or on a diagram's heading, deletes it after a yes or no, with its diagram file. `d` on a question under a diagram's node deletes that question after a yes or no, and the diagram file stays.
 
 **Shared across the explanations of a commit.** The list and its answers describe a commit, so
 they are kept in that commit's store, `commits/<sha>/changed_files.org`. A new explanation takes the
@@ -298,7 +302,7 @@ In the explanation pane: `RET` or click jumps to the source (on a folded detail 
 unfolds a section, `g` refreshes (bypasses the cache; it asks yes or no first, because it replaces the saved file), `r` refreshes only the
 highlighted section (the lines the question box is about) and leaves the rest of
 the explanation as it is, `c` cancels, `p` shows the explanation's cache file and copies its path, `d` deletes the question
-at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `C` collapses every section (only the headings show), `t` toggles
+at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `m` splits the pane with a shown diagram, `C` collapses every section (only the headings show), `t` toggles
 the pane, `q` closes it. A
 section refresh is kept with its section, so it survives later explanations until a
 full refresh (`g`) replaces the whole explanation. It also resets the section: its
@@ -328,10 +332,12 @@ picture and an SVG beside it. No Node.js or Chromium is needed. This is the defa
 (`~/.cache/doom-code-reader/`), so keep `code-reader-state-directory` at its default on Android.
 Elsewhere the Mermaid CLI draws the diagram, as described below.
 
-The answer keeps its text and adds one Org link for each diagram, after the text:
+The answer keeps its text. Each diagram it shows gets its own node under the answer, with the
+diagram's Org link in the node's heading. Questions asked about the diagram (`a`, below) are
+nested under that node:
 
 ```
-  Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]
+*** Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]
 ```
 
 The diagram is not written into the explanation. It is a separate file,
@@ -346,7 +352,23 @@ The explanation is not redrawn, so its folds and cursor are where you left them.
 in the picture to open the Mermaid source. A picture is named after its source, so it is
 drawn once, and a second `v` is instant.
 
-A key table under the picture lists its keys. `+` and `-` zoom the picture in and out, by
+Press `m` to see the picture beside the explanation. The explanation goes on top and the picture
+below, each half of the pane, with the key table under the picture. Press `v` on another diagram's
+link line to draw that diagram in the lower half. `m` in the picture half shows the picture alone,
+and `m` in the explanation half shows the explanation alone and closes the picture. `q` in the
+picture half also closes it. In the full explanation, `m` does nothing.
+
+**Copying for GitHub.** Press `x` in the picture to copy the diagram to the clipboard as a Mermaid
+code block, ready to paste into a comment or a pull request description. Each element
+with a code link gets a click link to its file's diff in a pull request. The commit is the one
+the diagram belongs to: for a diagram of the Changed files list, the commit of its folder, and
+otherwise the checked-out commit. The pull request is found with the GitHub CLI (`gh`) for that
+commit, preferring an open one. If the commit is in no pull request, Code Reader asks for the
+number. Elements without a code link stay plain. Mermaid draws click links only in a flowchart,
+so a sequence diagram is copied without them. The program is `code-reader-diagram-gh-program`.
+
+A key table under the picture lists its keys. It goes at the next key you type, in the picture or
+in the explanation, and it comes back with the picture, when `v` or `m` shows one. `+` and `-` zoom the picture in and out, by
 25% a step, from 20% to 800%. Zooming in draws the diagram again at a higher resolution, in
 the background, and the sharper picture replaces the old one when it is ready. The old one
 stays on screen until then, so the first zoom-in can look soft for a few seconds. A diagram
@@ -354,6 +376,10 @@ that is very large is drawn at a lower resolution, within `code-reader-diagram-m
 taller or wider than the pane can be moved with `h`, `j`, `k` and `l`: they move the view left,
 down, up and right, and stop at the picture's edges. Zoom in to see a large diagram in
 detail.
+
+In the split, each zoom or move in the picture also moves the explanation's cursor to the answer
+of the last question asked about that picture. The focus stays on the picture. In the full
+picture view, the explanation is left alone.
 
 **Clicking a part of the picture** opens the code behind it. The participants and messages of a
 sequence diagram, and the nodes of a flowchart, can each have a code link. Click the part, and the
@@ -382,14 +408,20 @@ numbers work before the picture has been measured, so they do not wait for the S
 The first click needs the diagram's SVG, which Emacs renders in the background when you press `v`,
 once for each diagram. A click made in the first seconds can report that the links are not ready.
 
-**Changing a diagram by asking.** In the diagram view, press `a`. The question box replaces the key
+**Changing a diagram by asking.** In the diagram view, press `c`. The question box replaces the key
 table, so you can type what to change, for example "add a retry from Caller to Service" or "make
 the return arrow dashed", and press RET. The agent answers with the changed diagram, which is drawn
 again in the same view. The question and its answer are added to the explanation, under the
 section that holds the diagram. The diagram file is rewritten under the same name, and the version
 before it is kept beside it as `<name>.previous.mmd`, so you can copy it back by hand. A change that
 gives no valid diagram leaves the picture as it was, and the answer still appears in the
-explanation. Press `a` again to change the diagram once more, or `q` to go back.
+explanation. Press `c` again to change the diagram once more, or `q` to go back.
+
+**Asking about a diagram.** In the diagram view, press `a`. The question box is the same as for `c`,
+but the agent answers in text and the diagram is not changed. The answer is added under the
+diagram's node in the explanation, and it stays there when the file is reopened. A diagram under the
+Changed files list keeps its questions with its answer there, and the other explanations of the same
+commit take them the next time they work the list out.
 
 Install the Mermaid CLI once, with Node.js 18.19 or newer:
 

@@ -175,6 +175,19 @@ Removes one answer from under the `* Changed files` group, and its diagram's fil
 
 The result is a `result` event with `task: "delete_changed_answer"`, carrying `explanation_key`, `cache_path`, `document` and `sections`. If no answer matches, the request fails with `explanation_missing` and nothing is written.
 
+### `explain` with task `delete_diagram_question`
+
+Removes one question about a diagram from under the diagram's node. No model call is made.
+The question is found by its `question_at` (its CREATED time) and by `diagram` (the diagram's
+file name, such as `checkout-url.mmd`). A question under a section question is removed from the
+explanation. A question under an answer of the `* Changed files` group is removed from the
+project's store first, and then from this explanation. The diagram file stays, because the node
+still shows it.
+
+- `task`: `"delete_diagram_question"`. `explanation_key`, `question_at` and `diagram` are required. `content` is sent empty and `target` is ignored.
+
+The result is a `result` event with `task: "delete_diagram_question"`, carrying `explanation_key`, `question_at`, `cache_path`, `document` and `sections`. If the explanation has no such question under the diagram, the request fails with `explanation_missing` and nothing is written.
+
 ### `explain` with task `modify_diagram`
 
 Changes one diagram of an explanation, as the reader asks, and records the question in the

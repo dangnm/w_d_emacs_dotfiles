@@ -886,6 +886,24 @@ The engine does the deleting, and the view takes the explanation it sends back."
     (setq request (plist-put request :view (format "%s#delete-%s" (code-reader-view-file view) id)))
     (code-reader-session--send-deletion view id request)))
 
+(defun code-reader-session-delete-diagram-question (view created file)
+  "Delete the diagram question CREATED at the time given, about diagram FILE.
+The engine removes it from the explanation, and from the Changed files list
+when the diagram is listed there.  The view takes the explanation it sends
+back.  No model is called."
+  (unless (code-reader-view-explanation-key view)
+    (user-error "Code Reader: there is no explanation to change yet"))
+  (let* ((id (code-reader-session--new-id))
+         (request (with-current-buffer (code-reader-view-source-buffer view)
+                    (code-reader-session-build-request :id id :task "delete_diagram_question"
+                                                       :start-line 1 :end-line 1 :use-cache nil))))
+    (plist-put request :content "")
+    (plist-put request :explanation_key (code-reader-view-explanation-key view))
+    (plist-put request :question_at created)
+    (plist-put request :diagram file)
+    (plist-put request :view (format "%s#delete-%s" (code-reader-view-file view) id))
+    (code-reader-session--send-deletion view id request)))
+
 (defun code-reader-session-delete-changed-answer (view created file)
   "Delete the answer under the Changed files list that was CREATED, with its
 diagram FILE. FILE is \"\" for an answer without a diagram.  The engine removes

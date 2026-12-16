@@ -26,7 +26,7 @@ from engine.claude.stream_parser import StreamParser
 from engine.config import DENIED_TOOLS, MAX_SNIPPET_CHARS, READ_ONLY_TOOLS
 from engine.context.collector import collect_context, render_numbered, split_lines
 from engine.models.request import BadRequest, Target, parse_explain
-from engine.org import Document, DetailLine, DocumentError, Question, Section, document_from_payload
+from engine.org import ChangedAnswer, Document, DetailLine, DocumentError, Question, Section, document_from_payload
 from engine.org import parse as parse_document
 from engine.org import render as render_document
 from engine.models.response import (
@@ -713,6 +713,57 @@ class OrgDocumentTests(unittest.TestCase):
             parse_document(orphan)
 
 
+class DiagramQuestionOrgTests(unittest.TestCase):
+    """A question about a diagram is nested under the diagram's node, and the node keeps its link."""
+
+    STAMP = "2026-12-15T10:00:00.000001+00:00"
+    LATER = "2026-12-15T10:05:00.000001+00:00"
+
+    @classmethod
+    def _section_doc(cls, answer: str, followups: dict[str, list[Question]]) -> Document:
+        question = Question("Show the flow", answer, cls.STAMP, diagram_followups=followups)
+        return Document(file="lisp/sample.el", sections=[
+            Section(id="s1", source_start=1, source_end=2, title="Greet", explanation="Says hello.",
+                    followups=[question]),
+        ])
+
+    def test_a_diagram_question_is_nested_under_the_diagram_node(self) -> None:
+        asked = Question("Who calls it?", "The checkout service.", self.LATER)
+        text = render_document(self._section_doc("It shows the flow.\n\nDiagram: [[file:flow.mmd][Flow]]",
+                                                 {"flow.mmd": [asked]}))
+        self.assertEqual(text.count("Diagram: [[file:flow.mmd]"), 1, "the link is written once, in the node")
+        self.assertLess(text.index("*** Diagram: [[file:flow.mmd][Flow]]"), text.index("**** Question: Who calls it?"))
+        again = parse_document(text)
+        question = again.sections[0].followups[0]
+        self.assertEqual(question.answer, "It shows the flow.\n\nDiagram: [[file:flow.mmd][Flow]]")
+        self.assertEqual(question.diagram_followups, {"flow.mmd": [asked]})
+        self.assertEqual(render_document(again), text)
+
+    def test_an_answer_with_its_link_in_the_text_is_moved_into_a_node(self) -> None:
+        # The layout before the node: the link line sits in the answer's text.
+        plain = render_document(self._section_doc("It shows the flow.", {}))
+        before = plain.replace("  It shows the flow.\n", "  It shows the flow.\n\n  Diagram: [[file:flow.mmd][Flow]]\n", 1)
+        self.assertNotEqual(before, plain)
+        doc = parse_document(before)
+        self.assertEqual(doc.sections[0].followups[0].answer,
+                         "It shows the flow.\n\nDiagram: [[file:flow.mmd][Flow]]")
+        text = render_document(doc)
+        self.assertIn("*** Diagram: [[file:flow.mmd][Flow]]", text)
+        self.assertEqual(text.count("Diagram: [[file:flow.mmd]"), 1)
+
+    def test_a_question_about_a_changed_answers_diagram_is_nested_under_its_heading(self) -> None:
+        asked = Question("Who calls it?", "The checkout service.", self.LATER)
+        answer = ChangedAnswer(title="Flow", question="Show the change",
+                               answer="The change adds a retry.\n\nDiagram: [[file:flow.mmd][Flow]]",
+                               file="flow.mmd", created_at=self.STAMP, followups=[asked])
+        text = render_document(Document(file="lisp/sample.el", changed_files=["lisp/sample.el"],
+                                        changed_answers=[answer]))
+        self.assertLess(text.index("*** Flow"), text.index("**** Question: Who calls it?"))
+        again = parse_document(text)
+        self.assertEqual(again.changed_answers[0].followups, [asked])
+        self.assertEqual(render_document(again), text)
+
+
 class LineQuestionTests(unittest.TestCase):
     """A question about one line is written under that line's detail entry."""
 
@@ -1189,6 +1240,48 @@ class DiagramTests(unittest.TestCase):
         items = [self._link_item(number=number) for number in range(1, 41)]
         (diagram,) = self._linked(items, source="sequenceDiagram\n" + lines)
         self.assertEqual(len(diagram.links), MAX_LINKS)
+
+    def test_a_semicolon_in_a_label_is_written_as_an_entity_code(self) -> None:
+        # Mermaid reads a semicolon as the end of a statement, so the file must not have one there.
+        source = ("sequenceDiagram\n    participant P as Proxy\n"
+                  "    Note over P: Terminates TLS locally; no upstream call\n")
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text,
+                         "sequenceDiagram\n    participant P as Proxy\n"
+                         "    Note over P: Terminates TLS locally#59; no upstream call\n")
+        self.assertIn("locally; no", diagram.mermaid, "the source itself is not changed")
+
+    def test_a_semicolon_in_a_jump_comment_is_left_alone(self) -> None:
+        source = "sequenceDiagram\n    A->>B: [1] first; second\n"
+        (diagram,) = self._linked([self._link_item(element="first; second", symbol="go", number=1)],
+                                  source=source)
+        self.assertIn("A->>B: [1] first#59; second\n", diagram.file_text)
+        self.assertIn('%% jump {"element":"first; second"', diagram.file_text)
+
+    def test_an_entity_code_that_is_already_there_is_not_escaped_again(self) -> None:
+        # A label that already holds #59; must not become #59#59;, which Mermaid draws wrongly.
+        source = "sequenceDiagram\n    Note over P: a#59; b; c\n"
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text, "sequenceDiagram\n    Note over P: a#59; b#59; c\n")
+
+    def test_a_named_entity_keeps_its_semicolon_and_a_plain_one_is_escaped(self) -> None:
+        # #quot; draws a quote only while its semicolon stays. The label's own ";" is still escaped.
+        source = 'sequenceDiagram\n    Note over P: say #quot;hi#quot; then; go\n'
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text,
+                         'sequenceDiagram\n    Note over P: say #quot;hi#quot; then#59; go\n')
+
+    def test_a_colour_in_a_style_line_keeps_its_semicolon(self) -> None:
+        # Mermaid reads "#fff;" as the end of the style statement, so escaping it would break the colour.
+        source = "flowchart TD\n    A --> B\n    style A fill:#fff;\n"
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text, source)
+
+    def test_an_entity_code_escaped_by_an_earlier_version_is_written_back(self) -> None:
+        # An earlier version turned #quot; into #quot#59;, which Mermaid draws as the literal text.
+        source = 'sequenceDiagram\n    Note over P: say #quot#59;hi#quot#59;\n'
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text, 'sequenceDiagram\n    Note over P: say #quot;hi#quot;\n')
 
     def test_a_diagram_without_links_is_written_as_its_mermaid_text(self) -> None:
         (diagram,) = self._linked([])

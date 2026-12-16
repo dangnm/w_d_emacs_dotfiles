@@ -70,6 +70,11 @@ CHANGED_FILES_TITLE = "Changed files"
 # an answer without a diagram. Its heading is a level 3, under the Diagrams heading.
 CHANGED_ANSWER_KIND = "changed_answer"
 CHANGED_DIAGRAMS_HEADING = "** Diagrams"
+# A diagram that a section question shows has its own node, a level 3 heading under the question.
+# Its questions are level 4 headings under the node. A changed answer's diagram is already its node,
+# so its questions are nested under it the same way. Both use the kind below.
+DIAGRAM_KIND = "diagram"
+DIAGRAM_QUESTION_KIND = "diagram_question"
 LIST_GROUPS = (("dependencies", "Dependencies"), ("data_flow", "Data flow"),
                (CHANGED_FILES_KIND, CHANGED_FILES_TITLE), ("notes", "Notes"))
 WARNINGS_KIND = "warnings"
@@ -87,6 +92,10 @@ _DETAIL_TEXT = re.compile(r"^    (.*)$")
 _LINES_VALUE = re.compile(r"^(\d+)-(\d+)$")
 _PROPERTY = re.compile(r"^:([A-Za-z_][A-Za-z0-9_\-]*):(?: (.*))?$")
 _WARNING_ITEM = re.compile(r"^\[([^\]]*)\] ?(.*)$")
+# The node of a diagram under a section question, and the link line that a diagram's answer has.
+_DIAGRAM_NODE_HEADING = re.compile(r"^\*\*\* Diagram: \[\[file:([^\]]+)\]\[(.*)\]\]$")
+_DIAGRAM_LINK_LINE = re.compile(r"^Diagram: \[\[file:([^\]]+)\]\[(.*)\]\]$")
+_DIAGRAM_QUESTION_HEADING = re.compile(r"^\*\*\*\* Question: (.*)$")
 _TITLE_KEYWORD = re.compile(r"^#\+TITLE: ?(.*)$")
 _PROJECT_KEYWORD = re.compile(r"^#\+PROJECT: ?(.*)$")
 _KEY_KEYWORD = re.compile(r"^#\+KEY: ?(.*)$")
@@ -114,6 +123,9 @@ class Question:
     created_at: str
     line: int | None = None
     fingerprint: str = ""
+    # Questions about a diagram that this question shows, keyed by the diagram's file name. Each one
+    # is written under the diagram's node, so it is kept with the question that shows the diagram.
+    diagram_followups: dict[str, list[Question]] = field(default_factory=dict)
 
 
 @dataclass
@@ -122,7 +134,8 @@ class ChangedAnswer:
 
     ``title`` is the heading: the diagram's title, or the question for an answer without one.
     ``file`` is the diagram's file name ("" for an answer without a diagram). ``answer`` is the
-    answer's text, with the diagram's link line under it when there is one.
+    answer's text, with the diagram's link line under it when there is one. ``followups`` are the
+    questions asked about the diagram, which are written under the answer's heading.
     """
 
     title: str
@@ -130,6 +143,7 @@ class ChangedAnswer:
     answer: str
     file: str = ""
     created_at: str = ""
+    followups: list[Question] = field(default_factory=list)
 
 
 @dataclass
@@ -273,9 +287,48 @@ def _render_section(section: Section) -> list[str]:
             detail_props.append(("FINGERPRINT", section.detail_fingerprint))
         lines += [f"** {DETAIL_TITLE}", *_drawer(detail_props), *_render_detail(section), ""]
     for entry in section.followups:
-        lines += [f"** Question: {_one_line(entry.question)}",
-                  *_drawer([("KIND", QUESTION_KIND), ("CREATED", entry.created_at)]),
-                  *_body(entry.answer), ""]
+        lines += _render_question(entry)
+    return lines
+
+
+def _split_links(answer: str) -> tuple[str, list[tuple[str, str]]]:
+    """Return ANSWER without its diagram link lines, and the (file, title) of each link, in order."""
+    body: list[str] = []
+    links: list[tuple[str, str]] = []
+    for line in str(answer).replace("\r\n", "\n").split("\n"):
+        match = _DIAGRAM_LINK_LINE.match(line.strip())
+        if match:
+            links.append((match.group(1), match.group(2)))
+        else:
+            body.append(line)
+    return "\n".join(body).strip(), links
+
+
+def _render_diagram_question(entry: Question) -> list[str]:
+    """A question about a diagram, as a level 4 heading under the diagram's node."""
+    return [f"**** Question: {_one_line(entry.question)}",
+            *_drawer([("KIND", DIAGRAM_QUESTION_KIND), ("CREATED", entry.created_at)]),
+            *_body(entry.answer), ""]
+
+
+def _render_question(entry: Question) -> list[str]:
+    """A question about a section: its answer, then a node for each diagram the answer shows.
+
+    The diagram's link is written in its node, not in the answer. The questions asked about the
+    diagram are nested under the node. A diagram that has questions but no link in the answer is
+    still written, so that its questions are kept.
+    """
+    body, links = _split_links(entry.answer)
+    lines = [f"** Question: {_one_line(entry.question)}",
+             *_drawer([("KIND", QUESTION_KIND), ("CREATED", entry.created_at)]),
+             *_body(body), ""]
+    linked = {file for file, _title in links}
+    orphans = [(file, file.rsplit(".", 1)[0]) for file in entry.diagram_followups if file not in linked]
+    for file, title in [*links, *orphans]:
+        lines += [f"*** Diagram: [[file:{file}][{_one_line(title)}]]",
+                  *_drawer([("KIND", DIAGRAM_KIND), ("DIAGRAM", file)])]
+        for followup in entry.diagram_followups.get(file, []):
+            lines += _render_diagram_question(followup)
     return lines
 
 
@@ -284,7 +337,10 @@ def _render_changed_answer(answer: ChangedAnswer) -> list[str]:
     if answer.file:
         props.append(("DIAGRAM", answer.file))
     props.append(("CREATED", answer.created_at))
-    return [f"*** {_one_line(answer.title)}", *_drawer(props), *_body(answer.answer), ""]
+    lines = [f"*** {_one_line(answer.title)}", *_drawer(props), *_body(answer.answer), ""]
+    for followup in answer.followups:
+        lines += _render_diagram_question(followup)
+    return lines
 
 
 def _render_changed_files(doc: Document) -> list[str]:
@@ -533,11 +589,25 @@ def _read_header_keyword(line: str, doc: Document) -> None:
 
 
 def _heading_level(line: str) -> int:
-    """Return the level (1 to 3) of an Org heading line, or 0 when the line is not one."""
-    for level in (1, 2, 3):
+    """Return the level (1 to 4) of an Org heading line, or 0 when the line is not one."""
+    for level in (1, 2, 3, 4):
         if line.startswith("*" * level + " "):
             return level
     return 0
+
+
+def _parse_diagram_question(block: _Block, props: dict[str, str], body: list[str]) -> Question:
+    match = _DIAGRAM_QUESTION_HEADING.match(block.heading)
+    if match is None:
+        raise DocumentError("a question about a diagram lacks its heading")
+    return Question(question=match.group(1).strip(), answer=_unindent(body),
+                    created_at=props.get("CREATED", ""))
+
+
+def _with_link_lines(answer: str, lines: list[str]) -> str:
+    """Return ANSWER with its diagram link lines after it, as the engine writes an answer."""
+    links = "\n".join(lines)
+    return "\n\n".join(part for part in (answer, links) if part)
 
 
 def parse(text: str) -> Document:
@@ -555,12 +625,20 @@ def parse(text: str) -> Document:
 
     section: Section | None = None
     in_changed = False
+    question: Question | None = None  # the section question that the blocks below belong to
+    node = ""  # the diagram whose node the questions below belong to
+    changed: ChangedAnswer | None = None  # the changed answer that the questions below belong to
+    # The link lines of each question's diagram nodes, in the order they are written.
+    node_links: dict[int, tuple[Question, list[str]]] = {}
     for block in blocks:
         props, body = _split_drawer(block.lines)
         kind = props.get("KIND")
         if block.level == 1:
             section = None
             in_changed = False
+            question = None
+            node = ""
+            changed = None
             if kind == SUMMARY_KIND:
                 doc.summary = _unindent(body)
             elif kind == SECTION_KIND:
@@ -579,15 +657,19 @@ def parse(text: str) -> Document:
         elif in_changed:
             if block.level == 2 and block.heading.rstrip() == CHANGED_DIAGRAMS_HEADING:
                 continue
+            if block.level == 4 and kind == DIAGRAM_QUESTION_KIND and changed is not None:
+                changed.followups.append(_parse_diagram_question(block, props, body))
+                continue
             if block.level != 3 or kind != CHANGED_ANSWER_KIND:
                 raise DocumentError("an entry is not under the changed files list")
-            doc.changed_answers.append(ChangedAnswer(
+            changed = ChangedAnswer(
                 title=block.heading[len("*** "):].strip(),
                 question=props.get("QUESTION", ""),
                 answer=_unindent(body),
                 file=props.get("DIAGRAM", ""),
                 created_at=props.get("CREATED", ""),
-            ))
+            )
+            doc.changed_answers.append(changed)
         else:
             if section is None:
                 raise DocumentError("a subsection is not under a section")
@@ -595,12 +677,29 @@ def parse(text: str) -> Document:
                 section.detail, section.line_followups = _parse_detail(body)
                 section.detail_fingerprint = props.get("FINGERPRINT", "")
                 continue
+            if block.level == 3 and kind == DIAGRAM_KIND and question is not None:
+                link = _DIAGRAM_NODE_HEADING.match(block.heading)
+                if link is None:
+                    raise DocumentError("a diagram node lacks its link")
+                node = link.group(1)
+                question.diagram_followups.setdefault(node, [])
+                node_links.setdefault(id(question), (question, []))[1].append(
+                    f"Diagram: [[file:{link.group(1)}][{link.group(2)}]]")
+                continue
+            if block.level == 4 and kind == DIAGRAM_QUESTION_KIND and question is not None and node:
+                question.diagram_followups[node].append(_parse_diagram_question(block, props, body))
+                continue
             match = _QUESTION_HEADING.match(block.heading)
             if kind != QUESTION_KIND or match is None:
                 raise DocumentError("a question is not under a section")
-            section.followups.append(Question(
+            question = Question(
                 question=match.group(1).strip(),
                 answer=_unindent(body),
                 created_at=props.get("CREATED", ""),
-            ))
+            )
+            node = ""
+            section.followups.append(question)
+    # A question's answer ends with the link lines of its diagram nodes, as the engine stores it.
+    for owner, lines in node_links.values():
+        owner.answer = _with_link_lines(owner.answer, lines)
     return doc

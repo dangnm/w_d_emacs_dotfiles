@@ -586,8 +586,8 @@ Binds `view', `source', `src-win' and `exp-win'."
                                     (buffer-string)))))
       (code-reader-guide-hide))))
 
-(ert-deftest code-reader-test-key-guide-hides-while-moving-inside-explanation ()
-  "Moving the cursor inside the explanation pane hides the guide; re-entering shows it again."
+(ert-deftest code-reader-test-key-guide-hides-on-any-key-in-the-explanation ()
+  "Any key typed in the explanation hides the guide, even one that leaves the cursor where it was."
   (code-reader-test--with-panes 200 code-reader-test--window-sections
     (unwind-protect
         (progn
@@ -596,7 +596,20 @@ Binds `view', `source', `src-win' and `exp-win'."
           (select-window exp-win)
           (code-reader-guide--post-command)
           (should code-reader-guide--shown)
-          ;; A command that leaves the cursor where it is keeps the guide.
+          ;; A key that does not move the cursor, such as m with no picture on screen.
+          (code-reader-guide--post-command)
+          (should-not code-reader-guide--shown)
+          (should-not (code-reader-chat-panel-window)))
+      (code-reader-guide-hide))))
+
+(ert-deftest code-reader-test-key-guide-hides-while-moving-inside-explanation ()
+  "A command in the explanation pane hides the guide; re-entering shows it again."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (progn
+          (select-window src-win)
+          (setq code-reader-guide--last-window src-win)
+          (select-window exp-win)
           (code-reader-guide--post-command)
           (should code-reader-guide--shown)
           ;; Moving the cursor inside the explanation pane hides it.
@@ -937,7 +950,7 @@ A genuine scroll of the explanation still does."
 
 (ert-deftest code-reader-test-entering-the-explanation-puts-the-cursor-on-the-highlighted-section ()
   "Moving from the source into the explanation puts the cursor on the highlighted section.
-The key guide does not hide again on the next command, which the cursor move could cause."
+The key guide shows for that move, and the next key typed in the explanation hides it."
   (code-reader-test--with-panes 200 code-reader-test--window-sections
     (let ((src-win (code-reader-ui-source-window view)))
       (code-reader-sync--highlight-active view (code-reader-session-section-by-id view "w-s2"))
@@ -947,9 +960,9 @@ The key guide does not hide again on the next command, which the cursor move cou
       (code-reader-guide--post-command)
       (should (= (window-point exp-win) (code-reader-test--heading-pos view "w-s2")))
       (should code-reader-guide--shown)
-      ;; The next command, in the explanation pane, does not move the cursor.
+      ;; The next command, in the explanation pane, hides the guide.
       (code-reader-guide--post-command)
-      (should code-reader-guide--shown))
+      (should-not code-reader-guide--shown))
     (code-reader-guide-hide)))
 
 (ert-deftest code-reader-test-clicking-into-the-explanation-keeps-the-click-point ()
@@ -2422,6 +2435,91 @@ exit 1"
             (should (equal again (car result)))))
       (delete-directory dir t))))
 
+(defconst code-reader-test--mmdc-refuses-semicolons
+  "input=\"\"
+out=\"\"
+prev=\"\"
+for arg in \"$@\"; do
+  if [ \"$prev\" = \"-i\" ]; then input=\"$arg\"; fi
+  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi
+  prev=\"$arg\"
+done
+if grep -v '^%%' \"$input\" | sed 's/#[A-Za-z0-9_]*;//g' | grep -q ';'; then
+  echo 'Parse error on line 2: a semicolon ends the statement' >&2
+  exit 1
+fi
+printf 'PNG' > \"$out\"
+exit 0"
+  "Fake mmdc body: fails like Mermaid on a semicolon outside a %% comment, else writes PNG.
+An entity code such as #59; or #quot; is a legal character reference, so its semicolon does not count.")
+
+(ert-deftest code-reader-test-diagram-mermaid-text-escapes-semicolons-outside-comments ()
+  "A semicolon outside a %% comment is written as the entity #59;, and the comments are left alone."
+  (should (equal (code-reader-diagram--mermaid-text
+                  "sequenceDiagram\n    Note over P: a; b\n%% jump {\"element\":\"a; b\"}\n")
+                 "sequenceDiagram\n    Note over P: a#59; b\n%% jump {\"element\":\"a; b\"}\n")))
+
+(ert-deftest code-reader-test-diagram-mermaid-text-keeps-an-entity-code-already-there ()
+  "An entity code such as #59; is not escaped again, so it does not become #59#59;."
+  (should (equal (code-reader-diagram--mermaid-text "    Note over P: a#59; b; c\n")
+                 "    Note over P: a#59; b#59; c\n")))
+
+(ert-deftest code-reader-test-diagram-mermaid-text-keeps-a-named-entity-semicolon ()
+  "A named entity such as #quot; keeps its semicolon, and a plain semicolon is still escaped."
+  (should (equal (code-reader-diagram--mermaid-text "    Note over P: say #quot;hi#quot; then; go\n")
+                 "    Note over P: say #quot;hi#quot; then#59; go\n")))
+
+(ert-deftest code-reader-test-diagram-mermaid-text-keeps-a-colour-semicolon ()
+  "A colour such as #fff; in a style line keeps its semicolon, so the colour still applies."
+  (should (equal (code-reader-diagram--mermaid-text "    style A fill:#fff;\n")
+                 "    style A fill:#fff;\n")))
+
+(ert-deftest code-reader-test-diagram-mermaid-text-writes-back-an-earlier-escaped-entity ()
+  "A code that an earlier escape made into #quot#59; is written back as #quot;."
+  (should (equal (code-reader-diagram--mermaid-text "    Note over P: say #quot#59;hi#quot#59;\n")
+                 "    Note over P: say #quot;hi#quot;\n")))
+
+(ert-deftest code-reader-test-diagram-render-escapes-semicolons-before-drawing ()
+  "A diagram saved with a semicolon in a label is drawn from a copy with the semicolon escaped.
+The saved file keeps its text."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (code-reader-state-directory dir)
+         (code-reader-mermaid-command (code-reader-test--fake-mmdc dir code-reader-test--mmdc-refuses-semicolons))
+         (source (expand-file-name "flow.mmd" dir))
+         (result nil)
+         (done nil))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert "sequenceDiagram\n    Note over P: Terminates TLS; no upstream call\n"))
+          (code-reader-diagram--render source 2
+                                       (lambda (picture error-text)
+                                         (setq result (cons picture error-text) done t)))
+          (should (code-reader-test--wait (lambda () done) 20))
+          (should-not (cdr result))
+          (should (file-exists-p (car result)))
+          (should (string-match-p "TLS; no upstream"
+                                  (with-temp-buffer (insert-file-contents source) (buffer-string)))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-remote-source-sends-the-escaped-text-with-its-checksum ()
+  "A remote client gets the escaped Mermaid text, and its checksum is the checksum of that text."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (source (expand-file-name "flow.mmd" dir))
+         (view (code-reader-view--create :file "/nonexistent/sample.el"))
+         (buffer (code-reader-diagram--buffer view)))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert "sequenceDiagram\n    Note over P: Terminates TLS; no upstream call\n"))
+          (with-current-buffer buffer
+            (setq code-reader-diagram--source source))
+          (let* ((sent (code-reader-diagram--remote-source buffer))
+                 (text (plist-get sent :text)))
+            (should (string-match-p "TLS#59; no upstream" text))
+            (should (equal (plist-get sent :key)
+                           (secure-hash 'sha256 (encode-coding-string text 'utf-8))))))
+      (kill-buffer buffer)
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-diagram-render-reports-the-cli-message-on-failure ()
   "A failed render gives the Mermaid CLI's message and leaves no picture behind."
   (let* ((dir (make-temp-file "cr-diagram" t))
@@ -2516,6 +2614,137 @@ exit 1"
       (delete-other-windows)
       (delete-directory dir t))))
 
+(defconst code-reader-test--export-source
+  "flowchart TD\n A[\"Application server\"] --> D[\"[5] POST pay-runs\"]\n%% jump {\"element\":\"D\",\"file\":\"config/egress-stub/presets/crezco/default.json\",\"line\":54,\"number\":5}\n"
+  "A flowchart with one code link, as the engine writes it.")
+
+(ert-deftest code-reader-test-diagram-export-github-links-each-element-to-its-diff ()
+  "A linked element gets a click line to its file's diff, with the anchor GitHub uses."
+  (let* ((dir (make-temp-file "cr-export" t))
+         (source (expand-file-name "d.mmd" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert code-reader-test--export-source))
+          (should (equal (code-reader-diagram--github-markdown source "EH-POC" "agent-sandbox" "3499")
+                         (concat "```mermaid\n"
+                                 "flowchart TD\n A[\"Application server\"] --> D[\"[5] POST pay-runs\"]\n"
+                                 "%% jump {\"element\":\"D\",\"file\":\"config/egress-stub/presets/crezco/default.json\",\"line\":54,\"number\":5}\n"
+                                 "click D href \"https://github.com/EH-POC/agent-sandbox/pull/3499/changes#diff-d3c9fc7a71581245a4b991eb662f0f4976111cecbb85c22eb6c8cade5e686d95\" \"Open default.json diff\"\n"
+                                 "```\n"))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-export-github-adds-no-click-to-a-sequence-diagram ()
+  "Mermaid rejects click in a sequence diagram, so that diagram is copied without links."
+  (let* ((dir (make-temp-file "cr-export" t))
+         (source (expand-file-name "s.mmd" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file source
+            (insert "sequenceDiagram\n  participant P\n  P->>P: go\n"
+                    "%% jump {\"element\":\"P\",\"file\":\"cmd/proxy.go\",\"line\":3,\"number\":1}\n"))
+          (should-not (string-match-p "^click " (code-reader-diagram--github-markdown
+                                                 source "EH-POC" "agent-sandbox" "3499"))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-export-github-reads-the-commit-and-the-repository ()
+  "The commit comes from the folder of a Changed files diagram; the repository from an SSH or HTTPS origin."
+  (should (equal (code-reader-diagram--commit-in-path
+                  "/cache/commits/f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c/crezco-echo-flow-2.mmd")
+                 "f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c"))
+  (should-not (code-reader-diagram--commit-in-path "/cache/cmd/proxy.go/abc/flow.mmd"))
+  (should (equal (code-reader-diagram--github-repo-from-url "git@github.com:EH-POC/agent-sandbox.git")
+                 '("EH-POC" . "agent-sandbox")))
+  (should (equal (code-reader-diagram--github-repo-from-url "https://github.com/EH-POC/agent-sandbox")
+                 '("EH-POC" . "agent-sandbox")))
+  (should-not (code-reader-diagram--github-repo-from-url "git@gitlab.com:team/app.git")))
+
+(defun code-reader-test--fake-gh (dir name body)
+  "Write a fake GitHub CLI called NAME in DIR, running the shell BODY, and return its path."
+  (let ((path (expand-file-name name dir)))
+    (with-temp-file path (insert "#!/bin/sh\n" body "\n"))
+    (set-file-modes path #o755)
+    path))
+
+(ert-deftest code-reader-test-diagram-export-github-finds-the-pull-request-of-the-commit ()
+  "The pull request is the open one when there is one, else the first listed; none or a failure gives nil."
+  (let ((dir (make-temp-file "cr-gh" t))
+        (api "[ \"$2\" = \"repos/EH-POC/agent-sandbox/commits/abc/pulls\" ] || exit 2\n"))
+    (unwind-protect
+        (progn
+          (let ((code-reader-diagram-gh-program
+                 (code-reader-test--fake-gh dir "open-first" (concat api "echo 'closed 3499'\necho 'open 3500'"))))
+            (should (equal (code-reader-diagram--pull-request-number "EH-POC" "agent-sandbox" "abc") "3500")))
+          (let ((code-reader-diagram-gh-program
+                 (code-reader-test--fake-gh dir "closed-only" (concat api "echo 'closed 3499'"))))
+            (should (equal (code-reader-diagram--pull-request-number "EH-POC" "agent-sandbox" "abc") "3499")))
+          (let ((code-reader-diagram-gh-program
+                 (code-reader-test--fake-gh dir "none" (concat api "true"))))
+            (should-not (code-reader-diagram--pull-request-number "EH-POC" "agent-sandbox" "abc")))
+          (let ((code-reader-diagram-gh-program
+                 (code-reader-test--fake-gh dir "fails" "exit 1")))
+            (should-not (code-reader-diagram--pull-request-number "EH-POC" "agent-sandbox" "abc"))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-export-github-asks-for-a-number-and-refuses-none ()
+  "The typed number is returned trimmed, and an empty answer is refused."
+  (cl-letf (((symbol-function 'read-string) (lambda (&rest _) " 42 ")))
+    (should (equal (code-reader-diagram--ask-pull-request "f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c") "42")))
+  (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "")))
+    (should-error (code-reader-diagram--ask-pull-request "f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c")
+                  :type 'user-error)))
+
+(ert-deftest code-reader-test-diagram-export-github-copies-the-block-with-the-pull-request-number ()
+  "x copies the block to the kill ring and the clipboard, with the number the lookup found."
+  (let* ((dir (make-temp-file "cr-export" t))
+         (folder (expand-file-name "commits/f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c" dir))
+         (source (expand-file-name "crezco-echo-flow-2.mmd" folder))
+         (copied nil)
+         (kill-ring nil))
+    (unwind-protect
+        (progn
+          (make-directory folder t)
+          (with-temp-file source (insert code-reader-test--export-source))
+          (let ((view (code-reader-view--create :project-root dir)))
+            (cl-letf (((symbol-function 'code-reader-diagram--github-repo)
+                       (lambda (_root) '("EH-POC" . "agent-sandbox")))
+                      ((symbol-function 'code-reader-diagram--pull-request-number)
+                       (lambda (owner repo sha)
+                         (and (equal owner "EH-POC") (equal repo "agent-sandbox")
+                              (equal sha "f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c")
+                              "3499")))
+                      ((symbol-function 'code-reader-commands--copy-to-clipboard)
+                       (lambda (text) (setq copied text))))
+              (with-temp-buffer
+                (code-reader-diagram-mode)
+                (setq-local code-reader-diagram--source source)
+                (setq-local code-reader-diagram--view view)
+                (code-reader-diagram-export-github))))
+          (should (string-prefix-p "```mermaid\n" (car kill-ring)))
+          (should (equal copied (car kill-ring)))
+          (should (string-match-p "pull/3499/changes#diff-d3c9fc7a" copied)))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-export-github-is-bound-to-x-and-in-the-key-table ()
+  "x copies the diagram for GitHub in the diagram view, and the key table lists it."
+  (should (eq (lookup-key code-reader-diagram-mode-map "x") #'code-reader-diagram-export-github))
+  (should (cl-some (lambda (row)
+                     (cl-some (lambda (cell) (and cell (equal (car cell) "x")))
+                              (list (car row) (cdr row))))
+                   code-reader-diagram-guide-rows)))
+
+(ert-deftest code-reader-test-diagram-export-github-x-works-in-motion-state ()
+  "Under evil, x copies the diagram for GitHub in motion state, the state the diagram view is in."
+  (skip-unless (locate-library "evil"))
+  (require 'evil)
+  (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
+         (diagram (code-reader-diagram--buffer view)))
+    (unwind-protect
+        (with-current-buffer diagram
+          (evil-local-mode 1)
+          (evil-motion-state)
+          (should (eq (key-binding "x") #'code-reader-diagram-export-github)))
+      (kill-buffer diagram))))
+
 (ert-deftest code-reader-test-diagram-keys-are-bound ()
   "v shows a diagram in the explanation; in the diagram view q quits, + and - zoom, hjkl move, e opens the source."
   (should (eq (lookup-key code-reader-explanation-mode-map "v") #'code-reader-diagram-show-at-point))
@@ -2527,7 +2756,322 @@ exit 1"
   (should (eq (lookup-key code-reader-diagram-mode-map "j") #'code-reader-diagram-pan-down))
   (should (eq (lookup-key code-reader-diagram-mode-map "k") #'code-reader-diagram-pan-up))
   (should (eq (lookup-key code-reader-diagram-mode-map "l") #'code-reader-diagram-pan-right))
-  (should (eq (lookup-key code-reader-explanation-mode-map "q") #'code-reader-close)))
+  (should (eq (lookup-key code-reader-explanation-mode-map "q") #'code-reader-close))
+  (should (eq (lookup-key code-reader-diagram-mode-map "m") #'code-reader-diagram-toggle-split))
+  (should (eq (lookup-key code-reader-explanation-mode-map "m") #'code-reader-diagram-toggle-split))
+  (should (string-match-p "m: split with the explanation"
+                          (mapconcat #'identity (code-reader-diagram--key-lines) "\n"))))
+
+(ert-deftest code-reader-test-diagram-takes-the-key-guide-panel-away ()
+  "A picture in the explanation pane hides the key guide, and the picture's buffer runs the guide's hook."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (progn
+          (select-window src-win)
+          (setq code-reader-guide--last-window src-win)
+          (select-window exp-win)
+          (code-reader-guide--post-command)
+          (should (code-reader-chat-panel-window))
+          (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                     (list (code-reader-view-explanation-buffer view)
+                                           (window-point exp-win) (window-start exp-win))
+                                     exp-win nil "Parse error")
+          (should-not (code-reader-chat-panel-window))
+          (should-not code-reader-guide--shown)
+          (should (memq #'code-reader-guide--post-command
+                        (buffer-local-value 'post-command-hook (code-reader-diagram--buffer view)))))
+      (code-reader-guide-hide)
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view))))))
+
+(ert-deftest code-reader-test-diagram-key-guide-hides-when-the-cursor-moves-to-the-picture ()
+  "In a split, the key guide shown for the explanation goes when the cursor moves to the picture."
+  ;; The batch frame has 25 lines, and the split leaves the explanation about 8, which is
+  ;; too short for the 9-line panel.  A shorter panel shows the same thing, so use one.
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (let ((explanation (code-reader-view-explanation-buffer view))
+              (code-reader-chat-lines 3))
+          (select-window exp-win)
+          (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                     (list explanation (window-point exp-win) (window-start exp-win))
+                                     exp-win nil "Parse error")
+          (code-reader-diagram-toggle-split)
+          (let ((top (code-reader-ui-explanation-window view))
+                (picture (code-reader-diagram--window view)))
+            (should (and top picture))
+            ;; The cursor comes into the explanation from the source, as it does in use.
+            (select-window src-win)
+            (setq code-reader-guide--last-window src-win)
+            (select-window top)
+            (code-reader-guide--post-command)
+            (should (code-reader-chat-panel-window))
+            ;; Then the cursor moves into the picture, and the command's hooks run there.
+            (select-window picture)
+            (with-current-buffer (window-buffer picture)
+              (run-hooks 'post-command-hook))
+            (should-not (code-reader-chat-panel-window))
+            (should-not code-reader-guide--shown)))
+      (code-reader-guide-hide)
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view))))))
+
+(ert-deftest code-reader-test-diagram-key-table-goes-at-the-next-key ()
+  "The key table under a picture goes at the next key typed in the picture."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (let ((explanation (code-reader-view-explanation-buffer view)))
+          (select-window exp-win)
+          (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                     (list explanation (window-point exp-win) (window-start exp-win))
+                                     exp-win nil "Parse error")
+          (should (get-buffer-window-list (code-reader-diagram--keys-buffer) nil nil))
+          (with-current-buffer (window-buffer (selected-window))
+            (run-hooks 'pre-command-hook))
+          (should-not (get-buffer-window-list (code-reader-diagram--keys-buffer) nil nil)))
+      (code-reader-guide-hide)
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view))))))
+
+(ert-deftest code-reader-test-diagram-key-table-of-a-split-goes-at-the-next-key-in-the-explanation ()
+  "In a split the key table is under the picture, and a key typed in the explanation takes it away."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (let ((explanation (code-reader-view-explanation-buffer view)))
+          (select-window exp-win)
+          (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                     (list explanation (window-point exp-win) (window-start exp-win))
+                                     exp-win nil "Parse error")
+          (code-reader-diagram-toggle-split)
+          (let* ((top (code-reader-ui-explanation-window view))
+                 (picture (code-reader-diagram--window view))
+                 (keys (car (get-buffer-window-list (code-reader-diagram--keys-buffer) nil nil))))
+            (should (and top picture keys))
+            (should (eq (window-in-direction 'below picture) keys))
+            (with-current-buffer explanation
+              (run-hooks 'pre-command-hook))
+            (should-not (get-buffer-window-list (code-reader-diagram--keys-buffer) nil nil))
+            (should (eq (window-buffer top) explanation))
+            (should (eq (window-in-direction 'below top) picture))))
+      (code-reader-guide-hide)
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view))))))
+
+(ert-deftest code-reader-test-diagram-key-table-leaves-another-buffer-in-its-window ()
+  "The key table goes at the next key, but a question box in the same window stays."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (unwind-protect
+        (let ((explanation (code-reader-view-explanation-buffer view))
+              (box (generate-new-buffer " *cr-box*")))
+          (select-window exp-win)
+          (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                                     (list explanation (window-point exp-win) (window-start exp-win))
+                                     exp-win nil "Parse error")
+          (let ((strip (car (get-buffer-window-list (code-reader-diagram--keys-buffer) nil nil))))
+            (should strip)
+            (set-window-buffer strip box)
+            (with-current-buffer (window-buffer (selected-window))
+              (run-hooks 'pre-command-hook))
+            (should (window-live-p strip))
+            (should (eq (window-buffer strip) box)))
+          (kill-buffer box))
+      (code-reader-guide-hide)
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view))))))
+
+(defun code-reader-test--diagram-line (buffer line)
+  "Return the position at the start of LINE (counted from 1) in BUFFER."
+  (with-current-buffer buffer
+    (save-excursion
+      (goto-char (point-min))
+      (forward-line (1- line))
+      (point))))
+
+(defun code-reader-test--diagram-split-window (view explanation)
+  "Show VIEW's diagram in the selected window, split with the explanation above it.
+The explanation's window starts at line 101 and its point is at line 104.
+Return the window of the diagram."
+  (let ((window (selected-window)))
+    (set-window-buffer window explanation)
+    (set-window-start window (code-reader-test--diagram-line explanation 101) t)
+    (set-window-point window (code-reader-test--diagram-line explanation 104))
+    (code-reader-diagram--show view "Sample" "/nonexistent/sample.mmd"
+                               (list explanation (window-point window) (window-start window))
+                               window nil "Parse error")
+    ;; The diagram window is selected now, as it is after v, so m runs in it.
+    (code-reader-diagram-toggle-split)
+    (code-reader-diagram--window view)))
+
+(ert-deftest code-reader-test-diagram-m-splits-the-pane-with-the-explanation-above ()
+  "m in the diagram puts the explanation above the picture, at the place it had."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number))))
+          (let* ((picture (code-reader-test--diagram-split-window view explanation))
+                 (top (code-reader-ui-explanation-window view)))
+            (should picture)
+            (should top)
+            (should (eq (window-in-direction 'below top) picture))
+            (should (eq (selected-window) picture))
+            (should (eq (window-buffer top) explanation))
+            (should (= (window-start top) (code-reader-test--diagram-line explanation 101)))
+            (should (= (window-point top) (code-reader-test--diagram-line explanation 104)))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-m-in-the-picture-shows-the-picture-alone-and-back ()
+  "m in the picture half shows the picture alone; m again splits it, with the explanation where it was."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number))))
+          (let ((picture (code-reader-test--diagram-split-window view explanation)))
+            (with-selected-window picture
+              (code-reader-diagram-toggle-split))
+            (should-not (code-reader-ui-explanation-window view))
+            (should (eq (window-buffer picture) (code-reader-diagram--buffer view)))
+            (should (eq (selected-window) picture))
+            (with-selected-window picture
+              (code-reader-diagram-toggle-split))
+            (let ((top (code-reader-ui-explanation-window view)))
+              (should top)
+              (should (eq (window-in-direction 'below top) (code-reader-diagram--window view)))
+              (should (= (window-point top) (code-reader-test--diagram-line explanation 104))))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-m-in-the-explanation-half-closes-the-picture-and-its-keys ()
+  "m in the explanation half of a split shows the explanation alone, and the picture's key table goes with it."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number))))
+          (code-reader-test--diagram-split-window view explanation)
+          (let ((top (code-reader-ui-explanation-window view)))
+            (with-selected-window top
+              (code-reader-diagram-toggle-split))
+            (should-not (code-reader-diagram--window view))
+            (should (eq (selected-window) top))
+            (should (eq (window-buffer top) explanation))
+            (should (= 1 (length (window-list nil 'no-minibuf))))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-m-in-the-full-explanation-does-nothing ()
+  "m in the explanation with no picture on screen changes nothing."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view))
+         (window (selected-window)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (set-window-buffer window explanation)
+          (with-selected-window window
+            (code-reader-diagram-toggle-split))
+          (should (eq (window-buffer window) explanation))
+          (should (= 1 (length (window-list nil 'no-minibuf)))))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-q-in-a-split-closes-the-picture-pane ()
+  "q in the picture half of a split closes that half, and the explanation fills the column."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number))))
+          (let ((picture (code-reader-test--diagram-split-window view explanation)))
+            (with-selected-window picture
+              (code-reader-diagram-back))
+            (should-not (code-reader-diagram--window view))
+            (let ((top (code-reader-ui-explanation-window view)))
+              (should top)
+              (should (eq (selected-window) top))
+              (should (= 1 (length (window-list nil 'no-minibuf))))
+              (should (= (window-point top) (code-reader-test--diagram-line explanation 104))))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-diagram-v-in-a-split-shows-the-picture-below-the-explanation ()
+  "v in the explanation half of a split draws the new picture in the half below, and the explanation stays."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (code-reader-state-directory dir)
+         (code-reader-mermaid-command (code-reader-test--fake-mmdc dir code-reader-test--mmdc-writes-png))
+         (explanation (generate-new-buffer " *cr-explanation*"))
+         (cache-path (expand-file-name "whole-file-English-abc.org" dir))
+         (view (code-reader-view--create :file "/nonexistent/sample.el"
+                                         :explanation-buffer explanation
+                                         :cache-path cache-path))
+         (code-reader-session--views (list view))
+         (window (selected-window)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-temp-file (expand-file-name "first.mmd" dir)
+            (insert "sequenceDiagram\n    A->>B: first\n"))
+          (with-temp-file (expand-file-name "second.mmd" dir)
+            (insert "sequenceDiagram\n    A->>B: second\n"))
+          (with-current-buffer explanation
+            (insert "** Question: first?\n  Diagram: [[file:first.mmd][First diagram]]\n"
+                    "** Question: second?\n  Diagram: [[file:second.mmd][Second diagram]]\n"))
+          (set-window-buffer window explanation)
+          (with-selected-window window
+            (set-window-point window (code-reader-test--diagram-line explanation 2))
+            (code-reader-diagram-show-at-point))
+          (should (code-reader-test--wait
+                   (lambda () (eq (window-buffer window) (code-reader-diagram--buffer view)))
+                   20))
+          (with-selected-window window
+            (code-reader-diagram-toggle-split))
+          (let ((top (code-reader-ui-explanation-window view))
+                (picture (code-reader-diagram--window view)))
+            (should (and top picture))
+            (with-selected-window top
+              (set-window-point top (code-reader-test--diagram-line explanation 4))
+              (code-reader-diagram-show-at-point))
+            (should (code-reader-test--wait
+                     (lambda ()
+                       (string-match-p "Second diagram"
+                                       (format "%s" (with-current-buffer (code-reader-diagram--buffer view)
+                                                      header-line-format))))
+                     20))
+            (should (eq (window-buffer top) explanation))
+            (should (eq (window-in-direction 'below top) (code-reader-diagram--window view)))
+            (should (eq (code-reader-diagram--window view) picture))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows)
+      (delete-directory dir t))))
 
 (defconst code-reader-test--png-base64
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
@@ -2606,6 +3150,115 @@ Return (EXPLANATION VIEW WINDOW DIAGRAM-BUFFER)."
                   (dotimes (_ 60) (with-selected-window window (code-reader-diagram-zoom-in)))
                   (should (= code-reader-diagram--zoom code-reader-diagram-zoom-max))
                   (should (equal header-line-format " Sample    zoom 800%")))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(defconst code-reader-test--answers-org
+  "* Lines 1-2 Greet
+:PROPERTIES:
+:KIND: section
+:SECTION_ID: s1
+:LINES: 1-2
+:END:
+  Says hello.
+** Question: How does it flow?
+:PROPERTIES:
+:KIND: question
+:CREATED: 2026-12-15T10:00:00.000001+00:00
+:END:
+  It shows the flow.
+*** Diagram: [[file:flow.mmd][Flow]]
+:PROPERTIES:
+:KIND: diagram
+:DIAGRAM: flow.mmd
+:END:
+**** Question: Who calls it?
+:PROPERTIES:
+:KIND: diagram_question
+:CREATED: 2026-12-15T10:05:00.000001+00:00
+:END:
+  The caller answers.
+** Question: Other?
+:PROPERTIES:
+:KIND: question
+:CREATED: 2026-12-15T10:09:00.000001+00:00
+:END:
+  Other answer.
+*** Diagram: [[file:other.mmd][Other]]
+:PROPERTIES:
+:KIND: diagram
+:DIAGRAM: other.mmd
+:END:
+"
+  "An explanation with two diagrams.  The question about flow.mmd asked last is nested under its node.")
+
+(ert-deftest code-reader-test-diagram-last-answer-is-the-latest-question-about-the-picture ()
+  "The answer to the last question about a diagram is found, also when it is nested under the diagram's node."
+  (with-temp-buffer
+    (org-mode)
+    (insert code-reader-test--answers-org)
+    (goto-char (point-min))
+    (should (equal (code-reader-diagram--last-answer-point "flow.mmd")
+                   (save-excursion (search-forward "The caller answers.") (line-beginning-position))))
+    (should (equal (code-reader-diagram--last-answer-point "other.mmd")
+                   (save-excursion (search-forward "Other answer.") (line-beginning-position))))
+    (should-not (code-reader-diagram--last-answer-point "missing.mmd"))))
+
+(ert-deftest code-reader-test-diagram-moves-in-a-split-put-the-explanation-at-the-last-answer ()
+  "In a split, zoom and pan put the explanation's point at the last answer about the picture.
+The focus stays on the picture."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram)
+                       (code-reader-test--diagram-on-screen picture "/nonexistent/flow.mmd")))
+            (unwind-protect
+                (progn
+                  (with-current-buffer explanation
+                    (org-mode)
+                    (insert code-reader-test--answers-org)
+                    (goto-char (point-min)))
+                  (with-selected-window window
+                    (code-reader-diagram-toggle-split))
+                  (let ((top (code-reader-ui-explanation-window view))
+                        (picture-window (code-reader-diagram--window view))
+                        (answer (with-current-buffer explanation
+                                  (save-excursion (goto-char (point-min))
+                                                  (search-forward "The caller answers.")
+                                                  (line-beginning-position)))))
+                    (should (and top picture-window))
+                    (with-selected-window picture-window
+                      (with-current-buffer explanation (goto-char (point-min)))
+                      (code-reader-diagram-zoom-in)
+                      (should (eq (selected-window) picture-window))
+                      (should (= (with-current-buffer explanation (point)) answer))
+                      (with-current-buffer explanation (goto-char (point-min)))
+                      (code-reader-diagram-pan-right)
+                      (should (eq (selected-window) picture-window))
+                      (should (= (with-current-buffer explanation (point)) answer)))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-moves-in-the-full-view-leave-the-explanation-alone ()
+  "In the full diagram view the explanation is not on screen, so a picture move does not move it."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram)
+                       (code-reader-test--diagram-on-screen picture "/nonexistent/flow.mmd")))
+            (unwind-protect
+                (progn
+                  (with-current-buffer explanation
+                    (org-mode)
+                    (insert code-reader-test--answers-org)
+                    (goto-char (point-min)))
+                  (with-selected-window window
+                    (code-reader-diagram-pan-right))
+                  (should (= (with-current-buffer explanation (point)) (point-min))))
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
 
@@ -2938,17 +3591,15 @@ number starts with waits for the next digit, RET opens what was typed, and DEL t
       (kill-buffer explanation)
       (delete-directory dir t))))
 
-(ert-deftest code-reader-test-diagram-a-asks-to-change-the-diagram ()
-  "In the diagram view, a is bound to the ask that changes the diagram."
-  (should (eq (lookup-key code-reader-diagram-mode-map "a") #'code-reader-diagram-ask))
-  (should (cl-find "a" code-reader-diagram-guide-rows
+(ert-deftest code-reader-test-diagram-c-asks-to-change-the-diagram ()
+  "In the diagram view, c is bound to the ask that changes the diagram."
+  (should (eq (lookup-key code-reader-diagram-mode-map "c") #'code-reader-diagram-change))
+  (should (cl-find "c" code-reader-diagram-guide-rows
                    :key (lambda (row) (car (car row)))
                    :test #'equal)))
 
-(ert-deftest code-reader-test-diagram-a-asks-in-visual-and-operator-state ()
-  "Under evil, a asks in motion, visual and operator state.
-Visual and operator state read a as the prefix of a text object, so the diagram
-binds its own a there too.  The diagram has no text to select."
+(ert-deftest code-reader-test-diagram-c-asks-in-motion-state ()
+  "Under evil, c asks to change the diagram in motion state, the state the diagram view is in."
   (skip-unless (locate-library "evil"))
   (require 'evil)
   (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
@@ -2956,10 +3607,8 @@ binds its own a there too.  The diagram has no text to select."
     (unwind-protect
         (with-current-buffer diagram
           (evil-local-mode 1)
-          (should (equal (mapcar (lambda (enter) (funcall enter) (key-binding "a"))
-                                 '(evil-motion-state evil-visual-state evil-operator-state))
-                         '(code-reader-diagram-ask code-reader-diagram-ask
-                                                   code-reader-diagram-ask))))
+          (evil-motion-state)
+          (should (eq (key-binding "c") #'code-reader-diagram-change)))
       (kill-buffer diagram))))
 
 (ert-deftest code-reader-test-chat-header-names-the-diagram-it-changes ()
@@ -3006,6 +3655,246 @@ binds its own a there too.  The diagram has no text to select."
   (let ((buffer (generate-new-buffer " *cr-diagram-gone*")))
     (kill-buffer buffer)
     (should-not (code-reader-diagram--after-change buffer (list :answer "Done." :diagrams nil)))))
+
+(ert-deftest code-reader-test-diagram-a-asks-about-the-diagram ()
+  "In the diagram view, a is bound to the question about the diagram, and the key table lists it."
+  (should (eq (lookup-key code-reader-diagram-mode-map "a") #'code-reader-diagram-ask))
+  (should (cl-find "a" code-reader-diagram-guide-rows
+                   :key (lambda (row) (car (cdr row)))
+                   :test #'equal))
+  (should (string-match-p "c: ask to change the diagram +| a: ask about the diagram"
+                          (mapconcat #'identity (code-reader-diagram--key-lines) "\n"))))
+
+(ert-deftest code-reader-test-diagram-a-asks-in-motion-state ()
+  "Under evil, a asks about the diagram in motion state, and c still asks to change it.
+a is not bound in visual state, so it does not ask about a selection."
+  (skip-unless (locate-library "evil"))
+  (require 'evil)
+  (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
+         (diagram (code-reader-diagram--buffer view)))
+    (unwind-protect
+        (with-current-buffer diagram
+          (evil-local-mode 1)
+          (evil-motion-state)
+          (should (eq (key-binding "a") #'code-reader-diagram-ask))
+          (should (eq (key-binding "c") #'code-reader-diagram-change))
+          (evil-visual-state)
+          (should-not (eq (key-binding "a") #'code-reader-diagram-ask)))
+      (kill-buffer diagram))))
+
+(ert-deftest code-reader-test-diagram-a-opens-a-question-box-and-c-still-opens-a-change-box ()
+  "a shows a question box in the key table's strip, and c shows the change box in the same place."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (progn
+                  (setf (code-reader-view-explanation-key view) code-reader-test--key)
+                  (with-current-buffer diagram
+                    (code-reader-diagram-ask))
+                  (let ((box (code-reader-chat--buffer-of view)))
+                    (should (eq (window-buffer (with-current-buffer diagram code-reader-diagram--keys-window)) box))
+                    (should (string-match-p "Question about diagram sample.mmd. The diagram is not changed."
+                                            (with-current-buffer box header-line-format)))
+                    (should (equal (plist-get (code-reader-chat--subject view) :kind) "question"))
+                    ;; The diagram stays in its window.
+                    (should (eq (window-buffer window) diagram)))
+                  (with-current-buffer diagram
+                    (code-reader-diagram-change))
+                  (let ((box (code-reader-chat--buffer-of view)))
+                    (should (eq (window-buffer (with-current-buffer diagram code-reader-diagram--keys-window)) box))
+                    (should (string-match-p "Change the diagram sample.mmd" (with-current-buffer box header-line-format)))
+                    (should (equal (plist-get (code-reader-chat--subject view) :kind) "change"))))
+              (when (buffer-live-p (code-reader-chat--buffer-of view))
+                (kill-buffer (code-reader-chat--buffer-of view)))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-chat-box-backspace-is-bound-to-the-close-command ()
+  "DEL and backspace in a question box run `code-reader-chat-backspace', also in evil insert state."
+  (should (eq (lookup-key code-reader-chat-mode-map (kbd "DEL")) #'code-reader-chat-backspace))
+  (should (eq (lookup-key code-reader-chat-mode-map (kbd "<backspace>")) #'code-reader-chat-backspace))
+  (skip-unless (locate-library "evil"))
+  (require 'evil)
+  (with-temp-buffer
+    (code-reader-chat-mode)
+    (evil-local-mode 1)
+    (evil-insert-state)
+    (should (eq (key-binding (kbd "DEL")) #'code-reader-chat-backspace))
+    (should (eq (key-binding (kbd "<backspace>")) #'code-reader-chat-backspace))))
+
+(ert-deftest code-reader-test-backspace-in-an-empty-box-closes-the-explanation-box ()
+  "In the explanation's question box, the first backspace on an empty box says so.
+A second one in a row closes the box: the panel goes away and the explanation has the focus."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-chat-focus)
+    (let ((box (code-reader-chat--buffer-of view))
+          (shown nil))
+      (should (eq (selected-window) (code-reader-chat-panel-window)))
+      (should (= (with-current-buffer box (point-min)) (with-current-buffer box (point-max))))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest args) (setq shown (apply #'format format args)))))
+        (let ((last-command nil))
+          (with-current-buffer box (code-reader-chat-backspace)))
+        (should (equal shown "Beginning of buffer"))
+        (should (eq (selected-window) (code-reader-chat-panel-window)))
+        (let ((last-command 'code-reader-chat-backspace))
+          (with-current-buffer box (code-reader-chat-backspace))))
+      (should-not (code-reader-chat-panel-window))
+      (should (eq (selected-window) exp-win)))))
+
+(ert-deftest code-reader-test-backspace-that-empties-the-box-does-not-close-it ()
+  "Deleting the last letter does not close the box.  Two backspaces on the empty box after it do."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (code-reader-chat-focus)
+    (let ((box (code-reader-chat--buffer-of view))
+          (previous nil))
+      (with-current-buffer box (insert "a"))
+      (cl-flet ((press ()
+                  (let ((last-command previous))
+                    (with-current-buffer box (code-reader-chat-backspace)))
+                  (setq previous 'code-reader-chat-backspace)))
+        (press)
+        (should (equal (with-current-buffer box (buffer-string)) ""))
+        (should (code-reader-chat-panel-window))
+        (press)
+        (should (code-reader-chat-panel-window))
+        (press)
+        (should-not (code-reader-chat-panel-window))))))
+
+(ert-deftest code-reader-test-backspace-in-an-empty-diagram-box-brings-the-key-table-back ()
+  "In a diagram's question box, two backspaces on an empty box show the key table again.
+The picture keeps the focus, and the box is not killed."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (progn
+                  (setf (code-reader-view-explanation-key view) code-reader-test--key)
+                  (with-current-buffer diagram
+                    (code-reader-diagram-ask))
+                  (let* ((box (code-reader-chat--buffer-of view))
+                         (strip (with-current-buffer diagram code-reader-diagram--keys-window)))
+                    (should (eq (window-buffer strip) box))
+                    (should (= (with-current-buffer box (point-min)) (with-current-buffer box (point-max))))
+                    (let ((last-command nil))
+                      (with-current-buffer box (code-reader-chat-backspace)))
+                    (should (eq (window-buffer strip) box))
+                    (let ((last-command 'code-reader-chat-backspace))
+                      (with-current-buffer box (code-reader-chat-backspace)))
+                    (should (eq (window-buffer strip)
+                                (with-current-buffer diagram (code-reader-diagram--keys-buffer))))
+                    (should (eq (selected-window) window))
+                    (should (eq (window-buffer window) diagram))))
+              (when (buffer-live-p (code-reader-chat--buffer-of view))
+                (kill-buffer (code-reader-chat--buffer-of view)))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-chat-question-header-says-the-diagram-is-not-changed ()
+  "The question box of a question about a diagram says that the diagram is not changed."
+  (let ((header (code-reader-chat--subject-header (list :diagram "x.mmd" :kind "question" :after #'ignore))))
+    (should (string-match-p "Question about diagram x.mmd. The diagram is not changed." header))
+    (should (string-match-p "RET sends" header))
+    (should-not (string-match-p "Change the diagram" header))))
+
+(ert-deftest code-reader-test-chat-diagram-question-request-has-the-change-fields ()
+  "A question about a diagram sends the fields of the change request, with the task diagram_question."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-question" t)))
+         (file (expand-file-name "a.el" dir))
+         (key (make-string 64 ?a)))
+    (with-temp-file file (insert "one\ntwo\n"))
+    (let* ((source (find-file-noselect file))
+           (view (code-reader-view--create :file file :project-root dir
+                                           :source-buffer source :explanation-key key)))
+      (unwind-protect
+          (let* ((change (code-reader-chat--modify-request view (list :diagram "x.mmd") "Add a retry" "c-9"))
+                 (question (code-reader-chat--question-request
+                            view (list :diagram "x.mmd" :kind "question") "Why a retry?" "q-9")))
+            (should (equal (plist-get change :task) "modify_diagram"))
+            (should (equal (plist-get question :task) "diagram_question"))
+            (should (equal (plist-get question :diagram) "x.mmd"))
+            (should (equal (plist-get question :file) file))
+            (should (equal (plist-get question :question) "Why a retry?"))
+            (should (equal (plist-get question :explanation_key) key))
+            (should (equal (plist-get question :id) "q-9"))
+            (should (string-suffix-p "#diagram-question-q-9" (plist-get question :view)))
+            ;; Every field of the change request is in the question request, with the same value.
+            (should (equal (cl-loop for k in question by #'cddr collect k)
+                           (cl-loop for k in change by #'cddr collect k)))
+            (dolist (field (cl-loop for k in change by #'cddr collect k))
+              (unless (memq field '(:id :task :view :question))
+                (should (equal (plist-get question field) (plist-get change field))))))
+        (kill-buffer source)
+        (delete-directory dir t)))))
+
+(ert-deftest code-reader-test-chat-diagram-box-sends-by-its-kind ()
+  "RET in a diagram's box sends diagram_question for a question, and modify_diagram for a change."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-send" t)))
+         (file (expand-file-name "a.el" dir))
+         (key (make-string 64 ?a)))
+    (with-temp-file file (insert "one\ntwo\n"))
+    (let* ((source (find-file-noselect file))
+           (view (code-reader-view--create :file file :project-root dir
+                                           :source-buffer source :explanation-key key))
+           (sent nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                    ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+            (dolist (case '(("question" . "diagram_question") (nil . "modify_diagram")))
+              (with-current-buffer (code-reader-chat--ensure-buffer view)
+                (erase-buffer)
+                (insert "Why a retry?")
+                (setq code-reader-chat--subject (list :diagram "x.mmd" :kind (car case)))
+                (code-reader-chat-send))
+              (should (equal (plist-get sent :task) (cdr case)))
+              (should (equal (plist-get sent :diagram) "x.mmd"))
+              (should (equal (plist-get sent :question) "Why a retry?"))
+              (setq code-reader-chat--pending nil
+                    code-reader-chat--subjects nil)))
+        (when (buffer-live-p (code-reader-view-chat-buffer view))
+          (kill-buffer (code-reader-view-chat-buffer view)))
+        (kill-buffer source)
+        (delete-directory dir t)))))
+
+(ert-deftest code-reader-test-diagram-question-answer-is-added-to-the-explanation ()
+  "The answer to a question about a diagram is shown in the explanation, and the diagram's after is told."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (let* ((seen nil)
+           (subject (list :diagram "x.mmd" :kind "question" :after (lambda (event) (setq seen event))))
+           (document (concat (code-reader-test--document code-reader-test--window-sections)
+                             "* Diagram question\n  :PROPERTIES:\n  :KIND: question\n  :END:\n"
+                             "  The retry is for timeouts.\n\n")))
+      (push (cons "dq-1" view) code-reader-chat--pending)
+      (push (cons "dq-1" subject) code-reader-chat--subjects)
+      (code-reader-session-handle-event
+       (list :type "result" :id "dq-1" :task "diagram_question"
+             :explanation_key code-reader-test--key
+             :sections code-reader-test--window-sections
+             :document document))
+      (should (equal (code-reader-view-explanation-key view) code-reader-test--key))
+      (should (string-match-p "The retry is for timeouts." (code-reader-view-document view)))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should (save-excursion (goto-char (point-min))
+                                (search-forward "The retry is for timeouts." nil t))))
+      (should (equal (plist-get seen :task) "diagram_question"))
+      (should-not code-reader-chat--pending)
+      (should-not code-reader-chat--subjects))))
+
+(ert-deftest code-reader-test-diagram-question-answer-is-announced-and-the-picture-kept ()
+  "The answer to a question about a diagram is announced in the message log, and the picture is not drawn again."
+  (cl-letf (((symbol-function 'code-reader-diagram--reopen)
+             (lambda (_buffer) (error "A question must not redraw the diagram"))))
+    (let ((inhibit-message t))
+      (code-reader-diagram--after-question nil (list :answer "Yes."))))
+  (with-current-buffer (messages-buffer)
+    (should (string-match-p "Code Reader: answer added under the diagram\n\\'" (buffer-string)))))
 
 ;;; Changed files
 
@@ -3361,6 +4250,49 @@ The diagram's link line is in view, so v can open it."
       (re-search-forward "The change adds a retry")
       (should (code-reader-ui-in-changed-section-p))
       (should-not (code-reader-ui-in-changed-files-p)))))
+
+(ert-deftest code-reader-test-d-on-a-question-under-a-diagram-deletes-it-after-a-yes-or-no ()
+  "d on a question under a diagram's node asks yes or no.  No sends nothing.  Yes asks the
+engine to delete that question, named by its time and its diagram, and it leaves the pane."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (with-current-buffer (code-reader-view-explanation-buffer view)
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert code-reader-test--answers-org)))
+    (let ((sent nil))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (goto-char (point-min))
+        (search-forward "Who calls it?")
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) nil))
+                  ((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-delete-question)))
+      (should-not sent)
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should (string-match-p "Who calls it\\?" (buffer-string))))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (goto-char (point-min))
+        (search-forward "Who calls it?")
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) t))
+                  ((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-delete-question)))
+      (should (equal (plist-get sent :task) "delete_diagram_question"))
+      (should (equal (plist-get sent :question_at) "2026-12-15T10:05:00.000001+00:00"))
+      (should (equal (plist-get sent :diagram) "flow.mmd"))
+      (should (equal (plist-get sent :explanation_key) code-reader-test--key))
+      (should (= (length code-reader-session--delete-requests) 1))
+      (code-reader-session-handle-event
+       (list :type "result" :id (plist-get sent :id) :task "delete_diagram_question"
+             :explanation_key code-reader-test--key
+             :sections code-reader-test--window-sections
+             :document (string-replace
+                        "**** Question: Who calls it?\n:PROPERTIES:\n:KIND: diagram_question\n:CREATED: 2026-12-15T10:05:00.000001+00:00\n:END:\n  The caller answers.\n"
+                        "" code-reader-test--answers-org)))
+      (should-not code-reader-session--delete-requests)
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should-not (string-match-p "Who calls it" (buffer-string)))
+        (should (string-match-p "Flow" (buffer-string)))))))
 
 (ert-deftest code-reader-test-d-on-a-changed-answer-deletes-it-after-a-yes-or-no ()
   "d on an answer under the Changed files list asks yes or no.  No sends nothing.  Yes asks the

@@ -186,6 +186,8 @@ def _modify_structured(mode: str) -> dict:
 def _structured(prompt: str, mode: str) -> dict:
     if "Task: change a diagram" in prompt:
         return _modify_structured(mode)
+    if "Task: answer a question about one diagram" in prompt:
+        return {"answer": "The checkout service calls it.", "diagrams": []}
     if "Detail task:" in prompt:
         return _detail_structured(prompt, mode)
     if "Section refresh:" in prompt:

@@ -98,7 +98,7 @@ class Diagram:
     @property
     def file_text(self) -> str:
         """The text of the .mmd file: the Mermaid source, then one jump comment per link."""
-        return with_jump_comments(self.mermaid, self.links)
+        return with_jump_comments(escape_statement_ends(self.mermaid), self.links)
 
 
 def diagram_slug(raw: object) -> str:
@@ -236,6 +236,31 @@ def normalize_diagrams(structured: dict[str, Any], *, file_links: bool = False) 
     if dropped:
         log.warning("dropped %d invalid or extra diagram(s) from the answer", dropped)
     return diagrams
+
+
+# Mermaid reads "#name;" as an entity code, whatever the name: #59;, #quot;, #amp;, and
+# also a colour such as #fff; in a style line. Its word characters are these.
+_ESCAPED_ENTITY = re.compile(r"(#[A-Za-z0-9_]+)#59;")  # #quot#59; from an earlier escape
+_ENTITY_OR_SEMICOLON = re.compile(r"(#[A-Za-z0-9_]+;)|;")
+
+
+def escape_statement_ends(mermaid: str) -> str:
+    """Return MERMAID with each semicolon outside a ``%%`` comment written as ``#59;``.
+
+    Mermaid reads a semicolon as the end of a statement, so a label such as
+    ``Note over P: one; two`` makes the diagram fail to parse. The entity code ``#59;``
+    draws the same character, so the diagram keeps its meaning. A semicolon that ends an
+    entity code, such as the one in ``#quot;``, is part of the code, so it stays. A code
+    escaped by an earlier version, ``#quot#59;``, is written back as ``#quot;``.
+    """
+    lines = []
+    for line in mermaid.split("\n"):
+        if line.lstrip().startswith("%%"):
+            lines.append(line)
+        else:
+            repaired = _ESCAPED_ENTITY.sub(r"\1;", line)
+            lines.append(_ENTITY_OR_SEMICOLON.sub(lambda m: m.group(1) or "#59;", repaired))
+    return "\n".join(lines)
 
 
 def with_jump_comments(mermaid: str, links: tuple[Link, ...] | list[Link]) -> str:

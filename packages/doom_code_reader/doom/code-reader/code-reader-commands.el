@@ -275,21 +275,30 @@ elsewhere.  The file is the explanation as an Org document."
            (call-process-region (point-min) (point-max) "pbcopy")))))
 
 (defun code-reader-commands--heading-question-at-point ()
-  "Return a plist (:created :text :section) for the \"** Question:\" heading at point, or nil.
-Point is on a question when the nearest heading is a \"** Question:\" heading of the
-explanation.  CREATED is its CREATED time, which identifies it to the engine."
+  "Return the question whose heading is at point, or nil.
+That is a \"** Question:\" heading of the explanation, returned as (:created :text :section),
+or a question under a diagram's node (KIND diagram_question), returned as (:created :text
+:diagram), where DIAGRAM is the diagram's file name.  CREATED is the question's CREATED
+time, which identifies it to the engine."
   (save-excursion
     (condition-case nil
         (progn
           (org-back-to-heading t)
-          (when (equal (org-entry-get nil "KIND") "question")
-            (let ((created (org-entry-get nil "CREATED"))
-                  (heading (org-get-heading t t t t)))
-              (org-up-heading-safe)
-              (when created
-                (list :created created
-                      :text (string-trim (replace-regexp-in-string "\\`Question: *" "" heading))
-                      :section (org-entry-get nil "SECTION_ID"))))))
+          (let ((kind (org-entry-get nil "KIND")))
+            (when (member kind '("question" "diagram_question"))
+              (let ((created (org-entry-get nil "CREATED"))
+                    (heading (org-get-heading t t t t)))
+                (org-up-heading-safe)
+                (when created
+                  (if (equal kind "question")
+                      (list :created created
+                            :text (string-trim (replace-regexp-in-string "\\`Question: *" "" heading))
+                            :section (org-entry-get nil "SECTION_ID"))
+                    (let ((diagram (org-entry-get nil "DIAGRAM")))
+                      (when (and diagram (not (string-empty-p diagram)))
+                        (list :created created
+                              :text (string-trim (replace-regexp-in-string "\\`Question: *" "" heading))
+                              :diagram diagram)))))))))
       (error nil))))
 
 (defconst code-reader-commands--line-question-regexp
@@ -329,7 +338,8 @@ That is a \"** Question:\" heading, or a question about a line of the detail exp
 (defun code-reader-delete-question ()
   "Delete the question at point, or the answer under the Changed files list at
 point, after asking.  Point must be on a \"** Question:\" heading or in its
-text, or on an answer's heading or in its text under the Changed files list.
+text, on a question under a diagram's node, or on an answer's heading or in its
+text under the Changed files list.
 The answer's diagram file goes with it.  It cannot be undone."
   (interactive)
   (let ((view (code-reader-commands--existing-view))
@@ -342,13 +352,19 @@ The answer's diagram file goes with it.  It cannot be undone."
       (let ((question (code-reader-commands--question-at-point)))
         (unless question
           (user-error "Code Reader: point is not on a question or an answer"))
-        (let ((section (code-reader-session-section-by-id view (plist-get question :section))))
-          (unless section
-            (user-error "Code Reader: that question's section is no longer in the explanation"))
-          (if (y-or-n-p (format "Delete the question \"%s\"? It is removed from the saved file, and cannot be undone. "
-                                (truncate-string-to-width (plist-get question :text) 60 nil nil "...")))
-              (code-reader-session-delete-question view section (plist-get question :created))
-            (message "Code Reader: question kept")))))))
+        (if (plist-get question :diagram)
+            (if (y-or-n-p (format "Delete the question \"%s\"? It is removed from the saved file, and cannot be undone. "
+                                  (truncate-string-to-width (plist-get question :text) 60 nil nil "...")))
+                (code-reader-session-delete-diagram-question
+                 view (plist-get question :created) (plist-get question :diagram))
+              (message "Code Reader: question kept"))
+          (let ((section (code-reader-session-section-by-id view (plist-get question :section))))
+            (unless section
+              (user-error "Code Reader: that question's section is no longer in the explanation"))
+            (if (y-or-n-p (format "Delete the question \"%s\"? It is removed from the saved file, and cannot be undone. "
+                                  (truncate-string-to-width (plist-get question :text) 60 nil nil "...")))
+                (code-reader-session-delete-question view section (plist-get question :created))
+              (message "Code Reader: question kept"))))))))
 
 (defun code-reader-toggle-panel ()
   "Show or hide the explanation pane.  The explanation is kept while hidden."
