@@ -119,7 +119,8 @@ It has no folder part, so it stays in the explanation's folder.")
     (("click" . "open the code behind it") . ("e" . "open the Mermaid source"))
     (("0-9" . "type the number of a part") . ("RET" . "open the code of that number"))
     (("c" . "ask to change the diagram") . ("a" . "ask about the diagram"))
-    (("m" . "split with the explanation") . ("DEL" . "take back a digit")))
+    (("m" . "split with the explanation") . ("DEL" . "take back a digit"))
+    (("x" . "copy for GitHub") . nil))
   "Rows of the key table under a diagram.  Each cell is (KEY . TEXT), or nil.")
 
 (defvar-local code-reader-diagram--view nil
@@ -1390,6 +1391,136 @@ picture as it was."
       (find-file-other-window code-reader-diagram--source)
     (user-error "Code Reader: no diagram source here")))
 
+;;; Export for GitHub
+
+(declare-function code-reader-commands--copy-to-clipboard "code-reader-commands" (text))
+
+(defcustom code-reader-diagram-gh-program "gh"
+  "The GitHub CLI, used to find the pull request that holds a diagram's commit."
+  :type 'string
+  :group 'code-reader)
+
+(defun code-reader-diagram--commit-in-path (source)
+  "Return the commit whose folder holds the Mermaid SOURCE, or nil.
+A diagram of the Changed files list is kept in the folder of its commit."
+  (when (string-match "/commits/\\([0-9a-f]\\{40\\}\\)/" source)
+    (match-string 1 source)))
+
+(defun code-reader-diagram--git (root &rest args)
+  "Return the output of git ARGS in ROOT, trimmed, or nil when git fails."
+  (with-temp-buffer
+    (when (eq 0 (ignore-errors (apply #'call-process "git" nil t nil "-C" root args)))
+      (let ((output (string-trim (buffer-string))))
+        (and (not (string-empty-p output)) output)))))
+
+(defun code-reader-diagram--github-repo-from-url (url)
+  "Return (OWNER . REPO) for the GitHub repository at URL, or nil.
+URL may be an SSH or an HTTPS address, with or without the .git suffix."
+  (when (and url (string-match "github\\.com[:/]\\([^/]+\\)/\\(.+?\\)\\(\\.git\\)?/?\\'" url))
+    (cons (match-string 1 url) (match-string 2 url))))
+
+(defun code-reader-diagram--github-repo (root)
+  "Return (OWNER . REPO) for the GitHub origin of the project ROOT, or nil."
+  (code-reader-diagram--github-repo-from-url
+   (code-reader-diagram--git root "remote" "get-url" "origin")))
+
+(defun code-reader-diagram--pull-request-number (owner repo sha)
+  "Return the number of the pull request that holds commit SHA, or nil.
+An open pull request comes first.  Without one, the first listed is used.
+A failed GitHub CLI call, or a commit in no pull request, gives nil."
+  (let ((output (with-temp-buffer
+                  (when (eq 0 (ignore-errors
+                                (call-process code-reader-diagram-gh-program nil t nil "api"
+                                              (format "repos/%s/%s/commits/%s/pulls" owner repo sha)
+                                              "--jq" ".[] | \"\\(.state) \\(.number)\"")))
+                    (buffer-string)))))
+    (when output
+      (let* ((rows (delq nil (mapcar (lambda (line)
+                                       (let ((text (string-trim line)))
+                                         (when (string-match "\\`\\([a-z]+\\) \\([0-9]+\\)\\'" text)
+                                           (cons (match-string 1 text) (match-string 2 text)))))
+                                     (split-string output "\n" t))))
+             (row (or (assoc "open" rows) (car rows))))
+        (cdr row)))))
+
+(defun code-reader-diagram--ask-pull-request (sha)
+  "Ask for the number of the pull request of commit SHA.
+Return the number as a string."
+  (let ((text (string-trim (read-string (format "Pull request number for commit %s: "
+                                                 (substring sha 0 7))))))
+    (unless (string-match-p "\\`[0-9]+\\'" text)
+      (user-error "Code Reader: no pull request number, so nothing was copied"))
+    text))
+
+(defun code-reader-diagram--github-flowchart-p (text)
+  "Return non-nil when the Mermaid TEXT is a flowchart.
+Only a flowchart takes the click links that GitHub draws here."
+  (string-match-p "\\`[ \t\n]*\\(flowchart\\|graph\\)\\_>" text))
+
+(defun code-reader-diagram--github-clicks (links owner repo number)
+  "Return one Mermaid click line for each element of LINKS.
+Each line opens the diff of the link's file in pull request NUMBER.
+GitHub names a file's diff with diff- and the SHA-256 of its path.
+An element that is not a node name gets no line.  The first link of an
+element is the one kept."
+  (let (seen clicks)
+    (dolist (link links)
+      (let ((element (plist-get link :element))
+            (file (plist-get link :file)))
+        (when (and (string-match-p "\\`[A-Za-z][A-Za-z0-9_]*\\'" element)
+                   (not (member element seen)))
+          (push element seen)
+          (push (format "click %s href \"https://github.com/%s/%s/pull/%s/changes#diff-%s\" \"Open %s diff\""
+                        element owner repo number (secure-hash 'sha256 file)
+                        (string-replace "\"" "'" (file-name-nondirectory file)))
+                clicks))))
+    (nreverse clicks)))
+
+(defun code-reader-diagram--github-markdown (source owner repo number)
+  "Return the Mermaid SOURCE as a GitHub mermaid block.
+Click links to pull request NUMBER are added to a flowchart.  The text is
+the one the diagram is drawn from, with its semicolons escaped, and the
+%% jump lines stay."
+  (let* ((body (string-trim-right (code-reader-diagram--mermaid-text
+                                   (code-reader-diagram--file-text source))))
+         (clicks (when (code-reader-diagram--github-flowchart-p body)
+                   (code-reader-diagram--github-clicks
+                    (code-reader-diagram--links source) owner repo number))))
+    (concat "```mermaid\n" body "\n"
+            (mapconcat (lambda (line) (concat line "\n")) clicks "")
+            "```\n")))
+
+(defun code-reader-diagram-export-github ()
+  "Copy this diagram for GitHub, as a mermaid block.
+Each element with a code link gets a click link to its file's diff in the
+pull request of the diagram's commit.  That pull request is looked up from
+the commit with the GitHub CLI, and asked for when the commit is in none.
+The text goes to the kill ring and the clipboard."
+  (interactive)
+  (let* ((source code-reader-diagram--source)
+         (view code-reader-diagram--view)
+         (root (and view (code-reader-view-project-root view))))
+    (unless source (user-error "Code Reader: no diagram source here"))
+    (unless root (user-error "Code Reader: this diagram has no project"))
+    (let* ((sha (or (code-reader-diagram--commit-in-path source)
+                    (code-reader-diagram--git root "rev-parse" "--verify" "-q" "HEAD^{commit}")
+                    (user-error "Code Reader: cannot find the commit of this diagram")))
+           (repo (or (code-reader-diagram--github-repo root)
+                     (user-error "Code Reader: the origin of this project is not a GitHub repository")))
+           (number (or (code-reader-diagram--pull-request-number (car repo) (cdr repo) sha)
+                       (code-reader-diagram--ask-pull-request sha)))
+           (markdown (code-reader-diagram--github-markdown source (car repo) (cdr repo) number))
+           (links (cl-count-if (lambda (line) (string-prefix-p "click " line))
+                               (split-string markdown "\n"))))
+      (kill-new markdown)
+      (code-reader-commands--copy-to-clipboard markdown)
+      (message "Code Reader: diagram copied for GitHub (pull request %s, %d link%s%s)"
+               number links (if (= links 1) "" "s")
+               (if (code-reader-diagram--github-flowchart-p
+                    (code-reader-diagram--file-text source))
+                   ""
+                 ", no links: GitHub takes them only in a flowchart")))))
+
 (defvar code-reader-diagram-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map special-mode-map)
@@ -1419,6 +1550,7 @@ m splits the pane with the explanation above the picture."
 (define-key code-reader-diagram-mode-map (kbd "DEL") #'code-reader-diagram-delete-digit)
 (define-key code-reader-diagram-mode-map "a" #'code-reader-diagram-ask)
 (define-key code-reader-diagram-mode-map "c" #'code-reader-diagram-change)
+(define-key code-reader-diagram-mode-map "x" #'code-reader-diagram-export-github)
 (define-key code-reader-diagram-mode-map "m" #'code-reader-diagram-toggle-split)
 (define-key code-reader-explanation-mode-map "v" #'code-reader-diagram-show-at-point)
 (define-key code-reader-explanation-mode-map "m" #'code-reader-diagram-toggle-split)
@@ -1447,7 +1579,8 @@ m splits the pane with the explanation above the picture."
       (kbd "RET") #'code-reader-diagram-open-typed
       (kbd "DEL") #'code-reader-diagram-delete-digit
       "a" #'code-reader-diagram-ask
-      "c" #'code-reader-diagram-change)))
+      "c" #'code-reader-diagram-change
+      "x" #'code-reader-diagram-export-github)))
 
 ;;; Remote clients (w_emacs_remote)
 

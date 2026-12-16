@@ -2614,6 +2614,137 @@ The saved file keeps its text."
       (delete-other-windows)
       (delete-directory dir t))))
 
+(defconst code-reader-test--export-source
+  "flowchart TD\n A[\"Application server\"] --> D[\"[5] POST pay-runs\"]\n%% jump {\"element\":\"D\",\"file\":\"config/egress-stub/presets/crezco/default.json\",\"line\":54,\"number\":5}\n"
+  "A flowchart with one code link, as the engine writes it.")
+
+(ert-deftest code-reader-test-diagram-export-github-links-each-element-to-its-diff ()
+  "A linked element gets a click line to its file's diff, with the anchor GitHub uses."
+  (let* ((dir (make-temp-file "cr-export" t))
+         (source (expand-file-name "d.mmd" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert code-reader-test--export-source))
+          (should (equal (code-reader-diagram--github-markdown source "EH-POC" "agent-sandbox" "3499")
+                         (concat "```mermaid\n"
+                                 "flowchart TD\n A[\"Application server\"] --> D[\"[5] POST pay-runs\"]\n"
+                                 "%% jump {\"element\":\"D\",\"file\":\"config/egress-stub/presets/crezco/default.json\",\"line\":54,\"number\":5}\n"
+                                 "click D href \"https://github.com/EH-POC/agent-sandbox/pull/3499/changes#diff-d3c9fc7a71581245a4b991eb662f0f4976111cecbb85c22eb6c8cade5e686d95\" \"Open default.json diff\"\n"
+                                 "```\n"))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-export-github-adds-no-click-to-a-sequence-diagram ()
+  "Mermaid rejects click in a sequence diagram, so that diagram is copied without links."
+  (let* ((dir (make-temp-file "cr-export" t))
+         (source (expand-file-name "s.mmd" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file source
+            (insert "sequenceDiagram\n  participant P\n  P->>P: go\n"
+                    "%% jump {\"element\":\"P\",\"file\":\"cmd/proxy.go\",\"line\":3,\"number\":1}\n"))
+          (should-not (string-match-p "^click " (code-reader-diagram--github-markdown
+                                                 source "EH-POC" "agent-sandbox" "3499"))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-export-github-reads-the-commit-and-the-repository ()
+  "The commit comes from the folder of a Changed files diagram; the repository from an SSH or HTTPS origin."
+  (should (equal (code-reader-diagram--commit-in-path
+                  "/cache/commits/f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c/crezco-echo-flow-2.mmd")
+                 "f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c"))
+  (should-not (code-reader-diagram--commit-in-path "/cache/cmd/proxy.go/abc/flow.mmd"))
+  (should (equal (code-reader-diagram--github-repo-from-url "git@github.com:EH-POC/agent-sandbox.git")
+                 '("EH-POC" . "agent-sandbox")))
+  (should (equal (code-reader-diagram--github-repo-from-url "https://github.com/EH-POC/agent-sandbox")
+                 '("EH-POC" . "agent-sandbox")))
+  (should-not (code-reader-diagram--github-repo-from-url "git@gitlab.com:team/app.git")))
+
+(defun code-reader-test--fake-gh (dir name body)
+  "Write a fake GitHub CLI called NAME in DIR, running the shell BODY, and return its path."
+  (let ((path (expand-file-name name dir)))
+    (with-temp-file path (insert "#!/bin/sh\n" body "\n"))
+    (set-file-modes path #o755)
+    path))
+
+(ert-deftest code-reader-test-diagram-export-github-finds-the-pull-request-of-the-commit ()
+  "The pull request is the open one when there is one, else the first listed; none or a failure gives nil."
+  (let ((dir (make-temp-file "cr-gh" t))
+        (api "[ \"$2\" = \"repos/EH-POC/agent-sandbox/commits/abc/pulls\" ] || exit 2\n"))
+    (unwind-protect
+        (progn
+          (let ((code-reader-diagram-gh-program
+                 (code-reader-test--fake-gh dir "open-first" (concat api "echo 'closed 3499'\necho 'open 3500'"))))
+            (should (equal (code-reader-diagram--pull-request-number "EH-POC" "agent-sandbox" "abc") "3500")))
+          (let ((code-reader-diagram-gh-program
+                 (code-reader-test--fake-gh dir "closed-only" (concat api "echo 'closed 3499'"))))
+            (should (equal (code-reader-diagram--pull-request-number "EH-POC" "agent-sandbox" "abc") "3499")))
+          (let ((code-reader-diagram-gh-program
+                 (code-reader-test--fake-gh dir "none" (concat api "true"))))
+            (should-not (code-reader-diagram--pull-request-number "EH-POC" "agent-sandbox" "abc")))
+          (let ((code-reader-diagram-gh-program
+                 (code-reader-test--fake-gh dir "fails" "exit 1")))
+            (should-not (code-reader-diagram--pull-request-number "EH-POC" "agent-sandbox" "abc"))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-export-github-asks-for-a-number-and-refuses-none ()
+  "The typed number is returned trimmed, and an empty answer is refused."
+  (cl-letf (((symbol-function 'read-string) (lambda (&rest _) " 42 ")))
+    (should (equal (code-reader-diagram--ask-pull-request "f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c") "42")))
+  (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "")))
+    (should-error (code-reader-diagram--ask-pull-request "f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c")
+                  :type 'user-error)))
+
+(ert-deftest code-reader-test-diagram-export-github-copies-the-block-with-the-pull-request-number ()
+  "x copies the block to the kill ring and the clipboard, with the number the lookup found."
+  (let* ((dir (make-temp-file "cr-export" t))
+         (folder (expand-file-name "commits/f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c" dir))
+         (source (expand-file-name "crezco-echo-flow-2.mmd" folder))
+         (copied nil)
+         (kill-ring nil))
+    (unwind-protect
+        (progn
+          (make-directory folder t)
+          (with-temp-file source (insert code-reader-test--export-source))
+          (let ((view (code-reader-view--create :project-root dir)))
+            (cl-letf (((symbol-function 'code-reader-diagram--github-repo)
+                       (lambda (_root) '("EH-POC" . "agent-sandbox")))
+                      ((symbol-function 'code-reader-diagram--pull-request-number)
+                       (lambda (owner repo sha)
+                         (and (equal owner "EH-POC") (equal repo "agent-sandbox")
+                              (equal sha "f00c75305bf610daf9d25ac1d99d2cd2ca80dd1c")
+                              "3499")))
+                      ((symbol-function 'code-reader-commands--copy-to-clipboard)
+                       (lambda (text) (setq copied text))))
+              (with-temp-buffer
+                (code-reader-diagram-mode)
+                (setq-local code-reader-diagram--source source)
+                (setq-local code-reader-diagram--view view)
+                (code-reader-diagram-export-github))))
+          (should (string-prefix-p "```mermaid\n" (car kill-ring)))
+          (should (equal copied (car kill-ring)))
+          (should (string-match-p "pull/3499/changes#diff-d3c9fc7a" copied)))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-export-github-is-bound-to-x-and-in-the-key-table ()
+  "x copies the diagram for GitHub in the diagram view, and the key table lists it."
+  (should (eq (lookup-key code-reader-diagram-mode-map "x") #'code-reader-diagram-export-github))
+  (should (cl-some (lambda (row)
+                     (cl-some (lambda (cell) (and cell (equal (car cell) "x")))
+                              (list (car row) (cdr row))))
+                   code-reader-diagram-guide-rows)))
+
+(ert-deftest code-reader-test-diagram-export-github-x-works-in-motion-state ()
+  "Under evil, x copies the diagram for GitHub in motion state, the state the diagram view is in."
+  (skip-unless (locate-library "evil"))
+  (require 'evil)
+  (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
+         (diagram (code-reader-diagram--buffer view)))
+    (unwind-protect
+        (with-current-buffer diagram
+          (evil-local-mode 1)
+          (evil-motion-state)
+          (should (eq (key-binding "x") #'code-reader-diagram-export-github)))
+      (kill-buffer diagram))))
+
 (ert-deftest code-reader-test-diagram-keys-are-bound ()
   "v shows a diagram in the explanation; in the diagram view q quits, + and - zoom, hjkl move, e opens the source."
   (should (eq (lookup-key code-reader-explanation-mode-map "v") #'code-reader-diagram-show-at-point))

@@ -358,6 +358,15 @@ link line to draw that diagram in the lower half. `m` in the picture half shows 
 and `m` in the explanation half shows the explanation alone and closes the picture. `q` in the
 picture half also closes it. In the full explanation, `m` does nothing.
 
+**Copying for GitHub.** Press `x` in the picture to copy the diagram to the clipboard as a Mermaid
+code block, ready to paste into a comment or a pull request description. Each element
+with a code link gets a click link to its file's diff in a pull request. The commit is the one
+the diagram belongs to: for a diagram of the Changed files list, the commit of its folder, and
+otherwise the checked-out commit. The pull request is found with the GitHub CLI (`gh`) for that
+commit, preferring an open one. If the commit is in no pull request, Code Reader asks for the
+number. Elements without a code link stay plain. Mermaid draws click links only in a flowchart,
+so a sequence diagram is copied without them. The program is `code-reader-diagram-gh-program`.
+
 A key table under the picture lists its keys. It goes at the next key you type, in the picture or
 in the explanation, and it comes back with the picture, when `v` or `m` shows one. `+` and `-` zoom the picture in and out, by
 25% a step, from 20% to 800%. Zooming in draws the diagram again at a higher resolution, in
