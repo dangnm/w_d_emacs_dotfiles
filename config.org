@@ -385,6 +385,12 @@ iTerm2 -> Preferences -> Selection -> [check] Applications in terminal may acces
 (require 'w-buffer-resize nil t)
 (map! :leader :desc "Resize horizontal" "w,h" #'w-buffer-resize-horizontal)
 (map! :leader :desc "Resize vertical" "w,v" #'w-buffer-resize-vertical)
+
+(setq w-buffer-rotate-path (format "%s/packages/w_buffer_rotate" w-dotfiles-folder-path))
+(add-to-list 'load-path w-buffer-rotate-path)
+(require 'w-buffer-rotate nil t)
+(map! :leader :desc "Rotate buffers left" "w,rl" #'w-buffer-rotate-left)
+(map! :leader :desc "Rotate buffers right" "w,rr" #'w-buffer-rotate-right)
 #+END_SRC
 
 ** Jump binding
