@@ -947,11 +947,41 @@ the picture is measured."
                      (error (setq code-reader-diagram--map-error (error-message-string err))))
                  (setq code-reader-diagram--map-error error-text))))))))))
 
+(declare-function code-reader-open "code-reader-commands" ())
+
+(defun code-reader-diagram--explanation-window-p (window)
+  "Return non-nil when WINDOW shows a Code Reader explanation."
+  (with-current-buffer (window-buffer window)
+    (derived-mode-p 'code-reader-explanation-mode)))
+
+(defun code-reader-diagram--explanation-pane (diagram-window)
+  "Return the explanation window for the picture in DIAGRAM-WINDOW, or nil.
+The window above the picture is preferred, else the first explanation window
+on screen.  A window showing any other buffer is never taken over."
+  (seq-find #'code-reader-diagram--explanation-window-p
+            (delq nil (cons (window-in-direction 'above diagram-window)
+                            (window-list nil 'no-minibuf)))))
+
+(defun code-reader-diagram--show-explanation-of (buffer diagram-window)
+  "Show the explanation of BUFFER's file in the pane above DIAGRAM-WINDOW.
+Nothing changes when no explanation is on screen.  The file's own explanation
+buffer goes into that pane, and the file is then opened as `code-reader-open'
+opens it: its saved explanation is shown, or the engine writes one when there
+is none.  A file whose explanation is already shown, or still being written, is
+not asked again."
+  (let ((pane (code-reader-diagram--explanation-pane diagram-window)))
+    (when pane
+      (set-window-buffer pane (code-reader-ui-explanation-buffer
+                               (code-reader-session-view-for buffer)))
+      (with-current-buffer buffer
+        (code-reader-open)))))
+
 (defun code-reader-diagram--jump (view diagram-window file line element &optional approximate)
   "Show FILE, a project file, at LINE in the window left of DIAGRAM-WINDOW.
 FILE is relative to VIEW's project root, or an absolute path.  The line is pulsed
 so that it can be seen.  ELEMENT names the part of the diagram that was clicked,
-for the message.
+for the message.  The explanation pane above the picture is switched to FILE too
+\(see `code-reader-diagram--show-explanation-of').
 The diagram keeps the focus, so the next click works without a key."
   (let* ((path (expand-file-name file (code-reader-view-project-root view)))
          (buffer (if (file-readable-p path)
@@ -971,6 +1001,7 @@ The diagram keeps the focus, so the next click works without a key."
       (recenter)
       (when (fboundp 'pulse-momentary-highlight-one-line)
         (pulse-momentary-highlight-one-line position)))
+    (code-reader-diagram--show-explanation-of buffer diagram-window)
     (message "Code Reader: %s, line %d%s%s" file line
              (if element (format " (%s)" element) "")
              (if approximate " - approximate, the line of the class it goes into" ""))))
