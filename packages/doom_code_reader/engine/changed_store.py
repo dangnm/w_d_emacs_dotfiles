@@ -5,10 +5,10 @@ the questions asked about them. So they are kept in a store, the file ``changed_
 commit's folder (see engine/cache.py), with the diagrams of its answers beside it.
 
 An explanation takes its list and answers from the store, and copies their diagrams into its own
-folder, where its links find them. A question or a diagram is written to the store first, and then
-copied out to the explanation that asked. The other explanations of the same content take the
-store's answers the next time their list is worked out (a new explanation, a full refresh, D or s).
-Deleting an answer also removes its copies from the other explanations at once.
+folder, where its links find them. Every change to the list is written to the store first, and then
+pulled into the explanation that made it. A saved explanation is pulled again whenever it is shown,
+so the other explanations of the same commit show the store's list and answers too. Deleting an
+answer also removes its copies from the other explanations at once.
 
 An answer is identified by its CREATED time, its question and its heading (the diagram's title). A
 copy keeps all three, though its file name may differ, so the heading is what matches it.
@@ -172,8 +172,9 @@ def pull(cache: ExplanationCache, store_folder: Path, path: Path, doc: Document,
     """Make DOC's list and answers those of the STORE, with their diagrams copied into PATH's folder.
 
     STORE_FOLDER is the folder of the store, where the diagrams of its answers are. A copy that DOC
-    already has is kept under its name, so a pull does not copy a diagram again. The copies that the
-    store no longer has are removed.
+    already has keeps its name, so a pull does not copy a diagram under a new one. Its text is
+    brought up to the store's when the two differ, as a diagram changed in the store must show here
+    too. The copies that the store no longer has are removed.
     """
     folder = path.parent
     held = {answer_key(answer): answer for answer in doc.changed_answers}
@@ -182,6 +183,7 @@ def pull(cache: ExplanationCache, store_folder: Path, path: Path, doc: Document,
     for answer in store.changed_answers:
         mine = held.get(answer_key(answer))
         if answer.file and mine is not None and mine.file and cache.diagram_exists_in(folder, mine.file):
+            _refresh_copy(cache, store_folder, answer.file, folder, mine.file)
             kept.add(mine.file)
             answers.append(replace(answer, file=mine.file,
                                    answer=_relink(answer.answer, answer.file, mine.file)))
@@ -196,6 +198,13 @@ def pull(cache: ExplanationCache, store_folder: Path, path: Path, doc: Document,
     doc.changed_answers = answers
     doc.changed_files = list(store.changed_files) if store.changed_files is not None else None
     doc.changed_base = store.changed_base
+
+
+def _refresh_copy(cache: ExplanationCache, source: Path, source_name: str, folder: Path, name: str) -> None:
+    """Make the diagram NAME of FOLDER have the text of SOURCE_NAME in SOURCE, when they differ."""
+    text = cache.read_diagram_in(source, source_name)
+    if text is not None and cache.read_diagram_in(folder, name) != text:
+        cache.put(folder / name, text)
 
 
 def forget_from_store(cache: ExplanationCache, project_root: str, head: str, key: AnswerKey) -> bool:

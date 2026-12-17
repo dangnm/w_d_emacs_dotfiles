@@ -56,6 +56,7 @@ from engine.models.request import (
     FOLLOW_UP_TASK,
     MODIFY_DIAGRAM_TASK,
     SECTION_TASK,
+    SYNC_CHANGED_TASK,
     WHOLE_FILE_TASK,
     BadRequest,
     ExplainRequest,
@@ -268,6 +269,9 @@ class Orchestrator:
         if req.task == CHANGED_FILES_TASK:
             await self._run_changed_files(req, emit)
             return
+        if req.task == SYNC_CHANGED_TASK:
+            await self._run_sync_changed(req, emit)
+            return
         if req.task == CHANGED_QUESTION_TASK:
             await self._run_changed_question(req, emit)
             return
@@ -295,6 +299,7 @@ class Orchestrator:
             if stored is not None:
                 log.info("request %s served from cache", req.id)
                 path, text, doc = stored
+                text, doc = await self._sync_saved(req, path, text, doc)
                 await emit(self._result_message(req, ctx, key, path, text, doc, cache_hit=True, session_id=None,
                                                 cost_usd=None, duration_ms=0))
                 return
@@ -694,14 +699,17 @@ class Orchestrator:
                 target.followups.append(entry)
 
             path, text, updated, _section = self._edit_section(ask_req, add)
+            if diagrams:
+                self._cache.put(path.parent / f"{stem}.previous.mmd", old_text)
+                self._cache.put(diagram_path, diagrams[0].file_text)
         else:
-            # Under the list, the node of the diagram already links it, so the answer has no link.
+            # Under the list, the node of the diagram already links it, so the answer has no link. The
+            # new diagram is written to the store, and this explanation takes it from there.
             entry = Question(question=req.question or "", answer=answer,
                              created_at=_timestamp(), line=None, fingerprint="")
-            path, text, updated = self._add_to_changed_answer(req, file_name, entry)
-        if diagrams:
-            self._cache.put(path.parent / f"{stem}.previous.mmd", old_text)
-            self._cache.put(diagram_path, diagrams[0].file_text)
+            path, text, updated = self._change_changed_answer(
+                req, file_name, lambda held: held.followups.append(entry),
+                diagram=diagrams[0].file_text if diagrams else None)
         await emit(self._followup_message(ask_req, ctx, entry, call, path, text, updated, diagrams))
 
     async def _run_diagram_question(self, req: ExplainRequest, emit: Emit) -> None:
@@ -757,12 +765,14 @@ class Orchestrator:
         return self._change_changed_answer(req, file_name, lambda held: held.followups.append(entry))
 
     def _change_changed_answer(self, req: ExplainRequest, file_name: str,
-                               change: Callable[[ChangedAnswer], None]) -> tuple[Path, str, Document]:
+                               change: Callable[[ChangedAnswer], None],
+                               diagram: str | None = None) -> tuple[Path, str, Document]:
         """Apply CHANGE to the answer of the Changed files list whose diagram is FILE_NAME.
 
-        The change is made in the list's store first, and then pulled into this explanation, so
-        the other explanations of the same commit take it the next time they work the list out.
-        Returns the explanation's path, its new text and its document.
+        The change is made in the list's store first, and then pulled into this explanation. When
+        DIAGRAM is given, the answer's diagram in the store is made that text first. Other explanations
+        of the same commit show the store's change when they are next shown. Returns the explanation's
+        path, its new text and its document.
         """
         root = str(req.project_root)
         head = head_commit(root)
@@ -781,8 +791,11 @@ class Orchestrator:
         if held is None:
             raise EngineError("explanation_missing", "that answer is no longer under the changed files list")
         change(held)
+        store_folder = changed_store.store_dir(self._cache, root, head)
+        if diagram is not None and held.file:
+            _replace_stored_diagram(self._cache, store_folder, held.file, diagram)
         changed_store.save(self._cache, root, head, store)
-        changed_store.pull(self._cache, changed_store.store_dir(self._cache, root, head), path, updated, store)
+        changed_store.pull(self._cache, store_folder, path, updated, store)
         text = render_document(updated)
         self._cache.put(path, text)
         return path, text, updated
@@ -1044,6 +1057,45 @@ class Orchestrator:
         await emit(self._detail_message(req, path, text, current,
                                         cost_usd=sum(costs) if costs else None,
                                         duration_ms=_elapsed(started)))
+
+    async def _run_sync_changed(self, req: ExplainRequest, emit: Emit) -> None:
+        """Bring a saved explanation's Changed files list up to date with the project's store, and show it.
+
+        No model is called, and the source is not read.
+        """
+        stored = self._load(req, req.explanation_key or "")
+        if stored is None:
+            raise EngineError("explanation_missing",
+                              "this explanation is no longer cached; press g to explain the file again")
+        path, text, doc = stored
+        text, doc = await self._sync_saved(req, path, text, doc)
+        await emit(self._detail_message(req, path, text, doc, cost_usd=None, duration_ms=0))
+
+    async def _sync_saved(self, req: ExplainRequest, path: Path, text: str,
+                          doc: Document) -> tuple[str, Document]:
+        """Give the saved explanation DOC the Changed files list and answers of the project's store, in place.
+
+        The store is the single source of truth, so a saved whole-file explanation takes them whenever it
+        is shown. Git works the list out only when the store has none. Nothing is wiped when the store has
+        no list or the commit is unknown. Return the explanation's text, which is written to its file only
+        when the store changed it.
+        """
+        if not path.name.startswith(_WHOLE_FILE_PREFIX) or not doc.sections:
+            return text, doc
+        root = str(req.project_root)
+        head = head_commit(root)
+        if head is None:
+            return text, doc
+        found = (await asyncio.to_thread(branch_changed_files, req.project_root)
+                 if changed_store.needs_list(self._cache, root, head) else None)
+        store = changed_store.list_for(self._cache, root, head, found, refresh=False)
+        if store is None:
+            return text, doc
+        changed_store.pull(self._cache, changed_store.store_dir(self._cache, root, head), path, doc, store)
+        updated = render_document(doc)
+        if updated != text:
+            self._cache.put(path, updated)
+        return updated, doc
 
     async def _run_changed_files(self, req: ExplainRequest, emit: Emit) -> None:
         """Work out the changed files again, from git, into the project's store, and show them here.
@@ -1617,10 +1669,22 @@ def _prompt_values(req: ExplainRequest, ctx: ContextPackage) -> dict[str, str]:
     }
 
 
+WHOLE_FILE_SCOPE = "whole-file"
+_WHOLE_FILE_PREFIX = f"{WHOLE_FILE_SCOPE}-"
+
+
+def _replace_stored_diagram(cache: ExplanationCache, folder: Path, name: str, text: str) -> None:
+    """Make the diagram NAME of the Changed files store's FOLDER have TEXT, keeping the old text beside it."""
+    old = cache.read_diagram_in(folder, name)
+    if old is not None:
+        cache.put(folder / f"{name[:-len(DIAGRAM_SUFFIX)]}.previous.mmd", old)
+    cache.put(folder / name, text)
+
+
 def _scope(req: ExplainRequest) -> str:
     """Return the scope part of an explanation's file name: the whole file, or its lines."""
     if req.task == WHOLE_FILE_TASK:
-        return "whole-file"
+        return WHOLE_FILE_SCOPE
     return f"lines-{req.target.start_line}-{req.target.end_line}"
 
 

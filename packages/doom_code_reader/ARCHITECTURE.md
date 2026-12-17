@@ -115,8 +115,8 @@ on steps, tool calls and tokens.
 | `cache.py` | `ExplanationCache`: folder layout, `locate()` by key prefix then full-key check, atomic `put()`, `count()`, `clear()`. Also writes and removes diagram files beside the documents. |
 | `diagrams.py` | Mermaid diagrams in answers (§18): checks the source, makes the file name, writes the Org link line, checks the code links against the element names, writes the `%% jump` lines. Escapes a `;` that ends a statement as `#59;`, keeps named entities such as `#quot;`, and repairs `#name#59;` left by an earlier escape (§19). Claude returns the source; the engine stores it. |
 | `changed_files.py` | The Changed files list: the main branch's name, and the files the current branch changed since it left it (`git diff --diff-filter=d main...HEAD`, run in the project folder). Git makes it, not Claude. |
-| `changed_store.py` | The store of the Changed files list for one commit: its answers and the diagram questions under them. Each explanation of that commit reads it, so a question asked in one shows in the others. |
-| `orchestrator.py` | Pipeline for `explain`, `follow_up`, `explain_section`, `delete_question`, `changed_files`, `changed_question` and `delete_changed_answer`, and for the diagram tasks `modify_diagram` (`c`), `diagram_question` (`a`) and `delete_diagram_question` (`d`). Carries questions and the changed files over on full regeneration. Builds result messages. |
+| `changed_store.py` | The store of the Changed files list for one commit: its answers and the diagram questions under them. Each explanation of that commit takes its list from it when it is opened, so a change made in one shows in the others the next time they are opened. |
+| `orchestrator.py` | Pipeline for `explain`, `follow_up`, `explain_section`, `delete_question`, `changed_files`, `sync_changed`, `changed_question` and `delete_changed_answer`, and for the diagram tasks `modify_diagram` (`c`), `diagram_question` (`a`) and `delete_diagram_question` (`d`). Carries questions and the changed files over on full regeneration. Builds result messages. |
 
 ### 4.2 Emacs frontend (`doom/code-reader/`)
 
@@ -133,7 +133,7 @@ on steps, tool calls and tokens.
 | `code-reader-guide.el` | Key table in the bottom panel, and the rules for entering and leaving the explanation pane. The table hides on the next command (`code-reader-guide--post-command`). |
 | `code-reader-commands.el` | Interactive commands: open, explain, refresh (confirms), refresh section, delete question (confirms), copy cache path, clear cache (confirms), toggle, close, status, shutdown. |
 | `code-reader-diagram.el` | Shows the diagram that an answer links to (`v`), in the explanation's window or, with `m`, in a split under the explanation (§8.14, §19). Renders the file with `mmdc` in a process into the render folder, and restores the explanation on `q` (§18). Reads the `%% jump` links, builds the click map from the SVG render, and opens the linked file on a click (§8.9). In the picture, `c` and `a` ask about it (§8.11, §8.12), `x` copies it for GitHub (§8.15), and `D` marks the changes against the main branch (§8.16). `d` on a question under its node, in the explanation, deletes that question (§8.13). |
-| `code-reader-diff.el` | Marks the changes of the file in the window to the left of the picture against the main branch of its own repository, with overlays (`D` in the picture, §8.16). Finds the main branch as the engine does, and refuses a file outside git and a buffer with unsaved edits. |
+| `code-reader-diff.el` | Marks the changes of the file that the explanation beside the picture is about against the main branch of its own repository, with overlays (`D` in the picture, §8.16). Finds the main branch as the engine does, and refuses a file outside git and a buffer with unsaved edits. |
 
 ## 5. The explanation document
 
@@ -217,6 +217,7 @@ Explanation tasks go through `explain`:
 | `modify_diagram` (`c`) | Yes | Rewrites one diagram file, keeping the old one as `<name>.previous.mmd`, and adds a question under the diagram's node | Yes | `answer`, `document`, `sections`, `diagrams` |
 | `diagram_question` (`a`) | Yes | Adds a text question under the diagram's node. The diagram file is not changed | Yes | `document`, `sections` |
 | `delete_diagram_question` (`d`) | **No** | Removes one question under the diagram's node | Yes | `document`, `sections`, `cache_path` |
+| `sync_changed` | **No** | Brings a saved whole-file explanation's Changed files list up to date from the store, when it is opened. The file is written only when the list changed | Yes | `document`, `sections`, `cache_path` |
 
 The wire format of each task is in [PROTOCOL.md](PROTOCOL.md).
 
@@ -231,7 +232,7 @@ Error codes: `bad_request`, `claude_not_found`, `claude_timeout`, `claude_failed
 **8.1 Open a file (`SPC c r`)**
 1. `code-reader-open` calls `code-reader-explain-file`, then `commands--explain`.
 2. Emacs looks for a saved whole-file explanation (`code-reader-cache-find`).
-3. If one is found, `code-reader-session-show-cached` sets the view to `explain_file` with status `cached`, then renders and places it. **The engine is not started.**
+3. If one is found, `code-reader-session-show-cached` sets the view to `explain_file` with status `cached`, then renders and places it. `code-reader-session-sync-changed` then asks the engine for `sync_changed`, which brings the list up to date from the store. No model is called, but the engine starts.
 4. If none is found, the executables are checked, the panes open, and `session-explain` connects. That starts the engine. The engine misses the cache, calls Claude, stores the file, and returns the result.
 
 **8.2 Regenerate (`g`)**
@@ -270,7 +271,7 @@ The path goes to the kill ring and the clipboard, and the echo area shows it. Cl
 1. `code-reader-diagram-click` reads the offset of the click inside the image (`posn-object-x-y`). The drawn size of the picture is known, so the offset is in the picture's own pixels at any zoom and pan.
 2. After the picture is shown, `code-reader-diagram--load-map` reads the `%% jump` lines of the `.mmd` file, and renders the diagram as SVG into the render folder (`<hash>.svg`, once per source). `code-reader-diagram--build-map` parses that SVG with libxml, after making its HTML labels XML (`&nbsp;`, `<br>`). It collects the rectangles (participants, and the bounds of flowchart node groups after their `translate`), the message lines (`messageLine0`/`messageLine1`), the message labels (`messageText`), and the node groups (`flowchart-<id>-<n>`).
 3. A link's shapes are the participant boxes that hold its label, the box of its message (the label and the nearest arrow), or its node box. `code-reader-diagram--link-at` takes the link whose shape is nearest the click, within 6 pixels, in the picture's own pixels.
-4. `code-reader-diagram--jump` opens the linked file in the window left of the diagram (found with `window-in-direction`, or made by splitting), puts point on the line, and pulses it. The file is read with `find-file-noselect`, so it can be any project file. The diagram keeps the focus.
+4. `code-reader-diagram--jump` picks its window with `code-reader-diagram--jump-window`: the window that already shows the linked file (`get-buffer-window`); else the source pane of the explanation beside the picture (`code-reader-ui-source-window`, wherever it is), so that code window changes file; else the window left of the diagram when it shows neither an explanation nor a picture; else a new window left of the diagram. It puts point on the line and pulses it. The file is read with `find-file-noselect`, so it can be any project file. The diagram keeps the focus.
 
 **8.11 Change a diagram by asking (`c` in the diagram view)**
 1. `code-reader-diagram-change` takes the diagram's strip (the key table's window) and shows the question box there, with the diagram as its subject (`code-reader-chat-ask-diagram`). The box's header says which diagram it changes.
@@ -310,7 +311,7 @@ Under evil, the diagram opens in motion state, where `a` is bound to the ask. In
 4. Only the links stored in the diagram are used. No Claude call is made, and no file changes. The only data sent to GitHub is the owner, the repository and the commit.
 
 **8.16 Mark the changes against the main branch (`D` in the picture)**
-1. `code-reader-diagram-toggle-diff` takes the buffer in the window to the left of the picture (`code-reader-diagram--left-buffer`) and passes it to `code-reader-diff-toggle`. It does not use the explanation's view, so any file works. Turning the marks on refuses a file outside git and a buffer with unsaved edits.
+1. `code-reader-diagram-toggle-diff` takes the file of the explanation beside the picture (`code-reader-diagram--explained-file`: the explanation's view, or the picture's own view when no explanation is on screen), finds its buffer with `find-buffer-visiting` in any window, and passes it to `code-reader-diff-toggle`. It errors when that file is not open. Turning the marks on refuses a file outside git and a buffer with unsaved edits.
 2. The file's repository is the top that `git rev-parse --show-toplevel` gives for its folder. The main branch is `code-reader-diff-base` when it is set. Otherwise it is the remote's default branch (`origin/HEAD`), then a local `main` or `master`. The comparison uses `origin/<branch>` when that exists, and the local branch otherwise.
 3. `git diff -U0 <merge point> -- <file>` gives the changed hunks of the file on disk. `code-reader-diff-parse` returns the new line numbers that were added, and the removed lines above each new line.
 4. Each added line gets an overlay with the `diff-added` face. Each group of removed lines gets an empty overlay whose `before-string` is in `diff-removed`. Each run of unchanged lines between them gets an overlay whose face is the theme's default text colour (`code-reader-diff--mark-unchanged`), so the changed lines keep their syntax colours. Nothing is drawn when the theme gives no real colour, as in batch Emacs. The buffer text does not change, so line numbers and jump links stay the same.
@@ -417,7 +418,7 @@ In a split, zoom and pan in the picture also move the explanation's point to the
 9. Page up and page down in the source move the explanation. Single-line moves do too.
 10. `a` on a section, asking for a sequence diagram: the answer ends with a `Diagram:` line, and the `.mmd` file is in the explanation's folder, not in the `.org` file.
 11. `v` on that line: the picture appears in the right pane, with the key table under it. `q` returns to the explanation at the same place, `e` opens the `.mmd` source, `+` and `-` zoom, and `h`, `j`, `k` and `l` move a picture that is larger than the pane.
-12. Click a participant, a message or a node of a diagram that has links: the left window opens the linked file at the line, and the line is flashed. Try a link into another file of the project, and check that the diagram keeps the focus.
+12. Click a participant, a message or a node of a diagram that has links: the window that shows the linked file, or else the source pane beside the explanation, opens it at the line, and the line is flashed. Try it with the code on the right of the picture and the explanation above the picture: the code on the right should change file, and no new window should appear. Try a link into another file of the project, and check that the diagram keeps the focus.
 13. Click empty space, or a diagram made before the links existed: a message says why nothing opened.
 14. Ask for a sequence diagram of a function: each linked part shows `[n]` in its label on the picture. Type a number and RET, or type a single digit that no longer number starts with: the code opens, and the line is flashed.
 15. Press `a` in a diagram and ask for a change, for example "add a retry from Caller to Service". The box says which diagram it changes; the diagram is drawn again with the new path, its new part has a number, and the explanation gets the question under its section. `q` goes back to the explanation, and the file `<name>.previous.mmd` holds the old version.
@@ -426,10 +427,10 @@ In a split, zoom and pan in the picture also move the explanation's point to the
 18. In the split, `v` on another diagram link draws it below, and the explanation stays above. The key guide shows only in the bottom pane, and it hides on the next key typed in either pane.
 19. In the split, zoom with `+` or `-`, or pan with `h`, `j`, `k` or `l`: the explanation moves to the answer of the last question about that picture, and the focus stays on the picture.
 20. `a` in a picture asks a text question. The answer appears under the diagram's `*** Diagram:` node in the explanation, and the diagram file does not change. `d` on that question, in the explanation, asks first, removes the question, and leaves the `.mmd` file.
-21. `c` on a diagram listed under Changed files: the picture is drawn again, the old file is kept as `<name>.previous.mmd`, and the question appears under the diagram's node.
+21. `c` on a diagram listed under Changed files: the picture is drawn again, the old file is kept in the store as `<name>.previous.mmd`, and the question appears under the diagram's node.
 22. `x` on a flowchart: paste the clipboard into a PR description on GitHub. The click links should open the file diffs of that pull request, and the diagram should draw as it does in Emacs.
 23. In an empty question box, press backspace twice. The first shows "Beginning of buffer", and the second closes the box.
-24. `D` in the picture: the file in the window to the left shows the changes against the main branch. Try a file that a diagram link opened, too. Added lines have the diff background, and removed lines appear in red above where they were. Unchanged lines should be in the normal text colour, and the changed lines should keep their syntax colours. For a repository whose main branch is `staging`, the comparison is with `staging`. Press `D` again to remove the marks. On a file with unsaved edits, `D` asks you to save first.
+24. `D` in the picture: the file that the explanation beside the picture is about shows the changes against the main branch, whichever window its buffer is in. Try a file that a diagram link opened, too; the explanation then shows that file, so `D` marks it. Added lines have the diff background, and removed lines appear in red above where they were. Unchanged lines should be in the normal text colour, and the changed lines should keep their syntax colours. For a repository whose main branch is `staging`, the comparison is with `staging`. Press `D` again to remove the marks. On a file with unsaved edits, `D` asks you to save first.
 
 ## 15. Decisions
 
@@ -453,7 +454,7 @@ In a split, zoom and pan in the picture also move the explanation's point to the
 | Numbers are written into the element's label by Claude, so Mermaid draws them with the diagram | The numbers line up with their parts at any zoom, and no image compositing is needed. The engine checks that each number is on its element's line | Drawing badges over the picture (Emacs cannot draw over an image); the engine rewriting the Mermaid source (more syntax to get right) |
 | Every arrow into code gets a link, and one without its own line is linked to its target class's line, marked approximate | A rule the reader can rely on: every arrow points somewhere, and the approximate ones say so | Leaving unlinked arrows without a target (the reader gets nothing); pointing them at the top of the file (line 1 is usings, not the class) |
 | One number per code location, shared by the arrows that land on it | The return arrow `CheckoutUrl` and the call `SubmitAsync` both open line 121, so both show `[4]` | One number per link (the same line would get several numbers) |
-| A cross-file jump opens the file in the left window, and the explanation stays for the diagram's file | The explanation and its sync are per file. A second explanation would be a bigger change | A new explanation view for each file the diagram touches |
+| A cross-file jump shows the file in the window that already shows it, or else in the source pane beside the explanation, and the explanation pane switches to that file's explanation | The explanation and its sync are per file. A second explanation would be a bigger change | A new explanation view for each file the diagram touches |
 | `m` splits the picture's window with the explanation, and the split is read from the windows on screen | Nothing stores the layout, so a redraw or a closed window cannot leave a stale state behind | A stored layout state (one more thing to restore after each redraw) |
 | Diagram questions sit under a `*** Diagram:` node, and each question is a `****` heading | The questions fold with their picture, and the heading says which picture a question is about | Indented text under the link line (it has no heading to fold with, and the questions would not sit under the picture) |
 | `a` answers in text only (`diagram_question`), and `c` rewrites the file (`modify_diagram`) | A question must not change the picture. Two tasks with two prompts keep each rule simple | One task with a mode flag (the prompt would have to switch its rules) |
@@ -520,7 +521,7 @@ system), so the tests set the size by hand.
 the picture comes from `mmdc`; a link keeps the Org document readable and keeps the engine the
 only writer; the picture is drawn once per source.
 
-**Clicks.** A click on a part opens its code (§8.9). The engine checks each code link before it is written (§18 flow): the file must be in the project, the element must be in the Mermaid source, and the symbol must be on the line. A link that fails is dropped, and the rest of the diagram keeps its links. Cross-file jumps open the other file in the left window, and the explanation stays for the diagram's own file.
+**Clicks.** A click on a part opens its code (§8.9). The engine checks each code link before it is written (§18 flow): the file must be in the project, the element must be in the Mermaid source, and the symbol must be on the line. A link that fails is dropped, and the rest of the diagram keeps its links. Cross-file jumps show the other file in the window that already shows it, or else in the source pane beside the explanation (§8.9, `code-reader-diagram--jump-window`), and the explanation pane above the picture switches to that file's explanation (`code-reader-diagram--show-explanation-of`).
 
 **Status.** The Python tests (401) pass. The ERT tests (255) pass: with evil on the load path one
 is skipped, and without it six are (§12). The real `mmdc` has been run on this Mac for the

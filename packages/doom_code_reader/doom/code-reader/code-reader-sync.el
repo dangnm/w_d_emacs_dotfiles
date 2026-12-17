@@ -424,6 +424,22 @@ again.  Return nil when there is no such pane."
           (set-window-buffer window (code-reader-view-source-buffer view))
           window))))
 
+(defun code-reader-sync-go-to-source-of (view)
+  "Select the window that shows VIEW's source, wherever that window is.
+When the source is on screen nowhere, it is shown in the source pane again, as RET
+does.  Signal a user error when there is no source pane to show it in."
+  (let ((window (code-reader-sync--source-window view)))
+    (unless (window-live-p window)
+      (user-error "Code Reader: there is no source pane"))
+    (select-window window)))
+
+(defun code-reader-sync-go-to-source ()
+  "Go to the source of this explanation, wherever its window is.  C-w h does this."
+  (interactive)
+  (code-reader-sync-go-to-source-of
+   (or (code-reader-session-view-of (current-buffer))
+       (user-error "Code Reader: not an explanation buffer"))))
+
 (defun code-reader-sync-show-file (view file)
   "Show FILE, a Changed files item of VIEW's project, in the source pane.
 The explanation keeps its own file, and a jump to a section shows that file
