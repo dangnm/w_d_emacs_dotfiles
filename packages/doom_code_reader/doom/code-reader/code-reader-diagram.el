@@ -20,8 +20,9 @@
 ;; links into the .mmd file as `%% jump' comment lines, which Mermaid ignores.  Emacs
 ;; renders the diagram as SVG as well, and reads the positions of its participants,
 ;; messages and flowchart nodes from that SVG.  A click is matched with the nearest
-;; element, and the window left of the picture shows the file at the linked line,
-;; which may be another project file.
+;; element.  The window that already shows the linked file, or else the source pane
+;; beside the explanation, shows that file at the linked line, which may be another
+;; project file.
 ;;
 ;; The picture goes to the render folder under the state directory, never beside the
 ;; explanation: the engine is the only writer there.  The render runs in a process, so
@@ -948,6 +949,7 @@ the picture is measured."
                  (setq code-reader-diagram--map-error error-text))))))))))
 
 (declare-function code-reader-open "code-reader-commands" ())
+(declare-function code-reader-sync-go-to-source-of "code-reader-sync" (view))
 
 (defun code-reader-diagram--explanation-window-p (window)
   "Return non-nil when WINDOW shows a Code Reader explanation."
@@ -976,19 +978,39 @@ not asked again."
       (with-current-buffer buffer
         (code-reader-open)))))
 
+(defun code-reader-diagram--code-reader-window-p (window)
+  "Return non-nil when WINDOW shows an explanation or a picture, not code."
+  (with-current-buffer (window-buffer window)
+    (derived-mode-p 'code-reader-explanation-mode 'code-reader-diagram-mode)))
+
+(defun code-reader-diagram--jump-window (view diagram-window buffer)
+  "Return the window that a jump from DIAGRAM-WINDOW shows BUFFER in.
+In this order: the window that already shows BUFFER; the source pane, which is the
+window of the explained file's source wherever it is, so the code window beside the
+explanation changes file instead of a new window appearing; the window left of
+DIAGRAM-WINDOW, unless that shows an explanation or a picture; or a new window left
+of DIAGRAM-WINDOW.  VIEW is the picture's view, used when no explanation is shown."
+  (let* ((explained (code-reader-diagram--explained-view-in diagram-window view))
+         (source (and explained (code-reader-ui-source-window explained)))
+         (left (window-in-direction 'left diagram-window)))
+    (or (get-buffer-window buffer)
+        source
+        (and left (not (code-reader-diagram--code-reader-window-p left)) left)
+        (split-window diagram-window nil 'left))))
+
 (defun code-reader-diagram--jump (view diagram-window file line element &optional approximate)
-  "Show FILE, a project file, at LINE in the window left of DIAGRAM-WINDOW.
-FILE is relative to VIEW's project root, or an absolute path.  The line is pulsed
-so that it can be seen.  ELEMENT names the part of the diagram that was clicked,
-for the message.  The explanation pane above the picture is switched to FILE too
-\(see `code-reader-diagram--show-explanation-of').
-The diagram keeps the focus, so the next click works without a key."
+  "Show FILE, a project file, at LINE in the source pane, or the window that shows it.
+See `code-reader-diagram--jump-window' for the window.  FILE is relative to VIEW's
+project root, or an absolute path.  The line is pulsed so that it can be seen.
+ELEMENT names the part of the diagram that was clicked, for the message.  The
+explanation pane above the picture is switched to FILE too (see
+`code-reader-diagram--show-explanation-of').  The diagram keeps the focus, so the
+next click works without a key."
   (let* ((path (expand-file-name file (code-reader-view-project-root view)))
          (buffer (if (file-readable-p path)
                      (find-file-noselect path)
                    (user-error "Code Reader: %s is not readable" file)))
-         (target (or (window-in-direction 'left diagram-window)
-                     (split-window diagram-window nil 'left)))
+         (target (code-reader-diagram--jump-window view diagram-window buffer))
          (position (with-current-buffer buffer
                      (save-excursion
                        (goto-char (point-min))
@@ -1425,20 +1447,39 @@ picture as it was."
 
 ;;; Diff with the main branch
 
-(defun code-reader-diagram--left-buffer ()
-  "Return the buffer shown in the window to the left of the selected window.
-Return nil when there is no such window."
-  (let ((window (window-in-direction 'left)))
-    (and window (window-buffer window))))
+(defun code-reader-diagram--explained-view-in (window fallback)
+  "Return the view of the explanation shown beside WINDOW, or FALLBACK when none is.
+The explanation on screen decides it, because a jump to another file switches that
+explanation to the jumped file."
+  (let ((pane (code-reader-diagram--explanation-pane window)))
+    (or (and pane (code-reader-session-view-of (window-buffer pane)))
+        fallback)))
+
+(defun code-reader-diagram--explained-view ()
+  "Return the view of the file that this picture's explanation is about, or nil.
+Without an explanation on screen, the picture's own view is used."
+  (code-reader-diagram--explained-view-in
+   (or (get-buffer-window (current-buffer)) (selected-window))
+   code-reader-diagram--view))
 
 (defun code-reader-diagram-toggle-diff ()
-  "Mark the changes of the file in the left window against its main branch.
-The file can be any file.  Its marks go in its own buffer, and a second press
-unmarks it.  See `code-reader-diff.el'."
+  "Mark the changes of the file that this picture's explanation is about.
+The file's buffer is found among all live buffers, so it may be in any window,
+or in none of them.  A second press unmarks it.  See `code-reader-diff.el'."
   (interactive)
-  (let ((buffer (or (code-reader-diagram--left-buffer)
-                    (user-error "Code Reader: no window to the left of the picture"))))
-    (code-reader-diff-toggle buffer)))
+  (let* ((view (code-reader-diagram--explained-view))
+         (file (and view (code-reader-view-file view)))
+         (buffer (and file (find-buffer-visiting file))))
+    (code-reader-diff-toggle
+     (or buffer (user-error "Code Reader: open the explained file to mark its changes")))))
+
+(defun code-reader-diagram-go-to-source ()
+  "Go to the source of this picture's explanation, wherever its window is.
+C-w h does this in the picture."
+  (interactive)
+  (code-reader-sync-go-to-source-of
+   (or (code-reader-diagram--explained-view)
+       (user-error "Code Reader: this picture has no source"))))
 
 ;;; Export for GitHub
 
@@ -1601,6 +1642,7 @@ m splits the pane with the explanation above the picture."
 (define-key code-reader-diagram-mode-map "c" #'code-reader-diagram-change)
 (define-key code-reader-diagram-mode-map "x" #'code-reader-diagram-export-github)
 (define-key code-reader-diagram-mode-map "D" #'code-reader-diagram-toggle-diff)
+(define-key code-reader-diagram-mode-map (kbd "C-w h") #'code-reader-diagram-go-to-source)
 (define-key code-reader-diagram-mode-map "m" #'code-reader-diagram-toggle-split)
 (define-key code-reader-explanation-mode-map "v" #'code-reader-diagram-show-at-point)
 (define-key code-reader-explanation-mode-map "m" #'code-reader-diagram-toggle-split)
@@ -1631,7 +1673,8 @@ m splits the pane with the explanation above the picture."
       "a" #'code-reader-diagram-ask
       "c" #'code-reader-diagram-change
       "x" #'code-reader-diagram-export-github
-      "D" #'code-reader-diagram-toggle-diff)))
+      "D" #'code-reader-diagram-toggle-diff
+      (kbd "C-w h") #'code-reader-diagram-go-to-source)))
 
 ;;; Remote clients (w_emacs_remote)
 

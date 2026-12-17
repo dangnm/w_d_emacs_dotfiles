@@ -2,10 +2,10 @@
 
 ;;; Commentary:
 
-;; In the diagram view, D marks the changes of the file in the window to the
-;; left of the picture against the main branch of that file's own git
-;; repository.  The file can be any file, not only the explanation's.  Added
-;; lines get the `diff-added' face.  Removed lines appear as `diff-removed'
+;; In the diagram view, D marks the changes of the file that the explanation
+;; beside the picture is about, against the main branch of that file's own git
+;; repository.  The file's buffer is found among all live buffers, so it may be
+;; in any window.  Added lines get the `diff-added' face.  Removed lines appear as `diff-removed'
 ;; lines above the line where they were.  Unchanged lines are drawn in the
 ;; theme's default text colour, so the changes stand out; changed lines keep
 ;; their syntax colours.

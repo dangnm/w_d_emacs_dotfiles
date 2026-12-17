@@ -89,8 +89,9 @@ command is missing for a model that the Claude CLI answers."
 (defun code-reader-commands--explain (task start-line end-line note)
   "Request an explanation of TASK for START-LINE..END-LINE in this file buffer.
 NOTE, when non-nil, is shown in the header.  The request uses point.
-A saved whole-file explanation is shown from its file, and the engine is not
-started.  The engine runs for a new explanation (g), and for questions."
+A saved whole-file explanation is shown from its file, then brought up to date
+with the changed files store, which the engine does.  The engine explains a new
+file (g), and answers questions."
   (unless buffer-file-name
     (user-error "Code Reader: this buffer is not visiting a file"))
   (let* ((view (code-reader-session-view-for (current-buffer)))
@@ -99,7 +100,9 @@ started.  The engine runs for a new explanation (g), and for questions."
       (code-reader-commands--check-environment))
     (code-reader-commands--show view)
     (if saved
-        (code-reader-session-show-cached view (code-reader-cache-event saved))
+        (progn
+          (code-reader-session-show-cached view (code-reader-cache-event saved))
+          (code-reader-session-sync-changed view))
       (code-reader-session-explain view task start-line end-line (point)
                                    :note note))))
 
@@ -130,14 +133,15 @@ go to the previous defun."
 ;;;###autoload
 (defun code-reader-open ()
   "Open the two-pane Code Reader view for the current file.
-The first time a file is opened, its whole content is explained.  Later
-opens keep the explanation already on screen; press `g' to regenerate it."
+The first time a file is opened, its whole content is explained.  Later opens
+keep the explanation already on screen, and bring its Changed files list up to
+date with the store; press `g' to regenerate the explanation."
   (interactive)
   (let ((view (code-reader-commands--view-here)))
     (code-reader-commands--show view)
-    (unless (or (code-reader-view-task view)
-                (memq (code-reader-view-status view) '(queued running)))
-      (code-reader-explain-file))))
+    (cond ((memq (code-reader-view-status view) '(queued running)) nil)
+          ((code-reader-view-task view) (code-reader-session-sync-changed view))
+          (t (code-reader-explain-file)))))
 
 ;;;###autoload
 (defun code-reader-explain-file ()

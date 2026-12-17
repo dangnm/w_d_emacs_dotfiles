@@ -864,6 +864,81 @@ Return non-nil when it did."
                    (or (plist-get event :message) (plist-get event :code) type))))
       t)))
 
+;;; Syncing a saved explanation
+
+(defvar code-reader-session--sync-requests nil
+  "Alist of (REQUEST-ID . VIEW) for syncs of a saved explanation's list.
+The engine has not answered these yet.")
+
+(defun code-reader-session--whole-file-p (view)
+  "Return non-nil when VIEW's explanation covers the whole file.
+Only a whole-file explanation has a Changed files list to sync."
+  (let ((path (code-reader-view-cache-path view)))
+    (and (stringp path)
+         (string-prefix-p "whole-file-" (file-name-nondirectory path)))))
+
+(defun code-reader-session-sync-changed (view)
+  "Bring VIEW's Changed files list up to date with the project's store.
+The store is the single source of truth for the list and its answers, so a
+saved explanation takes them whenever it is shown.  The engine answers without
+a model call, and the explanation is drawn again only when the store changed
+what it shows.  Nothing is sent for an explanation of part of the file."
+  (when (and (code-reader-view-explanation-key view)
+             (code-reader-session--whole-file-p view)
+             (buffer-live-p (code-reader-view-source-buffer view)))
+    (let* ((id (code-reader-session--new-id))
+           (request (code-reader-session--sync-request view id)))
+      (push (cons id view) code-reader-session--sync-requests)
+      (code-reader-transport-connect
+       (lambda (error-message)
+         (if error-message
+             (code-reader-session--sync-failed id error-message)
+           (condition-case err
+               (code-reader--send request)
+             (error (code-reader-session--sync-failed id (error-message-string err))))))))))
+
+(defun code-reader-session--sync-request (view id)
+  "Return the sync_changed request for VIEW's explanation, with id ID.
+It names the explanation and sends no source, as the refresh does."
+  (let ((request (with-current-buffer (code-reader-view-source-buffer view)
+                   (code-reader-session-build-request :id id :task "sync_changed"
+                                                      :start-line 1 :end-line 1 :use-cache nil))))
+    (plist-put request :content "")
+    (plist-put request :explanation_key (code-reader-view-explanation-key view))
+    (plist-put request :view (format "%s#sync-%s" (code-reader-view-file view) id))
+    request))
+
+(defun code-reader-session--sync-failed (id message)
+  "Report that the sync ID could not run, because of MESSAGE."
+  (when (assoc id code-reader-session--sync-requests)
+    (setq code-reader-session--sync-requests
+          (cl-remove id code-reader-session--sync-requests :key #'car :test #'equal))
+    (message "Code Reader: could not sync the changed files: %s" message)))
+
+(defun code-reader-session--sync-event (event)
+  "Handle EVENT if it answers a sync of a saved explanation.
+Return non-nil when it did."
+  (let* ((id (plist-get event :id))
+         (entry (and (stringp id) (assoc id code-reader-session--sync-requests))))
+    (when entry
+      (let ((view (cdr entry))
+            (type (plist-get event :type)))
+        (setq code-reader-session--sync-requests
+              (cl-remove id code-reader-session--sync-requests :key #'car :test #'equal))
+        (if (equal type "result")
+            (code-reader-session--sync-apply view event)
+          (message "Code Reader: could not sync the changed files: %s"
+                   (or (plist-get event :message) (plist-get event :code) type)))
+        t))))
+
+(defun code-reader-session--sync-apply (view event)
+  "Take the explanation in the sync result EVENT into VIEW.
+It is drawn again only if it changed.  A view closed meanwhile is left alone."
+  (when (and (memq view code-reader-session--views)
+             (not (equal (code-reader-view-document view) (plist-get event :document))))
+    (code-reader-session-apply-result view event)
+    (code-reader-ui-render view t)))
+
 ;;; Deleting a question
 
 (defvar code-reader-session--delete-requests nil
@@ -968,6 +1043,7 @@ the engine."
   (unless (or (code-reader-chat-handle-event event)
               (code-reader-session--section-event event)
               (code-reader-session--changed-event event)
+              (code-reader-session--sync-event event)
               (code-reader-session--delete-event event)
               (code-reader-session--detail-event event))
     (code-reader-session--dispatch event)))

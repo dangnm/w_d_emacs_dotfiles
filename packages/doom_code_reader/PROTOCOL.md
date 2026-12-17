@@ -156,7 +156,17 @@ Works out the files that the branch changed, compared with the repository's main
 
 The branch is compared with the main branch the way a pull request is: the committed changes since the branch left it, deleted files left out, paths relative to the project root. The main branch is the remote's default (`origin/HEAD`), else a local `main` or `master`. The result is a `result` event with `task: "changed_files"`, carrying `explanation_key`, `cache_path`, `document` and `sections`. If the explanation is not cached, the request fails with `explanation_missing`. If git cannot make the comparison, the result is still sent, without the group, and with a `changed_files` warning.
 
-The list and its answers describe a commit, so they are kept in the store `changed_files.org` in that commit's folder (`cache/<project folder>/commits/<sha>/changed_files.org`). A whole-file explanation takes the list from the store, and git is asked only when the store has no list. `changed_files` works the list out again and saves it to the store. An explanation takes the store's list and answers whenever its group is worked out (a new whole-file explanation, a full refresh, `explain_detail`, or `changed_files`). Each answer's diagram is copied into the explanation's folder, under a free name, and its link is changed to match. A copy that is already there keeps its name. An answer whose diagram file is missing from the store is left out. When the store is missing, it is made again from the answers of the explanations recorded at that commit.
+The list and its answers describe a commit, so they are kept in the store `changed_files.org` in that commit's folder (`cache/<project folder>/commits/<sha>/changed_files.org`). A whole-file explanation takes the list from the store, and git is asked only when the store has no list. `changed_files` works the list out again and saves it to the store. An explanation takes the store's list and answers whenever its group is worked out (a new whole-file explanation, a full refresh, `explain_detail`, or `changed_files`), and whenever it is opened (`sync_changed`). Each answer's diagram is copied into the explanation's folder, under a free name, and its link is changed to match. A copy that is already there keeps its name. An answer whose diagram file is missing from the store is left out. When the store is missing, it is made again from the answers of the explanations recorded at that commit.
+
+### `explain` with task `sync_changed`
+
+Brings a saved whole-file explanation's `* Changed files` group up to date with the store, which is the single source of truth. No model is called, and the source is not read. The client sends it when it shows a saved explanation, and a whole-file `explain` served from the cache also syncs before it answers, so the list and its answers are those the store holds now.
+
+- `task`: `"sync_changed"`. `explanation_key` is required. `content` is sent empty and `target` is ignored.
+
+The explanation takes the store's list and answers, with their diagrams copied in as for `changed_files`. Git is asked only when the store has no list. When git cannot work the list out and the store has none, the explanation is left as it is. The file is written only when its text changed.
+
+The result is a `result` event with `task: "sync_changed"`, carrying `explanation_key`, `cache_path`, `document` and `sections`. An explanation that is not a whole-file one, or has no sections, comes back unchanged. If the explanation is not cached, the request fails with `explanation_missing`.
 
 ### `explain` with task `changed_question`
 
@@ -206,6 +216,7 @@ explanation.
 - If the answer gives one valid diagram, its links are checked as for any diagram, and the file is
   rewritten in place under the same name. The file it replaces is kept beside it as
   `<name>.previous.mmd`. If the answer gives no valid diagram, the file is left as it was.
+- A diagram under the `* Changed files` group is changed in the store first, as a question is. The store's file is rewritten and its `<name>.previous.mmd` kept, and this explanation takes the change from the store.
 - Either way, the question and its answer are added under the section. A changed diagram is linked
   from the answer as `Diagram: [[file:NAME.mmd][TITLE]]`, like a new diagram.
 - The result is a `result` event with `task: "modify_diagram"`, carrying `question`, `answer`,

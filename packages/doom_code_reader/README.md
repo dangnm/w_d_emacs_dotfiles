@@ -202,8 +202,9 @@ the answer that asked for it links to it. Rendered pictures of diagrams are kept
 in `render/` under the state directory, so the explanation folders hold only what the
 engine wrote.
 Press `p` in the explanation pane to show the file's path and copy it to the clipboard.
-Opening a file reads its saved explanation directly, so the engine does not start for
-it. The engine starts only when Claude is needed: for a new explanation (`g`), a
+Opening a file reads its saved explanation directly, then asks the engine to bring its Changed
+files list up to date from the store. That makes no model call, but it starts the engine. Claude is
+started only when it is needed: for a new explanation (`g`), a
 question, a section refresh, or a detail explanation (`D`). `code-reader-clear-cache` removes every explanation and diagram file, in every project, after asking
 yes or no.
 
@@ -211,7 +212,7 @@ yes or no.
 
 | Key | Command | What it does |
 |---|---|---|
-| `SPC c r` | `code-reader-open` | open the two-pane view. If the file has a saved explanation, it is shown and the engine is not started; otherwise the whole file is explained |
+| `SPC c r` | `code-reader-open` | open the two-pane view. If the file has a saved explanation, it is shown, and its Changed files list is brought up to date from the store; otherwise the whole file is explained |
 | `SPC c b` | `code-reader-explain-block` | explain the active region |
 | `SPC c F` | `code-reader-explain-function` | explain the function at point |
 
@@ -288,12 +289,13 @@ number opens that file, and each box shows only its file name.
 Adding a diagram folds every file of the list again, so the diagrams are in view. `d` on an answer, or on a diagram's heading, deletes it after a yes or no, with its diagram file. `d` on a question under a diagram's node deletes that question after a yes or no, and the diagram file stays.
 
 **Shared across the explanations of a commit.** The list and its answers describe a commit, so
-they are kept in that commit's store, `commits/<sha>/changed_files.org`. A new explanation takes the
-list from the store, and git is asked only when the store has no list. A question or a diagram goes
-into the store first, and then into the explanation that asked. `D` and `s` update the store and
-bring the explanation up to date from it. Other explanations of the same content take the store's
-answers the next time they are worked out (a new explanation, a full refresh, `D`, or `s`). `d`
-removes the answer from the store and from every explanation, so that it does not come back.
+they are kept in that commit's store, `commits/<sha>/changed_files.org`, which is the single source of
+truth. Every change goes into the store first, and then into the explanation that made it: a
+question, a diagram change (`c`), a question about a diagram (`a`), `D`, `s`, and `d`. A new
+explanation takes the list from the store, and git is asked only when the store has no list. Opening
+a saved explanation, or a file from the picture, brings its list up to date from the store, so every
+explanation of the commit shows the same list and answers. `d` removes the answer from the store and
+from every explanation, so that it does not come back.
 
 `M-x code-reader-explain-file` runs the same whole-file explanation without
 opening the layout.
@@ -367,9 +369,10 @@ commit, preferring an open one. If the commit is in no pull request, Code Reader
 number. Elements without a code link stay plain. Mermaid draws click links only in a flowchart,
 so a sequence diagram is copied without them. The program is `code-reader-diagram-gh-program`.
 
-**Diff with the main branch.** Press `D` in the picture to mark the changes of the file in the
-window to its left against the main branch. That can be any file, such as one that a diagram link
-opened, and the main branch is the one of the file's own git repository. Added lines get the `diff-added` face,
+**Diff with the main branch.** Press `D` in the picture to mark the changes of the file that the
+explanation beside the picture is about, against the main branch. The file's buffer can be in any
+window; it must be open. After a jump to another file, the explanation is that file's, so `D` marks
+that file. The main branch is the one of the file's own git repository. Added lines get the `diff-added` face,
 and removed lines appear as `diff-removed` lines above the line where they were. Unchanged lines are drawn in the theme's default text colour, so the changes stand out; changed lines keep their syntax colours. Press `D` again
 to remove the marks. The comparison is with the merge point of the main branch and HEAD, and it
 includes uncommitted edits. The main branch is the remote's default branch (`origin/HEAD`, for
@@ -393,8 +396,11 @@ picture view, the explanation is left alone.
 
 **Clicking a part of the picture** opens the code behind it. The participants and messages of a
 sequence diagram, and the nodes of a flowchart, can each have a code link. Click the part, and the
-window to the left of the diagram shows the linked file at its line, with that line flashed. The
-file can be any file of the project, so a message that calls into another class opens that class.
+window that already shows the linked file moves to its line, with that line flashed. Otherwise the
+source pane (the code window beside the explanation, wherever it is) changes to the linked file, and
+the explanation above the picture switches to that file too. With no source pane, the window to the
+left of the diagram shows it. The file can be any file of the project, so a message that calls into
+another class opens that class.
 The diagram stays open and keeps the focus, so the next click works without a key. Clicking empty
 space does nothing.
 
@@ -431,7 +437,7 @@ explanation. Press `c` again to change the diagram once more, or `q` to go back.
 but the agent answers in text and the diagram is not changed. The answer is added under the
 diagram's node in the explanation, and it stays there when the file is reopened. A diagram under the
 Changed files list keeps its questions with its answer there, and the other explanations of the same
-commit take them the next time they work the list out.
+commit show them when they are next opened.
 
 Install the Mermaid CLI once, with Node.js 18.19 or newer:
 

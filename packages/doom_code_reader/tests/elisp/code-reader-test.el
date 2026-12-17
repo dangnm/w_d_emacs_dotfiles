@@ -1065,18 +1065,122 @@ where the saved explanation's header names MODEL-VAR's value."
   (should (equal (code-reader-cache-project-folder "/home/me/dotfiles") "dotfiles-ff7dbe"))
   (should (equal (code-reader-cache-project-folder "/Users/x/My Project!") "My-Project-8e8f06")))
 
-(ert-deftest code-reader-test-open-shows-a-saved-explanation-without-the-engine ()
-  "Opening a file whose explanation is saved shows it, and the engine is never asked."
+(ert-deftest code-reader-test-open-shows-a-saved-explanation-and-only-syncs-it ()
+  "Opening a file whose explanation is saved shows it at once.  The engine is asked
+only to sync the explanation's Changed files list with the store, never to explain."
+  (code-reader-test--with-saved-project "default"
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'code-reader-transport-connect)
+                 (lambda (callback) (funcall callback nil)))
+                ((symbol-function 'code-reader--send)
+                 (lambda (request) (push request sent))))
+        (with-current-buffer buffer (code-reader-open)))
+      (setq view (code-reader-session-view-of buffer))
+      (should (eq (code-reader-view-status view) 'cached))
+      (should (equal (code-reader-view-explanation-key view) key))
+      (should (equal (code-reader-view-cache-path view) saved))
+      (should (equal (plist-get (car (code-reader-view-sections view)) :id) "saved-s1"))
+      (should (equal (code-reader-view-task view) "explain_file"))
+      (should (equal (mapcar (lambda (request) (plist-get request :task)) sent) '("sync_changed")))
+      (should (equal (plist-get (car sent) :explanation_key) key))
+      (should (equal (plist-get (car sent) :content) ""))
+      (setq code-reader-session--sync-requests nil))))
+
+(defun code-reader-test--sync-ids ()
+  "Return the ids of the syncs the engine has not answered yet."
+  (mapcar #'car code-reader-session--sync-requests))
+
+(ert-deftest code-reader-test-open-of-a-file-already-shown-syncs-it-and-explains-nothing ()
+  "Opening again a file whose explanation is on screen syncs its list, and explains nothing.
+A file whose explanation is still being written is left alone."
   (code-reader-test--with-saved-project "default"
     (cl-letf (((symbol-function 'code-reader-transport-connect)
-               (lambda (_callback) (error "The engine must not start"))))
+               (lambda (callback) (funcall callback nil)))
+              ((symbol-function 'code-reader--send) #'ignore))
       (with-current-buffer buffer (code-reader-open)))
     (setq view (code-reader-session-view-of buffer))
-    (should (eq (code-reader-view-status view) 'cached))
-    (should (equal (code-reader-view-explanation-key view) key))
-    (should (equal (code-reader-view-cache-path view) saved))
-    (should (equal (plist-get (car (code-reader-view-sections view)) :id) "saved-s1"))
-    (should (equal (code-reader-view-task view) "explain_file"))))
+    (setq code-reader-session--sync-requests nil)
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'code-reader-transport-connect)
+                 (lambda (callback) (funcall callback nil)))
+                ((symbol-function 'code-reader--send)
+                 (lambda (request) (push request sent)))
+                ((symbol-function 'code-reader-explain-file)
+                 (lambda () (error "The file must not be explained again"))))
+        (with-current-buffer buffer (code-reader-open))
+        (should (equal (mapcar (lambda (request) (plist-get request :task)) sent) '("sync_changed")))
+        (setq sent nil)
+        (setf (code-reader-view-status view) 'running)
+        (with-current-buffer buffer (code-reader-open))
+        (should-not sent)))
+    (setq code-reader-session--sync-requests nil)))
+
+(ert-deftest code-reader-test-sync-needs-an-explanation-to-sync ()
+  "A view with no explanation yet sends no sync."
+  (let ((sent nil))
+    (cl-letf (((symbol-function 'code-reader-transport-connect)
+               (lambda (callback) (funcall callback nil)))
+              ((symbol-function 'code-reader--send)
+               (lambda (request) (push request sent))))
+      (code-reader-session-sync-changed
+       (code-reader-view--create :file "/nonexistent/x.el" :project-root "/nonexistent"
+                                 :source-buffer (current-buffer))))
+    (should-not sent)
+    (should-not code-reader-session--sync-requests)))
+
+(ert-deftest code-reader-test-sync-is-only-for-a-whole-file-explanation ()
+  "An explanation of part of the file has no Changed files list, so no sync is sent for it."
+  (let ((sent nil))
+    (cl-letf (((symbol-function 'code-reader-transport-connect)
+               (lambda (callback) (funcall callback nil)))
+              ((symbol-function 'code-reader--send)
+               (lambda (request) (push request sent))))
+      (code-reader-session-sync-changed
+       (code-reader-view--create :file "/nonexistent/x.el" :project-root "/nonexistent"
+                                 :source-buffer (current-buffer)
+                                 :explanation-key (make-string 64 ?c)
+                                 :cache-path "/nonexistent/lines-1-2-English-cccccccc.org")))
+    (should-not sent)
+    (should-not code-reader-session--sync-requests)))
+
+(ert-deftest code-reader-test-a-sync-result-that-changed-the-list-is-drawn-again ()
+  "A sync result whose document differs from the one shown replaces it, and is drawn."
+  (code-reader-test--with-saved-project "default"
+    (cl-letf (((symbol-function 'code-reader-transport-connect)
+               (lambda (callback) (funcall callback nil)))
+              ((symbol-function 'code-reader--send) #'ignore))
+      (with-current-buffer buffer (code-reader-open)))
+    (setq view (code-reader-session-view-of buffer))
+    (let ((id (car (code-reader-test--sync-ids)))
+          (document (code-reader-test--with-changed-files (code-reader-view-document view)
+                                                          '("lisp/changed.el") "main")))
+      (code-reader-session-handle-event
+       (list :type "result" :id id :task "sync_changed" :explanation_key key :cache_path saved
+             :document document :sections (code-reader-cache-sections document)))
+      (should-not code-reader-session--sync-requests)
+      (should (equal (code-reader-view-document view) document))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should (string-match-p "^  - changed\\.el$" (buffer-string)))))))
+
+(ert-deftest code-reader-test-a-sync-result-that-changed-nothing-is-not-drawn-again ()
+  "A sync whose document is the one already shown leaves the explanation alone."
+  (code-reader-test--with-saved-project "default"
+    (cl-letf (((symbol-function 'code-reader-transport-connect)
+               (lambda (callback) (funcall callback nil)))
+              ((symbol-function 'code-reader--send) #'ignore))
+      (with-current-buffer buffer (code-reader-open)))
+    (setq view (code-reader-session-view-of buffer))
+    (let* ((id (car (code-reader-test--sync-ids)))
+           (shown (code-reader-view-document view))
+           (drawn 0))
+      (cl-letf (((symbol-function 'code-reader-ui-render)
+                 (lambda (&rest _) (setq drawn (1+ drawn)))))
+        (code-reader-session-handle-event
+         (list :type "result" :id id :task "sync_changed" :explanation_key key :cache_path saved
+               :document shown :sections (code-reader-cache-sections shown))))
+      (should-not code-reader-session--sync-requests)
+      (should (= drawn 0))
+      (should (eq (code-reader-view-document view) shown)))))
 
 (ert-deftest code-reader-test-an-edited-file-has-no-saved-explanation-until-the-engine-makes-one ()
   "An edit gives the text another blob id, so the explanation saved for the old text is not shown."
@@ -3484,6 +3588,152 @@ in another file of the project, and the diagram keeps the focus."
         (delete-other-windows)
         (delete-directory dir t)))))
 
+(ert-deftest code-reader-test-diagram-jump-uses-the-window-that-already-shows-the-file ()
+  "A jump opens a file that is already on screen in its own window, even to the right
+of the picture.  The window left of the picture is used only for a file no window shows."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-jump-shown" t)))
+         (here (expand-file-name "a.el" dir))
+         (windows (current-window-configuration)))
+    (with-temp-file here (insert "one\ntwo\nthree\n"))
+    (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+           (source (find-file-noselect here))
+           (view (code-reader-view--create :file here :project-root dir
+                                           :source-buffer source :explanation-buffer explanation))
+           (picture (code-reader-diagram--buffer view)))
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (let* ((left (selected-window))
+                   (middle (split-window left nil 'right))
+                   (right (split-window middle nil 'right)))
+              (set-window-buffer left explanation)
+              (set-window-buffer middle picture)
+              (set-window-buffer right source)
+              (with-selected-window middle
+                (code-reader-diagram--jump view middle "a.el" 2 nil))
+              (should (= (length (window-list nil 'no-minibuf)) 3))
+              (should (eq (window-buffer left) explanation))
+              (should (eq (window-buffer middle) picture))
+              (should (= (window-point right)
+                         (with-current-buffer source
+                           (save-excursion (goto-char (point-min)) (forward-line 1) (point)))))))
+        (set-window-configuration windows)
+        (kill-buffer picture)
+        (kill-buffer explanation)
+        (kill-buffer source)
+        (delete-directory dir t)))))
+
+(ert-deftest code-reader-test-diagram-jump-changes-the-source-pane-beside-the-explanation ()
+  "A jump from the picture changes the code window beside the explanation, wherever it is.
+The explanation above the picture switches to the jumped file, and no window is added."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-jump-pane" t)))
+         (here (expand-file-name "a.el" dir))
+         (there (expand-file-name "b.el" dir))
+         (windows (current-window-configuration)))
+    (with-temp-file here (insert "one\ntwo\nthree\n"))
+    (with-temp-file there (insert "alpha\nbeta\ngamma\n"))
+    (let* ((source (find-file-noselect here))
+           (view (code-reader-session-view-for source))
+           (picture (code-reader-diagram--buffer view)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'code-reader-open) #'ignore))
+            (delete-other-windows)
+            (let* ((top-left (selected-window))
+                   (right (split-window top-left nil 'right))
+                   (bottom-left (split-window top-left nil 'below)))
+              (set-window-buffer top-left (code-reader-ui-explanation-buffer view))
+              (set-window-buffer bottom-left picture)
+              (set-window-buffer right source)
+              (with-selected-window bottom-left
+                (code-reader-diagram--jump view bottom-left "b.el" 2 nil))
+              (should (= (length (window-list nil 'no-minibuf)) 3))
+              (should (eq (window-buffer right) (get-file-buffer there)))
+              (should (eq (window-buffer bottom-left) picture))
+              (should (eq (window-buffer top-left)
+                          (code-reader-view-explanation-buffer
+                           (code-reader-session-view-of (get-file-buffer there)))))))
+        (set-window-configuration windows)
+        (let ((jumped (get-file-buffer there)))
+          (when jumped
+            (let ((jumped-view (code-reader-session-view-of jumped)))
+              (when jumped-view (code-reader-session-dispose jumped-view)))))
+        (code-reader-session-dispose view)
+        (kill-buffer picture)
+        (dolist (buffer (list (get-file-buffer there) source))
+          (when (buffer-live-p buffer) (kill-buffer buffer)))
+        (delete-directory dir t)))))
+
+(ert-deftest code-reader-test-diagram-jump-leaves-an-explanation-or-picture-window-alone ()
+  "With no source on screen, a jump does not show the file in the explanation's window
+or in the picture's.  It opens a new window instead."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-jump-keep" t)))
+         (here (expand-file-name "a.el" dir))
+         (there (expand-file-name "b.el" dir))
+         (windows (current-window-configuration)))
+    (with-temp-file here (insert "one\ntwo\nthree\n"))
+    (with-temp-file there (insert "alpha\nbeta\ngamma\n"))
+    (let* ((view (code-reader-view--create :file here :project-root dir
+                                           :source-buffer (find-file-noselect here)))
+           (picture (code-reader-diagram--buffer view)))
+      (setf (code-reader-view-explanation-buffer view)
+            (generate-new-buffer " *cr-explanation*"))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (code-reader-explanation-mode))
+      (unwind-protect
+          (cl-letf (((symbol-function 'code-reader-open) #'ignore))
+            (delete-other-windows)
+            (let* ((left (selected-window))
+                   (right (split-window left nil 'right)))
+              (set-window-buffer left (code-reader-view-explanation-buffer view))
+              (set-window-buffer right picture)
+              (with-selected-window right
+                (code-reader-diagram--jump view right "b.el" 2 nil))
+              (should (= (length (window-list nil 'no-minibuf)) 3))
+              (should (eq (window-buffer right) picture))
+              (should (get-buffer-window (get-file-buffer there)))))
+        (set-window-configuration windows)
+        (let ((jumped (get-file-buffer there)))
+          (when jumped
+            (let ((jumped-view (code-reader-session-view-of jumped)))
+              (when jumped-view (code-reader-session-dispose jumped-view)))))
+        (kill-buffer picture)
+        (kill-buffer (code-reader-view-explanation-buffer view))
+        (when (get-file-buffer there) (kill-buffer (get-file-buffer there)))
+        (when (get-file-buffer here) (kill-buffer (get-file-buffer here)))
+        (delete-directory dir t)))))
+
+(ert-deftest code-reader-test-C-w-h-in-the-explanation-goes-to-the-source-wherever-it-is ()
+  "C-w h in the explanation selects the source window, even when it is not to the left."
+  (should (eq (lookup-key code-reader-explanation-mode-map (kbd "C-w h"))
+              #'code-reader-sync-go-to-source))
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (let ((explanation (code-reader-view-explanation-buffer view)))
+      (delete-other-windows)
+      (set-window-buffer (selected-window) explanation)
+      (set-window-buffer (split-window-right) source)
+      (select-window (get-buffer-window explanation))
+      (with-current-buffer explanation (code-reader-sync-go-to-source))
+      (should (eq (window-buffer (selected-window)) source)))))
+
+(ert-deftest code-reader-test-C-w-h-in-the-picture-goes-to-its-source ()
+  "C-w h in the picture selects the window of the picture's source, wherever it is."
+  (should (eq (lookup-key code-reader-diagram-mode-map (kbd "C-w h"))
+              #'code-reader-diagram-go-to-source))
+  (let* ((windows (current-window-configuration))
+         (source (generate-new-buffer " *cr-source*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :source-buffer source))
+         (picture (code-reader-diagram--buffer view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (set-window-buffer (selected-window) picture)
+          (set-window-buffer (split-window-right) source)
+          (with-current-buffer picture (code-reader-diagram-go-to-source))
+          (should (eq (window-buffer (selected-window)) source)))
+      (set-window-configuration windows)
+      (kill-buffer picture)
+      (kill-buffer source))))
+
 (ert-deftest code-reader-test-diagram-approximate-jump-says-so ()
   "A link made for an arrow with no line of its own says that it points at the class's line."
   (let* ((dir (file-name-as-directory (make-temp-file "cr-jump" t)))
@@ -3568,13 +3818,14 @@ the picture.  A file with no saved explanation is explained by the engine, as
             (kill-buffer buffer)))
         (delete-directory dir t)))))
 
-(ert-deftest code-reader-test-picture-jump-shows-a-saved-explanation-without-the-engine ()
-  "A jump to a file whose explanation is saved shows that explanation in the pane,
-and the engine is never asked."
+(ert-deftest code-reader-test-picture-jump-shows-a-saved-explanation-and-only-syncs-it ()
+  "A jump to a file whose explanation is saved shows that explanation in the pane.  The
+engine is asked only to sync its Changed files list, and never to explain the file."
   (require 'code-reader-commands)
   (code-reader-test--with-saved-project "default"
     (make-directory (expand-file-name ".git" root) t)
-    (let ((other (expand-file-name "a.el" root)))
+    (let ((other (expand-file-name "a.el" root))
+          (sent nil))
       (with-temp-file other (insert "one\ntwo\n"))
       (let* ((source (find-file-noselect other))
              (old-view (code-reader-view--create :file other :project-root (file-name-as-directory root)
@@ -3582,14 +3833,19 @@ and the engine is never asked."
              (old-explanation (code-reader-ui-explanation-buffer old-view)))
         (unwind-protect
             (cl-letf (((symbol-function 'code-reader-transport-connect)
-                       (lambda (_callback) (error "The engine must not start"))))
+                       (lambda (callback) (funcall callback nil)))
+                      ((symbol-function 'code-reader--send)
+                       (lambda (request) (push request sent))))
               (pcase-let ((`(,_left ,pane ,picture)
                            (code-reader-test--picture-layout source old-explanation)))
                 (select-window picture)
                 (code-reader-diagram--jump old-view picture "lisp/sample.el" 1 nil)
                 (setq view (code-reader-session-view-of buffer))
                 (should (eq (code-reader-view-status view) 'cached))
-                (should (eq (window-buffer pane) (code-reader-view-explanation-buffer view)))))
+                (should (eq (window-buffer pane) (code-reader-view-explanation-buffer view)))
+                (should (equal (mapcar (lambda (request) (plist-get request :task)) sent)
+                               '("sync_changed")))))
+          (setq code-reader-session--sync-requests nil)
           (when (buffer-live-p old-explanation) (kill-buffer old-explanation))
           (when (buffer-live-p source) (kill-buffer source)))))))
 
@@ -4940,69 +5196,93 @@ under their names, as they are when the list is worked out.  The paths stay fold
               (kill-buffer buffer))))
       (delete-directory dir t))))
 
-(defun code-reader-test--toggle-from-picture (left-buffer)
-  "Show LEFT-BUFFER in the window to the left of a picture, and press D in the picture."
-  (let ((picture (code-reader-diagram--buffer
+(defun code-reader-test--changed-files (dir names)
+  "Commit each of NAMES in DIR on main, then change each one on a feature branch."
+  (code-reader-test--git dir "init" "-q" "-b" "main")
+  (dolist (name names)
+    (code-reader-test--commit-file dir name "one\ntwo\nthree\n"))
+  (code-reader-test--git dir "checkout" "-q" "-b" "feature")
+  (dolist (name names)
+    (with-temp-file (expand-file-name name dir) (insert "one\nTWO\nthree\n"))))
+
+(ert-deftest code-reader-test-diff-key-marks-the-explained-file-in-any-window ()
+  "D in the picture marks the explained file, even when its window is right of the picture.
+The explanation's own buffer gets no marks."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
+         (code-reader-diff-base nil)
+         (windows (current-window-configuration))
+         (code (find-file-noselect (expand-file-name "a.txt" dir)))
+         (view nil)
+         (picture nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--changed-files dir '("a.txt"))
+          (setq view (code-reader-session-view-for code)
+                picture (code-reader-diagram--buffer view))
+          (code-reader-ui-explanation-buffer view)
+          (delete-other-windows)
+          (set-window-buffer (selected-window) picture)
+          (set-window-buffer (split-window-right) code)
+          (with-current-buffer picture (code-reader-diagram-toggle-diff))
+          (should (code-reader-test--diff-marks code))
+          (should-not (code-reader-test--diff-marks (code-reader-view-explanation-buffer view))))
+      (set-window-configuration windows)
+      (when view (code-reader-session-dispose view))
+      (when (buffer-live-p picture) (kill-buffer picture))
+      (when (buffer-live-p code)
+        (with-current-buffer code (set-buffer-modified-p nil))
+        (kill-buffer code))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diff-key-follows-the-explanation-on-screen ()
+  "After a jump, the explanation above the picture is the jumped file's, and D marks that file.
+The picture's own file, which the explanation no longer shows, gets no marks."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-follow-" t)))
+         (code-reader-diff-base nil)
+         (windows (current-window-configuration))
+         (a nil) (b nil) (picture-view nil) (shown-view nil) (picture nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--changed-files dir '("a.txt" "b.txt"))
+          (setq a (find-file-noselect (expand-file-name "a.txt" dir))
+                b (find-file-noselect (expand-file-name "b.txt" dir))
+                picture-view (code-reader-session-view-for a)
+                shown-view (code-reader-session-view-for b)
+                picture (code-reader-diagram--buffer picture-view))
+          (code-reader-ui-explanation-buffer shown-view)
+          (delete-other-windows)
+          (set-window-buffer (selected-window) (code-reader-view-explanation-buffer shown-view))
+          (let ((below (split-window-below)))
+            (set-window-buffer below picture)
+            (select-window below)
+            (with-current-buffer picture (code-reader-diagram-toggle-diff)))
+          (should (code-reader-test--diff-marks b))
+          (should-not (code-reader-test--diff-marks a)))
+      (set-window-configuration windows)
+      (when shown-view (code-reader-session-dispose shown-view))
+      (when picture-view (code-reader-session-dispose picture-view))
+      (when (buffer-live-p picture) (kill-buffer picture))
+      (dolist (buffer (list a b))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer)))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diff-key-refuses-when-the-explained-file-is-not-open ()
+  "D says so when the explained file has no open buffer.  A window to the left is not used."
+  (let ((windows (current-window-configuration))
+        (scratch (generate-new-buffer "cr-diff-scratch"))
+        (picture (code-reader-diagram--buffer
                   (code-reader-view--create :file "/nonexistent/sample.el"))))
     (unwind-protect
         (progn
           (delete-other-windows)
-          (set-window-buffer (selected-window) left-buffer)
-          (let ((right (split-window-right)))
-            (set-window-buffer right picture)
-            (select-window right)
-            (code-reader-diagram-toggle-diff)))
-      (delete-other-windows)
-      (kill-buffer picture))))
-
-(ert-deftest code-reader-test-diff-key-marks-the-file-in-the-window-to-the-left ()
-  "D in the picture marks the file to its left, in that file's own repository.
-The explanation's file plays no part, and the file may be in another repository."
-  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
-         (other (file-name-as-directory (make-temp-file "cr-diff-other-" t)))
-         (code-reader-diff-base nil)
-         (windows (current-window-configuration)))
-    (unwind-protect
-        (progn
-          (code-reader-test--git dir "init" "-q" "-b" "main")
-          (code-reader-test--commit-file dir "a.txt" "one\n")
-          (code-reader-test--git other "init" "-q" "-b" "main")
-          (code-reader-test--commit-file other "c.txt" "alpha\nbeta\n")
-          (code-reader-test--git other "checkout" "-q" "-b" "feature")
-          (with-temp-file (expand-file-name "c.txt" other) (insert "alpha\nBETA\n"))
-          (let ((explanation (find-file-noselect (expand-file-name "a.txt" dir)))
-                (left (find-file-noselect (expand-file-name "c.txt" other))))
-            (unwind-protect
-                (progn
-                  (code-reader-test--toggle-from-picture left)
-                  (should (code-reader-test--diff-marks left))
-                  (should-not (code-reader-test--diff-marks explanation))
-                  (code-reader-test--toggle-from-picture left)
-                  (should-not (code-reader-test--diff-marks left)))
-              (kill-buffer explanation)
-              (with-current-buffer left (set-buffer-modified-p nil))
-              (kill-buffer left))))
+          (set-window-buffer (selected-window) scratch)
+          (set-window-buffer (split-window-right) picture)
+          (should-error (with-current-buffer picture (code-reader-diagram-toggle-diff))
+                        :type 'user-error))
       (set-window-configuration windows)
-      (delete-directory dir t)
-      (delete-directory other t))))
-
-(ert-deftest code-reader-test-diff-key-refuses-a-window-without-a-file ()
-  "D says so when the window to the left shows no file, or when none is to the left."
-  (let ((windows (current-window-configuration))
-        (scratch (generate-new-buffer "cr-diff-scratch")))
-    (unwind-protect
-        (progn
-          (should-error (code-reader-test--toggle-from-picture scratch) :type 'user-error)
-          (let ((picture (code-reader-diagram--buffer
-                          (code-reader-view--create :file "/nonexistent/sample.el"))))
-            (unwind-protect
-                (progn
-                  (delete-other-windows)
-                  (set-window-buffer (selected-window) picture)
-                  (should-error (with-current-buffer picture (code-reader-diagram-toggle-diff))
-                                :type 'user-error))
-              (kill-buffer picture))))
-      (set-window-configuration windows)
+      (kill-buffer picture)
       (kill-buffer scratch))))
 
 (ert-deftest code-reader-test-diff-d-works-in-motion-state ()

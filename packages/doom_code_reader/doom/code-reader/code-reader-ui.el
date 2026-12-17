@@ -42,13 +42,16 @@
 (declare-function code-reader-explain-detail "code-reader-commands" ())
 (declare-function code-reader-explain-section-detail "code-reader-commands" ())
 (declare-function code-reader-sync-show-file "code-reader-sync" (view file))
+(declare-function code-reader-sync-go-to-source "code-reader-sync" ())
 (declare-function code-reader-collapse-all "code-reader-commands" ())
 
 ;;; Window lookup
 
 (defun code-reader-ui-source-window (view)
-  "Return the window showing VIEW's source buffer, or nil."
-  (get-buffer-window (code-reader-view-source-buffer view)))
+  "Return the window showing VIEW's source buffer, or nil.
+A view with no live source buffer has no source window."
+  (let ((buffer (code-reader-view-source-buffer view)))
+    (and (buffer-live-p buffer) (get-buffer-window buffer))))
 
 (defun code-reader-ui-explanation-window (view)
   "Return the window showing VIEW's explanation buffer, or nil."
@@ -345,6 +348,7 @@ toggles the list itself."
     (define-key map "D" #'code-reader-explain-detail)
     (define-key map "s" #'code-reader-explain-section-detail)
     (define-key map "C" #'code-reader-collapse-all)
+    (define-key map (kbd "C-w h") #'code-reader-sync-go-to-source)
     map)
   "Keymap for `code-reader-explanation-mode'.")
 
@@ -353,7 +357,7 @@ toggles the list itself."
 Each section is a heading.  TAB folds and unfolds it, and the questions asked
 about it are nested under it.  RET or mouse-1 on a section jumps to its source
 lines.  RET on a file of the Changed files list shows that file in the source
-pane.  g refreshes the explanation, r refreshes the highlighted section, D
+pane.  C-w h goes to the source, wherever its window is.  g refreshes the explanation, r refreshes the highlighted section, D
 explains the whole file in detail (after a yes or no), s explains the
 highlighted section in detail, or works out the Changed files list again when
 point is on it, C collapses every section, a asks about the highlighted line or
@@ -392,6 +396,7 @@ Evil users get the same keys in motion state."
       "D" #'code-reader-explain-detail
       "s" #'code-reader-explain-section-detail
       "C" #'code-reader-collapse-all
+      (kbd "C-w h") #'code-reader-sync-go-to-source
       "q" #'code-reader-close)))
 
 ;; evil-snipe binds s and S in normal and motion state, in every buffer, and its keymap
