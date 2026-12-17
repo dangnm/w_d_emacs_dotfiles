@@ -379,6 +379,11 @@ iTerm2 -> Preferences -> Selection -> [check] Applications in terminal may acces
 (map! :leader :desc "Split window right" "w/" (lambda () (interactive) (split-window-right) (other-window 1)))
 (map! :leader :desc "Toggle frame maximized" "w C-m" #'toggle-frame-maximized)
 (map! :leader :desc "Toggle maximized buffer" "w,m" #'w/toggle-maximize-buffer)
+
+(setq w-buffer-resize-path (format "%s/packages/w_buffer_resize" w-dotfiles-folder-path))
+(add-to-list 'load-path w-buffer-resize-path)
+(require 'w-buffer-resize nil t)
+(map! :leader :desc "Resize horizontal" "w,h" #'w-buffer-resize-horizontal)
 #+END_SRC
 
 ** Jump binding
