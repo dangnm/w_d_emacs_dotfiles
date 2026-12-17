@@ -36,6 +36,7 @@
 (require 'code-reader-session)
 (require 'code-reader-ui)
 (require 'code-reader-guide)
+(require 'code-reader-diff)
 
 ;; Defined by code-reader.el, which loads this file after its own settings.
 (defvar code-reader-state-directory)
@@ -120,7 +121,7 @@ It has no folder part, so it stays in the explanation's folder.")
     (("0-9" . "type the number of a part") . ("RET" . "open the code of that number"))
     (("c" . "ask to change the diagram") . ("a" . "ask about the diagram"))
     (("m" . "split with the explanation") . ("DEL" . "take back a digit"))
-    (("x" . "copy for GitHub") . nil))
+    (("x" . "copy for GitHub") . ("D" . "diff with the main branch")))
   "Rows of the key table under a diagram.  Each cell is (KEY . TEXT), or nil.")
 
 (defvar-local code-reader-diagram--view nil
@@ -1391,6 +1392,23 @@ picture as it was."
       (find-file-other-window code-reader-diagram--source)
     (user-error "Code Reader: no diagram source here")))
 
+;;; Diff with the main branch
+
+(defun code-reader-diagram--left-buffer ()
+  "Return the buffer shown in the window to the left of the selected window.
+Return nil when there is no such window."
+  (let ((window (window-in-direction 'left)))
+    (and window (window-buffer window))))
+
+(defun code-reader-diagram-toggle-diff ()
+  "Mark the changes of the file in the left window against its main branch.
+The file can be any file.  Its marks go in its own buffer, and a second press
+unmarks it.  See `code-reader-diff.el'."
+  (interactive)
+  (let ((buffer (or (code-reader-diagram--left-buffer)
+                    (user-error "Code Reader: no window to the left of the picture"))))
+    (code-reader-diff-toggle buffer)))
+
 ;;; Export for GitHub
 
 (declare-function code-reader-commands--copy-to-clipboard "code-reader-commands" (text))
@@ -1551,6 +1569,7 @@ m splits the pane with the explanation above the picture."
 (define-key code-reader-diagram-mode-map "a" #'code-reader-diagram-ask)
 (define-key code-reader-diagram-mode-map "c" #'code-reader-diagram-change)
 (define-key code-reader-diagram-mode-map "x" #'code-reader-diagram-export-github)
+(define-key code-reader-diagram-mode-map "D" #'code-reader-diagram-toggle-diff)
 (define-key code-reader-diagram-mode-map "m" #'code-reader-diagram-toggle-split)
 (define-key code-reader-explanation-mode-map "v" #'code-reader-diagram-show-at-point)
 (define-key code-reader-explanation-mode-map "m" #'code-reader-diagram-toggle-split)
@@ -1580,7 +1599,8 @@ m splits the pane with the explanation above the picture."
       (kbd "DEL") #'code-reader-diagram-delete-digit
       "a" #'code-reader-diagram-ask
       "c" #'code-reader-diagram-change
-      "x" #'code-reader-diagram-export-github)))
+      "x" #'code-reader-diagram-export-github
+      "D" #'code-reader-diagram-toggle-diff)))
 
 ;;; Remote clients (w_emacs_remote)
 

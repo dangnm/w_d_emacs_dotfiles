@@ -4623,5 +4623,288 @@ under their names, as they are when the list is worked out.  The paths stay fold
   (should (eq w-emacs-remote-diagram-source-function #'code-reader-diagram--remote-source))
   (should (eq w-emacs-remote-diagram-render-function #'code-reader-diagram--remote-render)))
 
+;;; Diff with the main branch (D in the diagram view)
+
+(defun code-reader-test--git (dir &rest args)
+  "Run git ARGS in DIR with a fixed identity.  Fail the test when git fails."
+  (let ((process-environment
+         (append '("GIT_AUTHOR_NAME=Test" "GIT_AUTHOR_EMAIL=test@example.invalid"
+                   "GIT_COMMITTER_NAME=Test" "GIT_COMMITTER_EMAIL=test@example.invalid")
+                 process-environment)))
+    (should (eql 0 (apply #'call-process "git" nil nil nil "-C" dir
+                          "-c" "commit.gpgsign=false" args)))))
+
+(defun code-reader-test--commit-file (dir name text)
+  "Write TEXT to NAME in DIR, and commit it."
+  (with-temp-file (expand-file-name name dir) (insert text))
+  (code-reader-test--git dir "add" name)
+  (code-reader-test--git dir "commit" "-q" "-m" (concat "add " name)))
+
+(defun code-reader-test--diff-marks (buffer)
+  "Return the diff overlays of BUFFER."
+  (with-current-buffer buffer
+    (cl-remove-if-not (lambda (overlay) (overlay-get overlay 'code-reader-diff))
+                      (overlays-in (point-min) (point-max)))))
+
+(ert-deftest code-reader-test-diff-parse-reads-added-and-removed-lines ()
+  "A zero-context diff gives the new lines added, and the removed lines above them."
+  (let ((text (concat "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n"
+                      "@@ -4,0 +5,2 @@\n+a\n+b\n"
+                      "@@ -10,2 +12,1 @@\n-old1\n-old2\n+new\n"
+                      "@@ -20 +22,0 @@\n-gone\n"
+                      "@@ -1,2 +0,0 @@\n-x\n-y\n")))
+    (should (equal (code-reader-diff-parse text)
+                   '((5 6 12) . ((12 "old1" "old2") (23 "gone") (1 "x" "y")))))))
+
+(ert-deftest code-reader-test-diff-base-branch-is-the-remote-default-then-main-or-master ()
+  "The main branch is the remote's default, else a local master, unless set by hand."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-base-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (let ((remote (expand-file-name "remote" dir))
+              (clone (expand-file-name "clone" dir))
+              (solo (expand-file-name "solo" dir)))
+          (make-directory remote)
+          (code-reader-test--git remote "init" "-q" "-b" "staging")
+          (code-reader-test--commit-file remote "a.txt" "x\n")
+          (code-reader-test--git dir "clone" "-q" remote clone)
+          (should (equal (code-reader-diff-base-branch (file-name-as-directory clone)) "staging"))
+          (let ((code-reader-diff-base "release"))
+            (should (equal (code-reader-diff-base-branch (file-name-as-directory clone))
+                           "release")))
+          (make-directory solo)
+          (code-reader-test--git solo "init" "-q" "-b" "master")
+          (code-reader-test--commit-file solo "a.txt" "x\n")
+          (should (equal (code-reader-diff-base-branch (file-name-as-directory solo)) "master")))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diff-toggle-marks-the-changes-and-unmarks-them ()
+  "The toggle marks lines added and removed against main, and a second press unmarks them."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (let ((file (expand-file-name "a.txt" dir)))
+          (code-reader-test--git dir "init" "-q" "-b" "main")
+          (code-reader-test--commit-file dir "a.txt" "one\ntwo\nthree\n")
+          (code-reader-test--git dir "checkout" "-q" "-b" "feature")
+          (with-temp-file file (insert "one\nTWO\nthree\nfour\n"))
+          (let ((buffer (find-file-noselect file)))
+            (unwind-protect
+                (progn
+                  (should (code-reader-diff-toggle buffer))
+                  (let* ((marks (code-reader-test--diff-marks buffer))
+                         (added (cl-remove-if-not
+                                 (lambda (overlay) (eq (overlay-get overlay 'face) 'diff-added))
+                                 marks))
+                         (removed (cl-remove-if-not
+                                   (lambda (overlay) (overlay-get overlay 'before-string))
+                                   marks)))
+                    (should (equal (with-current-buffer buffer
+                                     (sort (mapcar (lambda (overlay)
+                                                     (line-number-at-pos (overlay-start overlay)))
+                                                   added)
+                                           #'<))
+                                   '(2 4)))
+                    (should (= (length removed) 1))
+                    (should (= (with-current-buffer buffer
+                                 (line-number-at-pos (overlay-start (car removed))))
+                               2))
+                    (should (string-match-p "two" (overlay-get (car removed) 'before-string))))
+                  (should-not (code-reader-diff-toggle buffer))
+                  (should-not (code-reader-test--diff-marks buffer))
+                  (should (equal (with-current-buffer buffer (buffer-string))
+                                 "one\nTWO\nthree\nfour\n")))
+              (kill-buffer buffer))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diff-marks-nothing-for-an-unchanged-file ()
+  "A file with no change against main gets no marks, and no error."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--git dir "init" "-q" "-b" "main")
+          (code-reader-test--commit-file dir "a.txt" "one\n")
+          (code-reader-test--git dir "checkout" "-q" "-b" "feature")
+          (let ((buffer (find-file-noselect (expand-file-name "a.txt" dir))))
+            (unwind-protect
+                (progn
+                  (should-not (code-reader-diff-toggle buffer))
+                  (should-not (code-reader-test--diff-marks buffer)))
+              (kill-buffer buffer))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diff-toggle-leaves-untracked-and-unsaved-files-alone ()
+  "A file that git does not track is not marked, and unsaved edits are refused."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--git dir "init" "-q" "-b" "main")
+          (code-reader-test--commit-file dir "a.txt" "one\n")
+          (with-temp-file (expand-file-name "new.txt" dir) (insert "fresh\n"))
+          (let ((untracked (find-file-noselect (expand-file-name "new.txt" dir)))
+                (tracked (find-file-noselect (expand-file-name "a.txt" dir))))
+            (unwind-protect
+                (progn
+                  (should-not (code-reader-diff-toggle untracked))
+                  (should-not (code-reader-test--diff-marks untracked))
+                  (with-current-buffer tracked (goto-char (point-max)) (insert "unsaved\n"))
+                  (should-error (code-reader-diff-toggle tracked) :type 'user-error)
+                  (should-not (code-reader-test--diff-marks tracked)))
+              (with-current-buffer tracked (set-buffer-modified-p nil))
+              (kill-buffer untracked)
+              (kill-buffer tracked))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diff-toggle-asks-for-the-base-when-there-is-no-main ()
+  "With no origin, main or master, the toggle says which variable to set."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--git dir "init" "-q" "-b" "trunk")
+          (code-reader-test--commit-file dir "a.txt" "one\n")
+          (let ((buffer (find-file-noselect (expand-file-name "a.txt" dir))))
+            (unwind-protect
+                (should-error (code-reader-diff-toggle buffer) :type 'user-error)
+              (kill-buffer buffer))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diff-key-is-bound-to-D-and-in-the-key-table ()
+  "D toggles the diff in the diagram view, and the key table lists it."
+  (should (eq (lookup-key code-reader-diagram-mode-map "D") #'code-reader-diagram-toggle-diff))
+  (should (cl-some (lambda (row)
+                     (cl-some (lambda (cell) (and cell (equal (car cell) "D")))
+                              (list (car row) (cdr row))))
+                   code-reader-diagram-guide-rows)))
+
+(ert-deftest code-reader-test-diff-unchanged-lines-take-the-default-colour ()
+  "With the marks on, unchanged lines use the theme's default colour, and changed lines keep theirs."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-plain-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (let ((file (expand-file-name "a.txt" dir)))
+          (code-reader-test--git dir "init" "-q" "-b" "main")
+          (code-reader-test--commit-file dir "a.txt" "one\ntwo\nthree\n")
+          (code-reader-test--git dir "checkout" "-q" "-b" "feature")
+          (with-temp-file file (insert "one\nTWO\nthree\n"))
+          (let ((buffer (find-file-noselect file)))
+            (unwind-protect
+                (cl-letf (((symbol-function 'face-foreground)
+                           (lambda (face &rest _) (and (eq face 'default) "#ffffff"))))
+                  (should (code-reader-diff-toggle buffer))
+                  (with-current-buffer buffer
+                    (goto-char (point-min))
+                    (should (equal (get-char-property (point) 'face) '(:foreground "#ffffff")))
+                    (forward-line 1)
+                    (should (eq (get-char-property (point) 'face) 'diff-added))
+                    (forward-line 1)
+                    (should (equal (get-char-property (point) 'face) '(:foreground "#ffffff"))))
+                  (should-not (code-reader-diff-toggle buffer))
+                  (should-not (code-reader-test--diff-marks buffer)))
+              (kill-buffer buffer))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diff-unchanged-lines-are-left-alone-without-a-default-colour ()
+  "A theme with no real default colour gets no plain-text marks, but the changes are still marked."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-nocolour-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (let ((file (expand-file-name "a.txt" dir)))
+          (code-reader-test--git dir "init" "-q" "-b" "main")
+          (code-reader-test--commit-file dir "a.txt" "one\ntwo\nthree\n")
+          (code-reader-test--git dir "checkout" "-q" "-b" "feature")
+          (with-temp-file file (insert "one\nTWO\nthree\n"))
+          (let ((buffer (find-file-noselect file)))
+            (unwind-protect
+                (cl-letf (((symbol-function 'face-foreground) (lambda (&rest _) "unspecified-fg")))
+                  (should (code-reader-diff-toggle buffer))
+                  (let ((marks (code-reader-test--diff-marks buffer)))
+                    (should-not (cl-some (lambda (overlay) (consp (overlay-get overlay 'face)))
+                                         marks))
+                    (should (cl-some (lambda (overlay) (eq (overlay-get overlay 'face) 'diff-added))
+                                     marks))))
+              (kill-buffer buffer))))
+      (delete-directory dir t))))
+
+(defun code-reader-test--toggle-from-picture (left-buffer)
+  "Show LEFT-BUFFER in the window to the left of a picture, and press D in the picture."
+  (let ((picture (code-reader-diagram--buffer
+                  (code-reader-view--create :file "/nonexistent/sample.el"))))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (set-window-buffer (selected-window) left-buffer)
+          (let ((right (split-window-right)))
+            (set-window-buffer right picture)
+            (select-window right)
+            (code-reader-diagram-toggle-diff)))
+      (delete-other-windows)
+      (kill-buffer picture))))
+
+(ert-deftest code-reader-test-diff-key-marks-the-file-in-the-window-to-the-left ()
+  "D in the picture marks the file to its left, in that file's own repository.
+The explanation's file plays no part, and the file may be in another repository."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
+         (other (file-name-as-directory (make-temp-file "cr-diff-other-" t)))
+         (code-reader-diff-base nil)
+         (windows (current-window-configuration)))
+    (unwind-protect
+        (progn
+          (code-reader-test--git dir "init" "-q" "-b" "main")
+          (code-reader-test--commit-file dir "a.txt" "one\n")
+          (code-reader-test--git other "init" "-q" "-b" "main")
+          (code-reader-test--commit-file other "c.txt" "alpha\nbeta\n")
+          (code-reader-test--git other "checkout" "-q" "-b" "feature")
+          (with-temp-file (expand-file-name "c.txt" other) (insert "alpha\nBETA\n"))
+          (let ((explanation (find-file-noselect (expand-file-name "a.txt" dir)))
+                (left (find-file-noselect (expand-file-name "c.txt" other))))
+            (unwind-protect
+                (progn
+                  (code-reader-test--toggle-from-picture left)
+                  (should (code-reader-test--diff-marks left))
+                  (should-not (code-reader-test--diff-marks explanation))
+                  (code-reader-test--toggle-from-picture left)
+                  (should-not (code-reader-test--diff-marks left)))
+              (kill-buffer explanation)
+              (with-current-buffer left (set-buffer-modified-p nil))
+              (kill-buffer left))))
+      (set-window-configuration windows)
+      (delete-directory dir t)
+      (delete-directory other t))))
+
+(ert-deftest code-reader-test-diff-key-refuses-a-window-without-a-file ()
+  "D says so when the window to the left shows no file, or when none is to the left."
+  (let ((windows (current-window-configuration))
+        (scratch (generate-new-buffer "cr-diff-scratch")))
+    (unwind-protect
+        (progn
+          (should-error (code-reader-test--toggle-from-picture scratch) :type 'user-error)
+          (let ((picture (code-reader-diagram--buffer
+                          (code-reader-view--create :file "/nonexistent/sample.el"))))
+            (unwind-protect
+                (progn
+                  (delete-other-windows)
+                  (set-window-buffer (selected-window) picture)
+                  (should-error (with-current-buffer picture (code-reader-diagram-toggle-diff))
+                                :type 'user-error))
+              (kill-buffer picture))))
+      (set-window-configuration windows)
+      (kill-buffer scratch))))
+
+(ert-deftest code-reader-test-diff-d-works-in-motion-state ()
+  "Under evil, D toggles the diff in motion state, the state the diagram view is in."
+  (skip-unless (locate-library "evil"))
+  (require 'evil)
+  (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
+         (diagram (code-reader-diagram--buffer view)))
+    (unwind-protect
+        (with-current-buffer diagram
+          (evil-local-mode 1)
+          (evil-motion-state)
+          (should (eq (key-binding "D") #'code-reader-diagram-toggle-diff)))
+      (kill-buffer diagram))))
+
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

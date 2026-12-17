@@ -367,6 +367,16 @@ commit, preferring an open one. If the commit is in no pull request, Code Reader
 number. Elements without a code link stay plain. Mermaid draws click links only in a flowchart,
 so a sequence diagram is copied without them. The program is `code-reader-diagram-gh-program`.
 
+**Diff with the main branch.** Press `D` in the picture to mark the changes of the file in the
+window to its left against the main branch. That can be any file, such as one that a diagram link
+opened, and the main branch is the one of the file's own git repository. Added lines get the `diff-added` face,
+and removed lines appear as `diff-removed` lines above the line where they were. Unchanged lines are drawn in the theme's default text colour, so the changes stand out; changed lines keep their syntax colours. Press `D` again
+to remove the marks. The comparison is with the merge point of the main branch and HEAD, and it
+includes uncommitted edits. The main branch is the remote's default branch (`origin/HEAD`, for
+example `staging`), and otherwise a local `main` or `master`. Set `code-reader-diff-base` to name
+it by hand. Save the file first: the marks follow the file on disk, and a buffer with unsaved
+edits is refused.
+
 A key table under the picture lists its keys. It goes at the next key you type, in the picture or
 in the explanation, and it comes back with the picture, when `v` or `m` shows one. `+` and `-` zoom the picture in and out, by
 25% a step, from 20% to 800%. Zooming in draws the diagram again at a higher resolution, in
@@ -539,6 +549,7 @@ engine/            Python daemon (protocol, orchestration, CLI adapter, cache, o
   changed_files.py Files the branch changed, compared with the main branch (git)
 doom/code-reader/  Emacs Lisp frontend
   code-reader-diagram.el  shows a linked diagram (v), renders it with mmdc, back with q
+  code-reader-diff.el     marks the changes against the main branch (D in the picture)
 tests/             Python unit and pipeline tests, fake CLI, ERT tests
 PROTOCOL.md        wire contract between Emacs and the engine
 ```
