@@ -384,6 +384,7 @@ iTerm2 -> Preferences -> Selection -> [check] Applications in terminal may acces
 (add-to-list 'load-path w-buffer-resize-path)
 (require 'w-buffer-resize nil t)
 (map! :leader :desc "Resize horizontal" "w,h" #'w-buffer-resize-horizontal)
+(map! :leader :desc "Resize vertical" "w,v" #'w-buffer-resize-vertical)
 #+END_SRC
 
 ** Jump binding
