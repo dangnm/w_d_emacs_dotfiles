@@ -24,6 +24,8 @@ Behaviour is chosen with ``FAKE_CLAUDE_MODE``:
 * ``diagram_bad``: a follow-up answer has one diagram that is not Mermaid.
 * ``diagram_many``: a follow-up answer has four valid diagrams (only three are kept).
 * ``links``: a follow-up answer has a diagram with three code links, of which one is right.
+* ``flow_retry``: a question under the Changed files list breaks a flow rule until it is asked again.
+* ``flow_never``: a question under the Changed files list breaks a flow rule every time.
 """
 
 from __future__ import annotations
@@ -139,22 +141,90 @@ def _answer_structured(mode: str) -> dict:
                 {"element": "Service", "file": "../outside.el", "line": 1, "symbol": "greet", "number": 3},
             ],
         }]
+    else:
+        answer["diagrams"] = []
+    return answer
+
+
+# A question under the Changed files list draws the flow of the change. Its diagram follows the flow
+# rules: a sequence diagram with messages, or a flowchart whose arrows carry step numbers, and it links
+# the changed file. The flowchart without step numbers breaks them.
+_CHANGED_FLOW = (
+    "sequenceDiagram\n"
+    "    participant Caller as [1] sample.el\n"
+    "    participant Service\n"
+    "    Caller->>Service: checkoutUrl()\n"
+    "    Service-->>Caller: url\n"
+)
+_CHANGED_FLOW_LINKS = [{"element": "Caller", "file": "lisp/sample.el", "line": 1, "symbol": "", "number": 1}]
+_UNNUMBERED_FLOW = 'flowchart LR\n    A["[1] sample.el"] --> B["Service"]\n'
+_UNNUMBERED_FLOW_LINKS = [{"element": "A", "file": "lisp/sample.el", "line": 1, "symbol": "", "number": 1}]
+# The arrow out of a screen names its button in quotes. ui_ok names a button the project holds, and
+# ui_unknown one it does not.
+_UI_FLOW_LABEL = {
+    "ui_ok": '1. Starts the payment setup (button "Automated payment")',
+    "ui_unknown": '1. Starts the payment setup (button "Nonexistent button")',
+}
+_SCREEN_LINKS = [{"element": "A", "file": "lisp/sample.el", "line": 1, "symbol": "", "number": 1}]
+
+
+def _changed_structured(mode: str, prompt: str) -> dict:
+    """Answer a question under the Changed files list.
+
+    ``flow_retry`` breaks a flow rule until the prompt says which rule it broke, and ``flow_never``
+    breaks one every time.
+    """
+    answer = {"answer": "Đây là câu trả lời giả lập cho câu hỏi."}
+    if mode == "diagram":
+        answer["diagrams"] = [{"name": "checkout url", "title": "Sequence diagram of [checkoutUrl]",
+                               "mermaid": _CHANGED_FLOW, "links": _CHANGED_FLOW_LINKS}]
+    elif mode == "diagram_many":
+        answer["diagrams"] = [
+            {"name": f"part {number}", "title": f"Part {number}", "mermaid": _CHANGED_FLOW,
+             "links": _CHANGED_FLOW_LINKS}
+            for number in range(1, 5)
+        ]
     elif mode == "changed_links":
         # A changed file is linked by its path at a line that is not its first, with no symbol. A
         # second box names a file the branch did not change: its link is dropped, and its number.
         answer["diagrams"] = [{
             "name": "changed flow",
             "title": "How the changed files link",
-            "mermaid": 'flowchart LR\n    A["[1] sample.el"] --> B["[2] elsewhere.el"]\n',
+            "mermaid": 'flowchart LR\n    A["[1] sample.el"] -->|"1. Calls"| B["[2] elsewhere.el"]\n',
             "links": [
                 {"element": "A", "file": "lisp/sample.el", "line": 5, "symbol": "", "number": 1},
                 {"element": "B", "file": "lisp/elsewhere.el", "line": 1, "symbol": "", "number": 2},
             ],
         }]
+    elif mode in ("ui_gap", "ui_ok", "ui_unknown"):
+        # ui_gap names no button until the answer is asked again, because the prompt then names the rule it broke.
+        if mode == "ui_gap":
+            label = _UI_FLOW_LABEL["ui_ok"] if "names no button" in prompt else "1. Starts the payment setup"
+        else:
+            label = _UI_FLOW_LABEL[mode]
+        answer["diagrams"] = [{
+            "name": "payment start", "title": "How the payment starts",
+            "mermaid": f'flowchart LR\n    D["ProcessPayments.tsx"] -->|"{label}"| A["[1] sample.el"]\n',
+            "links": _SCREEN_LINKS,
+        }]
+    elif mode in ("flow_retry", "flow_never"):
+        fixed = mode == "flow_retry" and "did not follow the rules for its diagram" in prompt
+        answer["diagrams"] = [{
+            "name": "checkout url", "title": "Sequence diagram of [checkoutUrl]",
+            "mermaid": _CHANGED_FLOW if fixed else _UNNUMBERED_FLOW,
+            "links": _CHANGED_FLOW_LINKS if fixed else _UNNUMBERED_FLOW_LINKS,
+        }]
     else:
         answer["diagrams"] = []
     return answer
 
+
+_CARRIED_MODIFIED = (
+    "sequenceDiagram\n"
+    "    participant Caller as sample.el\n"
+    "    participant Service as [2] Service\n"
+    "    Caller->>Service: checkoutUrl()\n"
+)
 
 _FAKE_MODIFIED_DIAGRAM = (
     "sequenceDiagram\n"
@@ -166,9 +236,73 @@ _FAKE_MODIFIED_DIAGRAM = (
 )
 
 
-def _modify_structured(mode: str) -> dict:
+def _modify_structured(mode: str, prompt: str) -> dict:
     if mode == "modify_none":
         return {"answer": "Nothing in the code calls for a change.", "diagrams": []}
+    if mode == "flow_never":
+        # A change to a flow that leaves the arrow without its step number, every time.
+        return {
+            "answer": "Added a retry.",
+            "diagrams": [{
+                "name": "ignored", "title": "Flow with a retry", "mermaid": _UNNUMBERED_FLOW,
+                "links": [{"element": "A", "file": "lisp/sample.el", "line": 1, "symbol": "greet", "number": 1}],
+            }],
+        }
+    if mode == "modify_carry":
+        # The Caller box keeps its label, and has no link of its own: its link is carried over.
+        return {
+            "answer": "Renamed the caller.",
+            "diagrams": [{
+                "name": "ignored", "title": "Flow", "mermaid": _CARRIED_MODIFIED,
+                "links": [{"element": "Service", "file": "lisp/sample.el", "line": 1, "symbol": "greet", "number": 2}],
+            }],
+        }
+    if mode == "modify_gap":
+        # The Config box names a file and has no link, until the answer is asked again.
+        linked = "did not follow the rules for its diagram" in prompt
+        links = [{"element": "Caller", "file": "lisp/sample.el", "line": 1, "symbol": "greet", "number": 1}]
+        mermaid = ("sequenceDiagram\n    participant Caller as [1] Caller\n"
+                   f"    participant Config as {'[2] sample.el' if linked else 'sample.el'}\n"
+                   "    Caller->>Config: load()\n")
+        if linked:
+            links.append({"element": "Config", "file": "lisp/sample.el", "line": 1, "symbol": "greet", "number": 2})
+        return {"answer": "Added a load.",
+                "diagrams": [{"name": "ignored", "title": "Flow", "mermaid": mermaid, "links": links}]}
+    if mode in ("modify_ui_gap", "modify_ui_unknown"):
+        # The screen box is linked to its file. Its arrow names no button until the answer is asked again,
+        # and modify_ui_unknown names a button the project does not hold, every time.
+        if mode == "modify_ui_unknown":
+            label = _UI_FLOW_LABEL["ui_unknown"]
+        elif "names no button" in prompt:
+            label = _UI_FLOW_LABEL["ui_ok"]
+        else:
+            label = "1. Starts the payment setup"
+        return {
+            "answer": "Added the payment start.",
+            "diagrams": [{
+                "name": "ignored", "title": "Flow",
+                "mermaid": f'flowchart LR\n    D["[2] ProcessPayments.tsx"] -->|"{label}"| A["[1] sample.el"]\n',
+                "links": [
+                    {"element": "D", "file": "ui/ProcessPayments.tsx", "line": 1,
+                     "symbol": "ProcessPayments", "number": 2},
+                    {"element": "A", "file": "lisp/sample.el", "line": 1, "symbol": "greet", "number": 1},
+                ],
+            }],
+        }
+    if mode == "modify_bad_link":
+        # The Service link names a symbol that is not on its line, so the engine does not keep it.
+        return {
+            "answer": "Added a call.",
+            "diagrams": [{
+                "name": "ignored", "title": "Flow",
+                "mermaid": ("sequenceDiagram\n    participant Caller as [1] Caller\n"
+                            "    participant Service as [2] Service\n    Caller->>Service: run()\n"),
+                "links": [
+                    {"element": "Caller", "file": "lisp/sample.el", "line": 1, "symbol": "greet", "number": 1},
+                    {"element": "Service", "file": "lisp/sample.el", "line": 1, "symbol": "nosuchsymbol", "number": 2},
+                ],
+            }],
+        }
     return {
         "answer": "Added a retry from Caller to Service.",
         "diagrams": [{
@@ -185,7 +319,7 @@ def _modify_structured(mode: str) -> dict:
 
 def _structured(prompt: str, mode: str) -> dict:
     if "Task: change a diagram" in prompt:
-        return _modify_structured(mode)
+        return _modify_structured(mode, prompt)
     if "Task: answer a question about one diagram" in prompt:
         return {"answer": "The checkout service calls it.", "diagrams": []}
     if "Detail task:" in prompt:
@@ -193,6 +327,8 @@ def _structured(prompt: str, mode: str) -> dict:
     if "Section refresh:" in prompt:
         return {"explanation": "Giải thích làm mới giả lập cho đoạn này."}
     if "Question from the reader" in prompt:
+        if "Files the branch changed" in prompt:
+            return _changed_structured(mode, prompt)
         return _answer_structured(mode)
     match = re.search(r"Target lines:\s*(\d+)-(\d+)", prompt)
     start, end = (int(match.group(1)), int(match.group(2))) if match else (1, 1)

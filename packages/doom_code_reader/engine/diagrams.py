@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -300,6 +301,153 @@ def _is_sequence(source: str) -> bool:
     return False
 
 
+# The diagram types that can show the flow of a change: a sequence diagram, or a flowchart whose
+# arrows carry their step numbers.
+FLOW_TYPES = frozenset({"sequenceDiagram", "flowchart", "graph"})
+_ARROW = re.compile(r"-->|==>|===|---|-\.->|-\.-")
+# A step number at the start of an arrow's label: |"1. text"| or -- "1. text" -->.
+_STEP_LABEL = re.compile(r'(?:\|\s*"?|--\s*"?)\d+\.\s')
+
+
+def with_autonumber(diagram: Diagram) -> Diagram:
+    """Return DIAGRAM with ``autonumber`` added after the header of a sequence diagram.
+
+    Mermaid then numbers the messages in the order they are written, so the reader sees which step
+    runs first and which runs last. Other diagrams, and sequence diagrams that already number
+    their messages, are returned as they are.
+    """
+    if not _is_sequence(diagram.mermaid):
+        return diagram
+    lines = diagram.mermaid.split("\n")
+    if any(line.strip() == "autonumber" for line in lines):
+        return diagram
+    header = next(index for index, line in enumerate(lines)
+                  if line.strip() and not line.strip().startswith("%%"))
+    lines.insert(header + 1, "    autonumber")
+    return replace(diagram, mermaid="\n".join(lines))
+
+
+def flow_problem(diagram: Diagram, changed: frozenset[str]) -> str | None:
+    """Return why DIAGRAM does not show the flow of the change, or None when it does.
+
+    The flow is a sequence diagram or a flowchart. It numbers and links at least one of the
+    CHANGED files, and it has steps: a sequence diagram has messages, and every arrow of a flowchart
+    has its step number in its label. Whether its callers and services are right is for the model.
+    """
+    lines = [line.strip() for line in diagram.mermaid.split("\n")
+             if line.strip() and not line.strip().startswith("%%")]
+    if not lines or lines[0].split()[0] not in FLOW_TYPES:
+        return "it is not a sequence diagram or a flowchart"
+    if not any(link.file in changed for link in diagram.links):
+        return "no changed file is numbered and linked in it"
+    if _is_sequence(diagram.mermaid):
+        if not any(_MESSAGE_LINE.match(line) for line in lines):
+            return "it has no messages between its participants"
+        return None
+    arrows = [line for line in lines if _ARROW.search(line)]
+    if not arrows:
+        return "it has no arrows between its boxes"
+    if not all(_STEP_LABEL.search(line) for line in arrows):
+        return 'an arrow has no step number in its label, such as A -->|"1. Starts the run"| B'
+    return None
+
+
+# The files that draw a screen. A box, or a participant, that names one of them, or is linked to one, is
+# part of the user interface, and an arrow into or out of it says what the reader sees there.
+UI_SUFFIXES = (".tsx", ".jsx", ".html", ".htm", ".vue", ".svelte")
+_UI_FILE = re.compile(r"[\w@./-]+\.(?:tsx|jsx|html?|vue|svelte)\b")
+# The control or screen the reader sees, named in quotes: a button, a dialog or a page.
+_UI_TEXT = re.compile(r'\b(?:button|dialog|page)\s+[\u201c"]([^\u201d"\n]+)[\u201d"]')
+# An arrow that involves no control: the page loads, or no button is pressed.
+_UI_NO_CONTROL = re.compile(r"\bpage load\b|\bno button\b", re.IGNORECASE)
+# A flowchart arrow's label: |...| after the arrow, or -- ... --> between the boxes.
+_EDGE_LABEL = re.compile(r"\s*\|(.*?)\|")
+_DASHED_LABEL = re.compile(r"[A-Za-z_][\w-]*\s*--\s*(.*?)\s*--?>")
+_QUOTED_EDGE_LABEL = re.compile(r'\|"(.*)"\|')
+
+
+def escape_arrow_quotes(mermaid: str) -> str:
+    """Return MERMAID with each straight quote inside a quoted flowchart label written as ``#quot;``.
+
+    A label is quoted, as in ``|"5. Start (button "Save")"|``, and a quote inside it would end the
+    label early. The entity ``#quot;`` draws the same character. Comments and sequence diagrams are
+    returned as they are.
+    """
+    lines = []
+    for line in mermaid.split("\n"):
+        if line.lstrip().startswith("%%") or '|"' not in line:
+            lines.append(line)
+            continue
+        lines.append(_QUOTED_EDGE_LABEL.sub(lambda m: '|"' + m.group(1).replace('"', "#quot;") + '"|', line))
+    return "\n".join(lines)
+
+
+def ready_for_flow(diagram: Diagram) -> Diagram:
+    """Return DIAGRAM in the form a flow is kept in: its arrow labels escaped, and a sequence autonumbered."""
+    return with_autonumber(replace(diagram, mermaid=escape_arrow_quotes(diagram.mermaid)))
+
+
+def _flow_arrows(source: str) -> list[tuple[str, str, str]]:
+    """Return (from, to, label) for each arrow of a flowchart. The label is empty when the arrow has none."""
+    arrows = []
+    for line in source.split("\n"):
+        stripped = line.strip()
+        head = re.match(r"[A-Za-z_][\w-]*", stripped)
+        arrow = _ARROW.search(stripped)
+        if not head or not arrow or stripped.startswith("%%"):
+            continue
+        rest = stripped[arrow.end():]
+        label = ""
+        edge = _EDGE_LABEL.match(rest)
+        if edge:
+            label, rest = _unquoted(edge.group(1)), rest[edge.end():]
+        else:
+            dashed = _DASHED_LABEL.match(stripped)
+            label = _unquoted(dashed.group(1)) if dashed else ""
+        target = re.match(r"\s*([A-Za-z_][\w-]*)", rest)
+        if target:
+            arrows.append((head.group(0), target.group(1), label))
+    return arrows
+
+
+def _message_arrows(source: str) -> list[tuple[str, str, str]]:
+    """Return (from, to, text) for each message of a sequence diagram."""
+    arrows = []
+    for line in source.split("\n"):
+        message = _MESSAGE_LINE.match(line)
+        if message and not line.strip().startswith("%%"):
+            arrows.append((message.group(2), message.group(5), message.group(6)))
+    return arrows
+
+
+def ui_label_problem(diagram: Diagram, found: Callable[[str], bool | None]) -> str | None:
+    """Return what the arrows of DIAGRAM lack to show the screen, or None when they have it all.
+
+    An arrow into or out of a part of the user interface must say what the reader sees: a button,
+    dialog or page in quotes, or "page load" or "no button" when no control is involved. A part is a
+    box or participant that names a screen file, or is linked to one. FOUND says whether a quoted text
+    is in the project: False when it is not, and None when the project cannot be searched.
+    """
+    labels = {element: label for element, (label, _number) in _nodes(diagram.mermaid).items()}
+    screens = {link.element for link in diagram.links if link.file.lower().endswith(UI_SUFFIXES)}
+    screens |= {element for element, label in labels.items() if _UI_FILE.search(label)}
+    arrows = _message_arrows(diagram.mermaid) if _is_sequence(diagram.mermaid) else _flow_arrows(diagram.mermaid)
+    problems: list[str] = []
+    for start, end, text in arrows:
+        if start not in screens and end not in screens:
+            continue
+        if _UI_NO_CONTROL.search(text):
+            continue
+        plain = text.replace("#quot;", '"').strip()
+        shown = plain if len(plain) <= 60 else plain[:57] + "..."
+        quoted = _UI_TEXT.findall(plain)
+        if not quoted:
+            problems.append(f'the arrow "{shown}" names no button, dialog or page in quotes')
+        problems.extend(f'the text "{item}" does not appear in the project'
+                        for item in quoted if found(item) is False)
+    return "; ".join(dict.fromkeys(problems)) or None
+
+
 def complete_links(diagram: Diagram) -> Diagram:
     """Give each arrow into a linked participant a link, and take off numbers that link nothing.
 
@@ -332,6 +480,193 @@ def complete_links(diagram: Diagram) -> Diagram:
     source = _NUMBER_IN_LABEL.sub(lambda found: found.group(0) if int(found.group(1)) in used else "",
                                   "\n".join(lines))
     return replace(diagram, mermaid=source, links=tuple(links))
+
+
+# A flowchart box, such as A["[1] label"] or A[label]. A box that is nested in brackets is not one.
+_BOX = re.compile(r'(?<![\w-])(\w[\w-]*)\[("[^"]*"|[^\[\]"\n]*)\](?!\])')
+_LEADING_NUMBER = re.compile(r"^\[(\d+)\]\s*")
+# A label that names a file of the project, such as PayRunDetails/index.tsx.
+_FILE_LABEL = re.compile(r"[\w@.-]+(?:/[\w@.-]+)*\.[A-Za-z]{1,6}")
+
+
+def _unquoted(text: str) -> str:
+    text = text.strip()
+    return text[1:-1] if len(text) >= 2 and text[0] == text[-1] == '"' else text
+
+
+def _split_number(text: str) -> tuple[str, int | None]:
+    """Return a label without its number, and the number it had (None when it had none)."""
+    found = _LEADING_NUMBER.match(text.strip())
+    return _label(text), int(found.group(1)) if found else None
+
+
+def _valid_number(number: object) -> bool:
+    return isinstance(number, int) and not isinstance(number, bool) and 1 <= number <= MAX_LINK_NUMBER
+
+
+def _nodes(source: str) -> dict[str, tuple[str, int | None]]:
+    """Return each box of a flowchart and each participant of a sequence diagram.
+
+    The value is the box's label without its number, and the number on it (None when it has none).
+    """
+    nodes: dict[str, tuple[str, int | None]] = {}
+    for line in source.split("\n"):
+        if line.strip().startswith("%%"):
+            continue
+        declared = _PARTICIPANT_LINE.match(line)
+        if declared:
+            nodes.setdefault(declared.group(1), _split_number(declared.group(2) or declared.group(1)))
+            continue
+        for box in _BOX.finditer(line):
+            nodes.setdefault(box.group(1), _split_number(_unquoted(box.group(2))))
+    return nodes
+
+
+def set_number(source: str, element: str, number: int | None) -> str:
+    """Return SOURCE with the label of ELEMENT numbered NUMBER, or with its number taken off when None.
+
+    A flowchart box gets a quoted label with the number first. A sequence participant gets its number
+    through an alias, so the number is on the same line as the participant.
+    """
+    name = re.escape(element)
+    prefix = f"[{number}] " if number is not None else ""
+
+    def box(match: re.Match[str]) -> str:
+        return f'{element}["{prefix}{_label(_unquoted(match.group(1)))}"]'
+
+    def participant(match: re.Match[str]) -> str:
+        head, alias = match.group(1), match.group(2)
+        if alias is None and number is None:
+            return match.group(0)
+        label = _label(alias) if alias is not None else element
+        return f"{head}{element} as {prefix}{label}"
+
+    source = re.sub(rf'(?<![\w-]){name}\[("[^"]*"|[^\[\]"\n]*)\](?!\])', box, source)
+    return re.sub(rf"^([ \t]*(?:participant|actor)[ \t]+){name}(?:[ \t]+as[ \t]+(.*?))?[ \t]*$", participant,
+                  source, flags=re.MULTILINE)
+
+
+def number_unlabelled_links(structured: dict[str, Any]) -> dict[str, Any]:
+    """Return STRUCTURED with the number of each linked box written on its label, where the answer left it off.
+
+    A link names its box by the number on the box's label. A link whose box has no number on its label is
+    dropped, although the link itself is right. Here the link's number goes on the label, when no other box
+    has that number. Labels that already have a number are left as they are.
+    """
+    raw = structured.get("diagrams")
+    if not isinstance(raw, list):
+        return structured
+    items: list[Any] = []
+    for item in raw:
+        if isinstance(item, dict) and isinstance(item.get("mermaid"), str) and isinstance(item.get("links"), list):
+            source = _clean_source(item["mermaid"])
+            nodes = _nodes(source)
+            used = {number for _label_text, number in nodes.values() if number is not None}
+            for link in item["links"]:
+                if not isinstance(link, dict):
+                    continue
+                element = _NUMBER_PREFIX.sub("", _flat(str(link.get("element") or "")))
+                number = link.get("number")
+                if element in nodes and nodes[element][1] is None and _valid_number(number) and number not in used:
+                    source = set_number(source, element, number)
+                    used.add(number)
+            item = {**item, "mermaid": source}
+        items.append(item)
+    return {**structured, "diagrams": items}
+
+
+def read_jump_links(text: str) -> tuple[str, tuple[Link, ...]]:
+    """Split a diagram file into its Mermaid source and the code links its ``%% jump`` lines hold.
+
+    A jump line that does not read as a link is skipped, as the diagram is still drawn without it.
+    """
+    source_lines: list[str] = []
+    links: list[Link] = []
+    for line in text.split("\n"):
+        if not line.startswith(JUMP_PREFIX):
+            source_lines.append(line)
+            continue
+        try:
+            item = json.loads(line[len(JUMP_PREFIX):])
+        except ValueError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        element, file, line_no, number = item.get("element"), item.get("file"), item.get("line"), item.get("number")
+        symbol = item.get("symbol") or ""
+        if (isinstance(element, str) and isinstance(file, str) and isinstance(symbol, str)
+                and isinstance(line_no, int) and not isinstance(line_no, bool) and _valid_number(number)):
+            links.append(Link(element=element, file=file, line=line_no, symbol=symbol, number=number,
+                              approximate=bool(item.get("approximate"))))
+    return "\n".join(source_lines).rstrip("\n"), tuple(links)
+
+
+def carry_links(diagram: Diagram, previous: tuple[str, tuple[Link, ...]]) -> Diagram:
+    """Give each box its link from the previous version of the diagram, when the box keeps its label.
+
+    A change often rewrites a diagram but leaves most boxes as they were, and their code has not changed.
+    Such a box keeps its link, with the number it had, and no model call is needed. A box keeps its
+    number unless another place has that number now, and then it gets the next free number. A box that
+    has no link after this has no number, so no number points at a place it does not show.
+    """
+    old_source, old_links = previous
+    old_nodes = _nodes(old_source)
+    old_by_element = {link.element: link for link in old_links}
+    nodes = _nodes(diagram.mermaid)
+    links = list(diagram.links)
+    places: dict[int, tuple[str, int]] = {}
+    for link in links:
+        places.setdefault(link.number, (link.file, link.line))
+    linked = {link.element for link in links}
+    source = diagram.mermaid
+    for element, (label, _number) in nodes.items():
+        old = old_by_element.get(element)
+        if element in linked or old is None or element not in old_nodes or old_nodes[element][0] != label:
+            continue
+        place = (old.file, old.line)
+        number = old.number
+        if places.get(number, place) != place:
+            number = max(places, default=0) + 1
+            if number > MAX_LINK_NUMBER:
+                continue
+        places[number] = place
+        links.append(Link(element=element, file=old.file, line=old.line, symbol=old.symbol, number=number))
+        linked.add(element)
+        source = set_number(source, element, number)
+    for element, (_label_text, number) in nodes.items():
+        if element not in linked and number is not None:
+            source = set_number(source, element, None)
+    return replace(diagram, mermaid=source, links=tuple(links))
+
+
+def unlinked_file_labels(diagram: Diagram) -> list[str]:
+    """Return the labels of the boxes that name a file and have no link."""
+    linked = {link.element for link in diagram.links}
+    return [label for element, (label, _number) in _nodes(diagram.mermaid).items()
+            if element not in linked and _FILE_LABEL.fullmatch(label)]
+
+
+def dropped_link_elements(structured: dict[str, Any], diagram: Diagram) -> list[str]:
+    """Return the elements of the links the answer gave for DIAGRAM that DIAGRAM does not keep.
+
+    The answer's first valid diagram is the one compared, as :func:`normalize_diagrams` takes it.
+    """
+    raw = structured.get("diagrams")
+    if not isinstance(raw, list):
+        return []
+    kept = {link.element for link in diagram.links}
+    for item in raw:
+        if not isinstance(item, dict) or _normalize_one(item) is None:
+            continue
+        given = item.get("links")
+        dropped: list[str] = []
+        for link in given if isinstance(given, list) else []:
+            if isinstance(link, dict):
+                element = _NUMBER_PREFIX.sub("", _flat(str(link.get("element") or "")))
+                if element and element not in kept and element not in dropped:
+                    dropped.append(element)
+        return dropped
+    return []
 
 
 def link_line(diagram: Diagram) -> str:

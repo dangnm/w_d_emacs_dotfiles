@@ -286,6 +286,23 @@ with a main branch, the list is left out and the warnings say why.
 about the whole change, not about one file. The answer goes under the list, in a `Diagrams`
 heading: each diagram the agent draws gets its own heading, and `v` on its link line shows it. The boxes for changed files are numbered, so typing a
 number opens that file, and each box shows only its file name.
+
+The first diagram is always the flow of the change, whatever the question asks. It shows the callers
+of the changed code on the left, the changed files in the middle, and the external services the code
+calls on the right. Its steps are numbered in the order they run, so the first and last step are clear.
+A sequence diagram numbers its messages itself; a flowchart puts the step number at the start of each
+arrow's label, such as `-->|"1. Starts the run"|`. The agent is asked once more if the flow breaks these
+rules. If it still does, no diagram is kept and the answer says why. A change (`c`) to a flow is held to
+the same rules, and the diagram stays as it was when a change breaks them. A box that keeps its label
+and gets no new link keeps the link it had, with its number. A box that names a file but has no link is
+asked for once more; if the answer still has none, the answer names the boxes and the diagram is kept.
+
+An arrow into or out of a screen file (`.tsx`, `.jsx`, `.html`, `.vue`), or out of a box for one, says what the
+reader sees. It gives the button in quotes, and the dialog or page it is in, such as
+`5. Start payment setup (button "Automated payment", dialog "Process payments")`. The engine checks that each
+quoted text is in the project. A label with no quoted text, or with text the project does not have, is asked
+for once more. An arrow with no control can say `(page load)` or `(no button)`.
+
 Adding a diagram folds every file of the list again, so the diagrams are in view. `d` on an answer, or on a diagram's heading, deletes it after a yes or no, with its diagram file. `d` on a question under a diagram's node deletes that question after a yes or no, and the diagram file stays.
 
 **Shared across the explanations of a commit.** The list and its answers describe a commit, so
@@ -596,6 +613,16 @@ PROTOCOL.md        wire contract between Emacs and the engine
   the line is the right code. Ask again, or fix the `%% jump` line in the `.mmd` file.
 - **A question that needed a diagram got only text**: Claude decides when a diagram is
   worth it. Ask for it directly, such as "draw a sequence diagram of X".
+- **An answer under the Changed files list says "No flow diagram was kept"**: the agent drew the
+  flow of the change, but it broke a rule after it was asked again. The answer says which rule, such
+  as a missing step number. Ask the question again, or ask for the flow in other words.
+- **A change under the Changed files list says "The diagram is unchanged"**: the changed diagram broke a
+  flow rule after the agent was asked again, so the file was left as it was. The answer says which rule.
+- **An answer under the Changed files list says "Some diagram details are missing"**: a box that names a file
+  has no link, a link did not match the project, an arrow out of a screen names no button, dialog or page, or
+  a quoted text is not in the project. This holds even after the agent was asked again. The diagram is kept,
+  and the note names the boxes, links or texts. Ask for the change again, or add the link by hand in the
+  `.mmd` file.
 
 ## Roadmap
 
