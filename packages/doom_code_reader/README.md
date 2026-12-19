@@ -199,9 +199,10 @@ one explanation, as an Org document. Its header names the project
 (`#+KEY_PARTS:`, which the pane does not show). The eight characters in the file name
 are the start of that key. The engine checks the full key before it uses a file.
 A `.mmd` file is a Mermaid diagram. It sits in the same folder as the explanations, and
-the answer that asked for it links to it. Rendered pictures of diagrams are kept apart,
-in `render/` under the state directory, so the explanation folders hold only what the
-engine wrote.
+the answer that asked for it links to it. A flowchart's file starts with a line that selects
+the ELK layout, which keeps arrow labels from overlapping; the engine writes it, not Claude.
+Rendered pictures of diagrams are kept apart, in `render/` under the state directory, so the
+explanation folders hold only what the engine wrote.
 Press `p` in the explanation pane to show the file's path and copy it to the clipboard.
 Opening a file reads its saved explanation directly, then asks the engine to bring its Changed
 files list up to date from the store. That makes no model call, but it starts the engine. Claude is

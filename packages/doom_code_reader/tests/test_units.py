@@ -12,6 +12,7 @@ from engine.cache import ExplanationCache, make_key, project_folder
 from engine.diagrams import (
     MAX_DIAGRAM_CHARS,
     MAX_LINKS,
+    RENDERER_LINE,
     Diagram,
     Link,
     carry_links,
@@ -1287,7 +1288,7 @@ class DiagramTests(unittest.TestCase):
         # Mermaid reads "#fff;" as the end of the style statement, so escaping it would break the colour.
         source = "flowchart TD\n    A --> B\n    style A fill:#fff;\n"
         (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
-        self.assertEqual(diagram.file_text, source)
+        self.assertEqual(diagram.file_text, RENDERER_LINE + "\n" + source)
 
     def test_an_entity_code_escaped_by_an_earlier_version_is_written_back(self) -> None:
         # An earlier version turned #quot; into #quot#59;, which Mermaid draws as the literal text.
@@ -1299,6 +1300,30 @@ class DiagramTests(unittest.TestCase):
         (diagram,) = self._linked([])
         self.assertEqual(diagram.file_text, diagram.mermaid)
         self.assertNotIn("%% jump", diagram.file_text)
+
+    def test_a_flowchart_file_starts_with_the_elk_renderer_line(self) -> None:
+        # ELK keeps arrow labels apart, where Mermaid's default layout can draw them on top of each other.
+        source = 'flowchart LR\n    A["[1] Caller"] -->|"1. Starts the run"| B["Service"]\n'
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text, RENDERER_LINE + "\n" + diagram.mermaid)
+        self.assertNotIn("%%{init", diagram.mermaid, "the source the model wrote is not changed")
+
+    def test_a_graph_file_also_starts_with_the_elk_renderer_line(self) -> None:
+        source = "graph TD\n    A --> B\n"
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text, RENDERER_LINE + "\n" + diagram.mermaid)
+
+    def test_a_flowchart_that_names_its_own_renderer_keeps_it(self) -> None:
+        source = '%%{init: {"flowchart": {"defaultRenderer": "dagre-d3"}}}%%\nflowchart LR\n    A --> B\n'
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X", "mermaid": source}]})
+        self.assertEqual(diagram.file_text, diagram.mermaid)
+
+    def test_the_renderer_line_is_not_read_back_as_part_of_the_source(self) -> None:
+        (diagram,) = normalize_diagrams({"diagrams": [{"name": "x", "title": "X",
+                                                       "mermaid": "flowchart LR\n    A --> B\n"}]})
+        source, links = read_jump_links(diagram.file_text)
+        self.assertEqual(source, "flowchart LR\n    A --> B")
+        self.assertEqual(links, ())
 
 
     def _controller_diagram(self, return_label, extra_links=()):
