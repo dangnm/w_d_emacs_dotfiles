@@ -672,6 +672,8 @@ Binds `view', `source', `src-win' and `exp-win'."
     (should (string-match-p "p: copy the cache file path" text))
     (should (string-match-p "d: delete the question or answer at point" text))
     (should (string-match-p "s: explain this section in detail" text))
+    (should (string-match-p "o: export the explanations to a zip" text))
+    (should (string-match-p "i: import explanations from a zip" text))
     (should (= (length (code-reader-guide--lines)) (+ 2 (length code-reader-guide-rows))))
     ;; The whole table fits in the bottom panel.
     (should (<= (length (code-reader-guide--lines)) code-reader-chat-lines))))
@@ -5297,6 +5299,227 @@ The picture's own file, which the explanation no longer shows, gets no marks."
           (evil-motion-state)
           (should (eq (key-binding "D") #'code-reader-diagram-toggle-diff)))
       (kill-buffer diagram))))
+
+;;; Export and import: o and i in the picture, the messages, and the KEY_PARTS header
+
+(defun code-reader-test--run-cache-command (command &rest args)
+  "Call COMMAND in a picture of a view of /nonexistent/project/, with its prompts answered.
+ARGS is a plist: :path is what read-file-name returns, and :yes what y-or-n-p
+returns (t by default).  Return (SENT PROMPTS): the request plists that were sent,
+and the arguments of each read-file-name call, the last one first."
+  (let* ((view (code-reader-view--create :file "/nonexistent/project/lisp/sample.el"
+                                         :project-root "/nonexistent/project/"))
+         (diagram (code-reader-diagram--buffer view))
+         (path (plist-get args :path))
+         (yes (if (plist-member args :yes) (plist-get args :yes) t))
+         (sent nil)
+         (prompts nil))
+    (unwind-protect
+        (with-current-buffer diagram
+          (cl-letf (((symbol-function 'code-reader-commands--send-when-connected)
+                     (lambda (object) (push object sent)))
+                    ((symbol-function 'read-file-name)
+                     (lambda (&rest prompt-args) (push prompt-args prompts) path))
+                    ((symbol-function 'y-or-n-p) (lambda (_prompt) yes)))
+            (funcall command)))
+      (kill-buffer diagram))
+    (list (nreverse sent) prompts)))
+
+(ert-deftest code-reader-test-picture-o-and-i-are-bound-to-export-and-import ()
+  "In the picture, o exports the saved explanations and i imports them."
+  (should (eq (lookup-key code-reader-diagram-mode-map "o") #'code-reader-export-cache))
+  (should (eq (lookup-key code-reader-diagram-mode-map "i") #'code-reader-import-cache)))
+
+(ert-deftest code-reader-test-picture-o-and-i-work-in-motion-state ()
+  "Under evil, o and i run export and import in motion state, the state the picture is in."
+  (skip-unless (locate-library "evil"))
+  (require 'evil)
+  (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
+         (diagram (code-reader-diagram--buffer view)))
+    (unwind-protect
+        (with-current-buffer diagram
+          (evil-local-mode 1)
+          (evil-motion-state)
+          (should (eq (key-binding "o") #'code-reader-export-cache))
+          (should (eq (key-binding "i") #'code-reader-import-cache)))
+      (kill-buffer diagram))))
+
+(ert-deftest code-reader-test-picture-key-table-lists-export-and-import ()
+  "The key table under the picture shows o and i with what they do."
+  (let ((table (mapconcat #'identity (code-reader-diagram--key-lines) "\n")))
+    (should (string-match-p "export saved explanations" table))
+    (should (string-match-p "import explanations" table))))
+
+(ert-deftest code-reader-test-explanation-o-and-i-are-bound-to-export-and-import ()
+  "In the explanation pane, o exports the saved explanations and i imports them."
+  (should (eq (lookup-key code-reader-explanation-mode-map "o") #'code-reader-export-cache))
+  (should (eq (lookup-key code-reader-explanation-mode-map "i") #'code-reader-import-cache)))
+
+(ert-deftest code-reader-test-explanation-o-and-i-work-in-motion-state ()
+  "Under evil, o and i in the explanation pane run export and import in motion state."
+  (skip-unless (locate-library "evil"))
+  (require 'evil)
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (with-current-buffer (code-reader-view-explanation-buffer view)
+      (evil-local-mode 1)
+      (evil-motion-state)
+      (should (eq (key-binding "o") #'code-reader-export-cache))
+      (should (eq (key-binding "i") #'code-reader-import-cache)))))
+
+(ert-deftest code-reader-test-explanation-export-uses-the-panes-project ()
+  "Export from the explanation pane sends the project of the view that owns the pane."
+  (let ((dir (file-name-as-directory (make-temp-file "cr-export-" t)))
+        (sent nil))
+    (unwind-protect
+        (code-reader-test--with-panes 200 code-reader-test--window-sections
+          (with-current-buffer (code-reader-view-explanation-buffer view)
+            (cl-letf (((symbol-function 'code-reader-commands--send-when-connected)
+                       (lambda (object) (push object sent)))
+                      ((symbol-function 'read-file-name)
+                       (lambda (&rest _) (expand-file-name "saved.zip" dir))))
+              (code-reader-export-cache)))
+          (should (equal sent
+                         (list (list :type "export_cache"
+                                     :project_root (directory-file-name
+                                                    (code-reader-view-project-root view))
+                                     :path (expand-file-name "saved.zip" dir))))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-export-sends-the-project-and-the-zip-path ()
+  "Export sends the picture's project root and the chosen file, adding .zip when it is missing."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-export-" t)))
+         (result (code-reader-test--run-cache-command #'code-reader-export-cache
+                                                      :path (expand-file-name "saved" dir))))
+    (unwind-protect
+        (progn
+          (should (equal (car result)
+                         (list (list :type "export_cache" :project_root "/nonexistent/project"
+                                     :path (expand-file-name "saved.zip" dir)))))
+          (should (equal (nth 2 (car (nth 1 result)))
+                         (expand-file-name "project_explanations.zip" "~"))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-export-to-a-folder-uses-the-default-file-name ()
+  "A folder chosen for export, with or without its trailing slash, gets the default file name."
+  (let ((dir (file-name-as-directory (make-temp-file "cr-export-" t))))
+    (unwind-protect
+        (dolist (chosen (list dir (directory-file-name dir)))
+          (should (equal (car (code-reader-test--run-cache-command #'code-reader-export-cache
+                                                                   :path chosen))
+                         (list (list :type "export_cache" :project_root "/nonexistent/project"
+                                     :path (expand-file-name "project_explanations.zip" dir))))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-export-to-a-missing-folder-is-refused ()
+  "A file in a folder that does not exist is refused before anything is sent."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-export-" t)))
+         (missing (expand-file-name "no-such-folder/" dir)))
+    (unwind-protect
+        (should-error (code-reader-test--run-cache-command #'code-reader-export-cache
+                                                           :path (expand-file-name "saved" missing))
+                      :type 'user-error)
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-export-asks-before-replacing-a-file ()
+  "An existing zip is replaced only when the reader says yes; a no sends nothing."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-export-" t)))
+         (path (expand-file-name "saved.zip" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file path (insert "old"))
+          (should-not (car (code-reader-test--run-cache-command #'code-reader-export-cache
+                                                                :path path :yes nil)))
+          (should (equal (car (code-reader-test--run-cache-command #'code-reader-export-cache
+                                                                   :path path :yes t))
+                         (list (list :type "export_cache" :project_root "/nonexistent/project"
+                                     :path path)))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-import-needs-an-existing-file-and-asks-first ()
+  "Import reads an existing file, and sends it only when the reader says yes."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-import-" t)))
+         (path (expand-file-name "saved.zip" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file path (insert "zip"))
+          (let ((result (code-reader-test--run-cache-command #'code-reader-import-cache :path path)))
+            (should (equal (car result)
+                           (list (list :type "import_cache" :project_root "/nonexistent/project"
+                                       :path path))))
+            (should (eq (nth 3 (car (nth 1 result))) t)))
+          (should-not (car (code-reader-test--run-cache-command #'code-reader-import-cache
+                                                                :path path :yes nil))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-export-result-says-where-the-zip-went ()
+  "A written export reports its counts and the file."
+  (should (equal (code-reader-session--cache-exported-text
+                  (list :type "cache_exported" :project_root "/p" :path "/tmp/x.zip"
+                        :explanations 3 :diagrams 2 :written t))
+                 "Code Reader: exported 3 explanations and 2 diagrams to /tmp/x.zip")))
+
+(ert-deftest code-reader-test-export-result-says-when-nothing-was-saved ()
+  "An export with nothing in it says so, and names no file."
+  (should (string-match-p
+           "nothing was exported"
+           (code-reader-session--cache-exported-text
+            (list :type "cache_exported" :project_root "/p" :path "/tmp/x.zip"
+                  :explanations 0 :diagrams 0 :written :false)))))
+
+(ert-deftest code-reader-test-import-result-gives-counts-and-says-to-reopen ()
+  "An import reports what it added, what was already there, what was skipped, and to reopen a file."
+  (should (equal (code-reader-session--cache-imported-text
+                  (list :type "cache_imported" :project_root "/p" :path "/tmp/x.zip"
+                        :explanations 4 :present 1 :skipped 0 :keys_rebuilt 2 :keys_kept 2
+                        :diagrams 6 :answers 1 :warnings nil))
+                 "Code Reader: imported 4 explanations and 6 diagrams (1 already here, 0 skipped); reopen a file to see its explanation")))
+
+(ert-deftest code-reader-test-import-result-shows-the-first-warning ()
+  "A warning count and the first warning are added to the import report."
+  (should (string-suffix-p
+           "; 2 warning(s), first: one"
+           (code-reader-session--cache-imported-text
+            (list :type "cache_imported" :project_root "/p" :path "/tmp/x.zip"
+                  :explanations 1 :present 0 :skipped 1 :keys_rebuilt 0 :keys_kept 1
+                  :diagrams 0 :answers 0 :warnings '("one" "two"))))))
+
+(ert-deftest code-reader-test-cache-events-reach-their-handlers ()
+  "The engine's export and import replies are dispatched to their handlers."
+  (let ((seen nil))
+    (cl-letf (((symbol-function 'code-reader-session--on-cache-exported)
+               (lambda (event) (push (cons 'exported (plist-get event :path)) seen)))
+              ((symbol-function 'code-reader-session--on-cache-imported)
+               (lambda (event) (push (cons 'imported (plist-get event :present)) seen))))
+      (code-reader-session--dispatch (list :type "cache_exported" :path "/tmp/x.zip"))
+      (code-reader-session--dispatch (list :type "cache_imported" :present 2)))
+    (should (equal (reverse seen) '((exported . "/tmp/x.zip") (imported . 2))))))
+
+(ert-deftest code-reader-test-key-parts-line-is-kept-but-not-shown ()
+  "The #+KEY_PARTS: header line stays in the explanation text, but is invisible in the pane."
+  (let* ((view (code-reader-view--create
+                :file "/nonexistent/sample.el"
+                :document (concat "#+TITLE: sample.el\n#+KEY: abc\n"
+                                  "#+KEY_PARTS: {\"task\":\"explain_file\"}\n\n"
+                                  "* Summary\n  :PROPERTIES:\n  :KIND: summary\n  :END:\n  Text.\n")))
+         (buffer (code-reader-ui-explanation-buffer view)))
+    (unwind-protect
+        (with-current-buffer buffer
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (code-reader-ui--insert-body view))
+          (should (string-match-p "^#\\+KEY_PARTS: {" (buffer-string)))
+          (goto-char (point-min))
+          (re-search-forward "^#\\+KEY_PARTS:" nil t)
+          (let ((line (match-beginning 0)))
+            (should (invisible-p line))
+            (should (eq (get-char-property line 'invisible) 'code-reader-key-parts)))
+          (goto-char (point-min))
+          (re-search-forward "^#\\+KEY:" nil t)
+          (should-not (invisible-p (match-beginning 0)))
+          (goto-char (point-min))
+          (re-search-forward "^\\* Summary" nil t)
+          (should-not (invisible-p (match-beginning 0))))
+      (kill-buffer buffer))))
 
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

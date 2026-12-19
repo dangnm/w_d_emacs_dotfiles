@@ -403,6 +403,64 @@ The answer's diagram file goes with it.  It cannot be undone."
     (code-reader-commands--send-when-connected
      (list :type "reset_session" :project_root (directory-file-name root)))))
 
+(declare-function code-reader-diagram--explained-view "code-reader-diagram" ())
+
+(defun code-reader-commands--cache-project-root ()
+  "Return the project root for export and import, without a trailing slash.
+A picture uses the explanation it belongs to, an explanation buffer its own
+view, a file buffer its project, and any other buffer asks for a directory."
+  (let ((view (if (derived-mode-p 'code-reader-diagram-mode)
+                  (code-reader-diagram--explained-view)
+                (code-reader-session-view-of (current-buffer)))))
+    (directory-file-name
+     (cond (view (code-reader-view-project-root view))
+           (buffer-file-name (code-reader-session-project-root buffer-file-name))
+           (t (file-name-as-directory
+               (read-directory-name "Project root: " nil nil t)))))))
+
+(defun code-reader-commands--export-file-name (root)
+  "Return the default zip file name for the project at ROOT, without a folder."
+  (format "%s_explanations.zip" (file-name-nondirectory root)))
+
+(defun code-reader-export-cache ()
+  "Save the saved explanations and diagrams of the current project to a zip file.
+Ask for the file first.  A folder instead of a file gets the default file name
+inside it.  An existing file is replaced only after asking.  Import the file on
+another computer with `code-reader-import-cache'."
+  (interactive)
+  (let* ((root (code-reader-commands--cache-project-root))
+         (name (code-reader-commands--export-file-name root))
+         (chosen (expand-file-name
+                  (read-file-name "Export saved explanations to: " nil
+                                  (expand-file-name name "~"))))
+         (path (if (or (string-suffix-p "/" chosen) (file-directory-p chosen))
+                   (expand-file-name name chosen)
+                 chosen)))
+    (unless (string-suffix-p ".zip" path t)
+      (setq path (concat path ".zip")))
+    (unless (file-directory-p (file-name-directory path))
+      (user-error "Code Reader: the folder %s does not exist"
+                  (abbreviate-file-name (file-name-directory path))))
+    (if (and (file-exists-p path)
+             (not (y-or-n-p (format "Replace %s? " (abbreviate-file-name path)))))
+        (message "Code Reader: nothing exported")
+      (code-reader-commands--send-when-connected
+       (list :type "export_cache" :project_root root :path path)))))
+
+(defun code-reader-import-cache ()
+  "Add the explanations and diagrams of a zip file to the current project.
+The file comes from `code-reader-export-cache'.  Existing explanations are
+kept, and only the missing ones are added.  Reopen a file to see its
+imported explanation."
+  (interactive)
+  (let* ((root (code-reader-commands--cache-project-root))
+         (path (expand-file-name (read-file-name "Import saved explanations from: " nil nil t))))
+    (if (y-or-n-p (format "Import %s into %s? Existing explanations are kept; only missing ones are added. "
+                          (abbreviate-file-name path) (abbreviate-file-name root)))
+        (code-reader-commands--send-when-connected
+         (list :type "import_cache" :project_root root :path path))
+      (message "Code Reader: nothing imported"))))
+
 (defun code-reader-show-status ()
   "Ask the engine for its status and show it in a buffer."
   (interactive)

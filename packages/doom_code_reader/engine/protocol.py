@@ -16,6 +16,8 @@ ERROR_CODES = (
     "claude_timeout",
     "claude_failed",
     "invalid_response",
+    # An import file is not a code reader archive, or holds an entry that is not allowed (engine/archive.py).
+    "bad_archive",
     # A follow-up or section refresh names an explanation that is no longer cached,
     # or a section that the explanation no longer has.
     "explanation_missing",

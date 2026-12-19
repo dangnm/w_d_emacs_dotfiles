@@ -60,6 +60,10 @@
 ;;;###autoload
 (autoload 'code-reader-clear-cache "code-reader" nil t)
 ;;;###autoload
+(autoload 'code-reader-export-cache "code-reader" nil t)
+;;;###autoload
+(autoload 'code-reader-import-cache "code-reader" nil t)
+;;;###autoload
 (autoload 'code-reader-reset-session "code-reader" nil t)
 ;;;###autoload
 (autoload 'code-reader-show-status "code-reader" nil t)

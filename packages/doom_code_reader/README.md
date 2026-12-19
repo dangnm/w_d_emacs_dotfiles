@@ -195,7 +195,8 @@ section below). `index.json` lists the files whose content was the commit's, so 
 explanations can be found from a commit. `.versions.json` lists the last ten working copies
 of a file, and an older working copy is removed unless a commit names it. Each `.org` file is
 one explanation, as an Org document. Its header names the project
-(`#+PROJECT:`) and the full cache key (`#+KEY:`). The eight characters in the file name
+(`#+PROJECT:`), the full cache key (`#+KEY:`) and the parts that the key was made from
+(`#+KEY_PARTS:`, which the pane does not show). The eight characters in the file name
 are the start of that key. The engine checks the full key before it uses a file.
 A `.mmd` file is a Mermaid diagram. It sits in the same folder as the explanations, and
 the answer that asked for it links to it. Rendered pictures of diagrams are kept apart,
@@ -207,6 +208,35 @@ files list up to date from the store. That makes no model call, but it starts th
 started only when it is needed: for a new explanation (`g`), a
 question, a section refresh, or a detail explanation (`D`). `code-reader-clear-cache` removes every explanation and diagram file, in every project, after asking
 yes or no.
+
+### Exporting and importing
+
+To take a project's saved explanations to another computer, press `o` in the picture or in the explanation pane, or run
+`M-x code-reader-export-cache`. It asks for a file name, which defaults to
+`~/<project name>_explanations.zip`, and writes one zip file. If you choose a folder instead, the
+file gets that default name inside the folder. An existing file is replaced only after you say yes. Nothing is written when the project has no saved explanations.
+
+The zip holds the project's folder of the cache: every explanation and diagram, the Changed files
+store and the index of each commit, the list of working copies of each file, and the text that
+each explanation was made from. It also holds a small `manifest.json`. It does not hold the
+rendered pictures in `render/`, or Claude's chat sessions, which belong to one computer. So the
+first question on the other computer starts a new Claude session.
+
+On the other computer, open the same project and press `i` in the picture or in the explanation pane, or run
+`M-x code-reader-import-cache`. Choose the zip file and say yes. Each explanation goes into the
+folder for this computer's path to the project, and its header is changed to that path. Absolute
+paths in the text, which explanations often quote, are changed to this computer's path too. Diagrams
+keep their names, because their links are relative to the project. Explanations that are already
+in the project are kept as they are, and only missing ones are added. If a diagram's name is taken
+by a different diagram, the imported one gets a new name and its links follow it. Block and function
+explanations made since the key details were added to the file header are reused on the other
+computer. Older block and function explanations are asked for again once. Whole-file explanations
+always work. The report says how many explanations and diagrams were added, how many were already
+there, and how many were skipped.
+
+Reopen a file after an import to see its explanation, because an open explanation is not refreshed.
+An explanation is found only when the file has the same content as when the explanation was made.
+A file that differs is explained again when you ask.
 
 ## Usage
 
@@ -321,7 +351,7 @@ In the explanation pane: `RET` or click jumps to the source (on a folded detail 
 unfolds a section, `g` refreshes (bypasses the cache; it asks yes or no first, because it replaces the saved file), `r` refreshes only the
 highlighted section (the lines the question box is about) and leaves the rest of
 the explanation as it is, `c` cancels, `p` shows the explanation's cache file and copies its path, `d` deletes the question
-at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `m` splits the pane with a shown diagram, `C` collapses every section (only the headings show), `t` toggles
+at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `m` splits the pane with a shown diagram, `C` collapses every section (only the headings show), `o` exports the project's saved explanations to a zip file and `i` imports one (see [Exporting and importing](#exporting-and-importing)), `t` toggles
 the pane, `q` closes it. A
 section refresh is kept with its section, so it survives later explanations until a
 full refresh (`g`) replaces the whole explanation. It also resets the section: its
@@ -333,7 +363,7 @@ cursor moves inside the pane, or when you move back to the source.
 Other commands (run with `M-x`): `code-reader-cancel`,
 `code-reader-clear-cache`, `code-reader-reset-session`,
 `code-reader-show-status`, `code-reader-set-language`,
-`code-reader-shutdown-engine`.
+`code-reader-shutdown-engine`, `code-reader-export-cache`, `code-reader-import-cache`.
 
 Closing the reader restores the original window layout.
 
@@ -385,6 +415,10 @@ otherwise the checked-out commit. The pull request is found with the GitHub CLI 
 commit, preferring an open one. If the commit is in no pull request, Code Reader asks for the
 number. Elements without a code link stay plain. Mermaid draws click links only in a flowchart,
 so a sequence diagram is copied without them. The program is `code-reader-diagram-gh-program`.
+
+**Export and import.** Press `o` in the picture to save the project's explanations to a zip file,
+and `i` to add the explanations from a zip file to this project (see
+[Exporting and importing](#exporting-and-importing)).
 
 **Diff with the main branch.** Press `D` in the picture to mark the changes of the file that the
 explanation beside the picture is about, against the main branch. The file's buffer can be in any

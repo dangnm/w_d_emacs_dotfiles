@@ -935,7 +935,7 @@ Two-pane code reader: source on the left, AI explanations (Vietnamese) on the ri
                    code-reader-explain-function code-reader-cancel code-reader-refresh
                    code-reader-toggle-panel code-reader-close code-reader-clear-cache
                    code-reader-reset-session code-reader-show-status code-reader-set-language
-                   code-reader-shutdown-engine))
+                   code-reader-shutdown-engine code-reader-export-cache code-reader-import-cache))
   (autoload command "code-reader" nil t))
 ;; Remote clients get Code Reader diagrams only if the hooks exist before they connect.
 (require 'code-reader-remote nil t)
