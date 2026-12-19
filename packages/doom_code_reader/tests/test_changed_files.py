@@ -20,7 +20,7 @@ from engine.models.request import (
 )
 from engine.diagrams import normalize_diagrams
 from engine.org import ChangedAnswer, Document, parse, render
-from engine.prompts import build_user_prompt
+from engine.prompts import build_user_prompt, flow_rules
 from tests.helpers import explain_message, make_project
 
 KEY = "a" * 64
@@ -131,11 +131,22 @@ class ChangedAnswersDocumentTests(unittest.TestCase):
     def test_the_question_prompt_names_the_files_and_the_question_only(self) -> None:
         prompt = build_user_prompt("changed_question", {
             "project_root": "/work/app", "base": "staging", "changed_files": "- lib/a.el\n- lib/b.el",
-            "question": "How do they relate?",
+            "question": "How do they relate?", "changed_flow": "Flow of the change.", "retry_note": "",
         })
         self.assertIn("compared with staging", prompt)
         self.assertIn("- lib/b.el", prompt)
         self.assertIn("How do they relate?", prompt)
+        self.assertNotIn("{{", prompt)
+
+    def test_the_question_prompt_carries_the_flow_rules_and_a_retry_note(self) -> None:
+        prompt = build_user_prompt("changed_question", {
+            "project_root": "/work/app", "base": "staging", "changed_files": "- lib/a.el",
+            "question": "How do they relate?", "changed_flow": flow_rules(),
+            "retry_note": "Your last answer broke a rule of the flow diagram: it has no messages.",
+        })
+        self.assertIn("The diagram that shows the change is always its flow", prompt)
+        self.assertIn("In a sequenceDiagram, write the messages in the order they run", prompt)
+        self.assertIn("Your last answer broke a rule of the flow diagram: it has no messages.", prompt)
         self.assertNotIn("{{", prompt)
 
 

@@ -1593,8 +1593,11 @@ class ChangedFilesPipelineTests(PipelineCase):
         self.assertIn("** Diagrams\n*** Sequence diagram of checkoutUrl\n", document)
         self.assertEqual(stored.sections[0].followups, [], "the question is not about a section")
         stored_diagram = Path(explained["cache_path"]).parent / "checkout-url.mmd"
-        self.assertIn("sequenceDiagram", stored_diagram.read_text(encoding="utf-8"))
-        self.assertNotIn("%% jump", stored_diagram.read_text(encoding="utf-8"))
+        stored_text = stored_diagram.read_text(encoding="utf-8")
+        self.assertIn("sequenceDiagram", stored_text)
+        # The flow numbers its messages in run order, and links the changed file it shows.
+        self.assertIn("    autonumber\n", stored_text)
+        self.assertIn('%% jump {"element":"Caller","file":"lisp/sample.el","line":1,"number":1}', stored_text)
 
     async def test_a_question_about_a_diagram_under_the_list_is_kept_in_the_store(self) -> None:
         self._start_feature_branch()
@@ -1799,6 +1802,193 @@ class ChangedFilesPipelineTests(PipelineCase):
         # The unlisted file has no link, so its number is taken off its box.
         self.assertNotIn('"number":2', stored)
         self.assertIn('B["elsewhere.el"]', stored)
+
+    async def test_a_flow_that_breaks_a_rule_is_asked_for_again_once_and_then_kept(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="flow_retry")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            calls_before = len(self._calls())
+            emit = await self._ask_about_the_change(orchestrator, explained, "How do the changed files relate?",
+                                                    "q-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(len(self._calls()) - calls_before, 2, "the first answer broke a rule, so it is asked again")
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["diagrams"], [{"file": "checkout-url.mmd", "title": "Sequence diagram of checkoutUrl"}])
+        self.assertNotIn("No flow diagram was kept", result["answer"])
+
+    async def test_a_flow_that_is_right_is_asked_for_only_once(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            calls_before = len(self._calls())
+            emit = await self._ask_about_the_change(orchestrator, explained, "How do the changed files relate?",
+                                                    "q-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(len(self._calls()) - calls_before, 1)
+        self.assertEqual(len(emit.of_type("result")[0]["diagrams"]), 1)
+
+    async def test_a_flow_that_still_breaks_a_rule_is_not_kept_and_the_answer_says_why(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="flow_never")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            calls_before = len(self._calls())
+            emit = await self._ask_about_the_change(orchestrator, explained, "How do the changed files relate?",
+                                                    "q-1")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(len(self._calls()) - calls_before, 2)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["diagrams"], [])
+        self.assertIn("No flow diagram was kept: an arrow has no step number in its label", result["answer"])
+        self.assertEqual(self._store_diagram_names(), [], "no diagram file is written")
+
+    async def test_a_change_to_a_flow_that_breaks_a_rule_keeps_the_diagram_as_it_was(self) -> None:
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            listed = await self._ask_about_the_change(orchestrator, explained,
+                                                      "How do the changed files relate?", "q-1")
+            file = listed.of_type("result")[0]["diagrams"][0]["file"]
+        folder = self._store_path().parent
+        original = (folder / file).read_text(encoding="utf-8")
+        change = explain_message(self.project, self.source, task="modify_diagram", view="view-change",
+                                 request_id="m-2", explanation_key=explained["explanation_key"],
+                                 question="Add a retry", diagram=file)
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="flow_never")):
+            orchestrator, _ = self._orchestrator()
+            calls_before = len(self._calls())
+            emit = Collector()
+            await orchestrator.handle_explain(change, emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(len(self._calls()) - calls_before, 2)
+        result = emit.of_type("result")[0]
+        self.assertEqual((folder / file).read_text(encoding="utf-8"), original)
+        self.assertFalse((folder / file.replace(".mmd", ".previous.mmd")).exists())
+        self.assertIn("The diagram is unchanged: an arrow has no step number in its label", result["answer"])
+
+    async def _change_listed_flow(self, mode: str) -> tuple[Collector, Path, str, int]:
+        """Draw the flow of the change under the list, then change it with the fake CLI in MODE.
+
+        Returns the change's emit, the store folder, the diagram's file name, and the model calls the change made.
+        """
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            listed = await self._ask_about_the_change(orchestrator, explained,
+                                                      "How do the changed files relate?", "q-1")
+            file = listed.of_type("result")[0]["diagrams"][0]["file"]
+        change = explain_message(self.project, self.source, task="modify_diagram", view="view-change",
+                                 request_id="m-2", explanation_key=explained["explanation_key"],
+                                 question="Change the flow", diagram=file)
+        calls_before = len(self._calls())
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode=mode)):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(change, emit, "o")
+        return emit, self._store_path().parent, file, len(self._calls()) - calls_before
+
+    async def test_a_change_carries_over_the_link_of_a_box_it_keeps(self) -> None:
+        emit, folder, file, calls = await self._change_listed_flow("modify_carry")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(calls, 1, "the carried link needs no second answer")
+        stored = (folder / file).read_text(encoding="utf-8")
+        self.assertIn("participant Caller as [1] sample.el", stored)
+        self.assertIn('%% jump {"element":"Caller","file":"lisp/sample.el","line":1,"number":1}', stored)
+        self.assertIn('%% jump {"element":"Service","file":"lisp/sample.el","line":1,"number":2}', stored)
+        self.assertNotIn("Some diagram details", emit.of_type("result")[0]["answer"])
+
+    async def test_a_change_asks_again_for_a_box_that_names_a_file_and_has_no_link(self) -> None:
+        emit, folder, file, calls = await self._change_listed_flow("modify_gap")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(calls, 2, "the box that names a file had no link, so the answer is asked again")
+        stored = (folder / file).read_text(encoding="utf-8")
+        self.assertIn('%% jump {"element":"Config","file":"lisp/sample.el","line":1,"number":2}', stored)
+        self.assertNotIn("Some diagram details", emit.of_type("result")[0]["answer"])
+
+    async def test_a_change_says_which_links_it_could_not_keep(self) -> None:
+        emit, folder, file, calls = await self._change_listed_flow("modify_bad_link")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(calls, 2)
+        result = emit.of_type("result")[0]
+        self.assertIn("Some diagram details are missing: these links did not match the project: Service.",
+                      result["answer"])
+        stored = (folder / file).read_text(encoding="utf-8")
+        self.assertIn('%% jump {"element":"Caller","file":"lisp/sample.el","line":1,"number":1}', stored)
+        self.assertNotIn('"element":"Service"', stored)
+
+    def _write_screen(self) -> None:
+        """A screen file that the project tracks, with the text of its button and its dialog."""
+        folder = self.project / "ui"
+        folder.mkdir(exist_ok=True)
+        (folder / "ProcessPayments.tsx").write_text(
+            "export const ProcessPayments = () => (\n"
+            '  <Modal title="Process payments"><Button>Automated payment</Button></Modal>\n'
+            ");\n", encoding="utf-8")
+
+    async def _ask_with_mode(self, mode: str) -> tuple[Collector, int]:
+        """Draw the flow of the change, then ask about it with the fake CLI in MODE. Returns the answer and its model calls."""
+        self._write_screen()
+        self._start_feature_branch()
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+        calls_before = len(self._calls())
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode=mode)):
+            orchestrator, _ = self._orchestrator()
+            emit = await self._ask_about_the_change(orchestrator, explained, "How does the payment start?", "q-2")
+        return emit, len(self._calls()) - calls_before
+
+    async def test_a_flow_names_the_button_of_a_screen_once_asked_again(self) -> None:
+        emit, calls = await self._ask_with_mode("ui_gap")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(calls, 2, "the arrow out of the screen named no button, so the answer is asked again")
+        result = emit.of_type("result")[0]
+        self.assertNotIn("Some diagram details", result["answer"])
+        stored = (self._store_path().parent / result["diagrams"][0]["file"]).read_text(encoding="utf-8")
+        self.assertIn("#quot;Automated payment#quot;", stored)
+
+    async def test_a_flow_names_a_button_the_project_holds_and_is_asked_once(self) -> None:
+        emit, calls = await self._ask_with_mode("ui_ok")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(calls, 1)
+        self.assertNotIn("Some diagram details", emit.of_type("result")[0]["answer"])
+
+    async def test_a_flow_keeps_a_button_the_project_does_not_hold_with_a_note(self) -> None:
+        emit, calls = await self._ask_with_mode("ui_unknown")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(calls, 2)
+        result = emit.of_type("result")[0]
+        self.assertIn('Some diagram details are missing: the text "Nonexistent button" does not appear in the project.',
+                      result["answer"])
+        self.assertEqual(len(result["diagrams"]), 1, "the diagram is kept, with the note")
+
+    async def test_a_change_names_the_button_of_a_screen_once_asked_again(self) -> None:
+        self._write_screen()
+        emit, folder, file, calls = await self._change_listed_flow("modify_ui_gap")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(calls, 2, "the arrow out of the screen named no button, so the answer is asked again")
+        stored = (folder / file).read_text(encoding="utf-8")
+        self.assertIn("#quot;Automated payment#quot;", stored)
+        self.assertNotIn("Some diagram details", emit.of_type("result")[0]["answer"])
+
+    async def test_a_change_keeps_a_button_the_project_does_not_hold_with_a_note(self) -> None:
+        self._write_screen()
+        emit, folder, file, calls = await self._change_listed_flow("modify_ui_unknown")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        self.assertEqual(calls, 2)
+        result = emit.of_type("result")[0]
+        self.assertIn('the text "Nonexistent button" does not appear in the project', result["answer"])
+        self.assertIn("Nonexistent button", (folder / file).read_text(encoding="utf-8"))
 
     async def _delete_answer(self, orchestrator, explained: dict, created: str, file: str,
                              request_id: str) -> Collector:

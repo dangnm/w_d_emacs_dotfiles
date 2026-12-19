@@ -7,16 +7,28 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from engine import project_text
 from engine.cache import ExplanationCache, make_key, project_folder
 from engine.diagrams import (
     MAX_DIAGRAM_CHARS,
     MAX_LINKS,
     Diagram,
     Link,
+    carry_links,
     complete_links,
+    dropped_link_elements,
+    escape_arrow_quotes,
+    flow_problem,
     linked_files,
     link_line,
     normalize_diagrams,
+    number_unlabelled_links,
+    read_jump_links,
+    ready_for_flow,
+    set_number,
+    ui_label_problem,
+    unlinked_file_labels,
+    with_autonumber,
     with_links,
 )
 from engine.models.schema import FOLLOW_UP_SCHEMA
@@ -39,7 +51,7 @@ from engine.models.response import (
     normalize_section_explanation,
     parse_structured,
 )
-from engine.orchestrator import _carry_details, _carry_questions, _detail_pieces, _split_range
+from engine.orchestrator import _carry_details, _carry_questions, _detail_pieces, _flow_problem_of, _split_range
 from engine.prompts import PromptError, build_system_prompt, build_user_prompt, prompt_fingerprint, render
 from tests.helpers import FAKE_CLAUDE, explain_message, make_project
 
@@ -1351,6 +1363,151 @@ class DiagramTests(unittest.TestCase):
         self.assertEqual(diagram.links[0].element, "SubmitAsync(x)")
 
 
+class FlowDiagramTests(unittest.TestCase):
+    """The flow of a change: its steps run in order, and it numbers and links a changed file."""
+
+    CHANGED = frozenset({"lisp/sample.el"})
+    SEQUENCE = "sequenceDiagram\n    participant Caller as [1] sample.el\n    Caller->>Service: run()\n"
+    FLOW = 'flowchart LR\n    A["[1] sample.el"] -->|"1. Starts the run"| B["Service"]\n'
+    SEQUENCE_LINK = Link(element="Caller", file="lisp/sample.el", line=1, symbol="", number=1)
+    FLOW_LINK = Link(element="A", file="lisp/sample.el", line=1, symbol="", number=1)
+
+    def test_a_sequence_gets_autonumber_after_its_header_once(self) -> None:
+        diagram = Diagram(name="flow", title="Flow", mermaid=self.SEQUENCE)
+        numbered = with_autonumber(diagram)
+        self.assertEqual(numbered.mermaid.split("\n")[:3],
+                         ["sequenceDiagram", "    autonumber", "    participant Caller as [1] sample.el"])
+        self.assertEqual(with_autonumber(numbered), numbered)
+
+    def test_a_flowchart_is_left_as_it_is_by_autonumber(self) -> None:
+        diagram = Diagram(name="flow", title="Flow", mermaid=self.FLOW)
+        self.assertIs(with_autonumber(diagram), diagram)
+
+    def test_a_flow_that_links_a_changed_file_and_has_its_steps_is_right(self) -> None:
+        sequence = Diagram(name="flow", title="Flow", mermaid=self.SEQUENCE, links=(self.SEQUENCE_LINK,))
+        flowchart = Diagram(name="flow", title="Flow", mermaid=self.FLOW, links=(self.FLOW_LINK,))
+        self.assertIsNone(flow_problem(sequence, self.CHANGED))
+        self.assertIsNone(flow_problem(flowchart, self.CHANGED))
+
+    def test_a_flow_must_number_and_link_a_changed_file(self) -> None:
+        diagram = Diagram(name="flow", title="Flow", mermaid=self.SEQUENCE)
+        self.assertEqual(flow_problem(diagram, self.CHANGED), "no changed file is numbered and linked in it")
+
+    def test_an_arrow_without_its_step_number_breaks_the_rules(self) -> None:
+        source = 'flowchart LR\n    A["[1] sample.el"] --> B["Service"]\n'
+        diagram = Diagram(name="flow", title="Flow", mermaid=source, links=(self.FLOW_LINK,))
+        self.assertIn("step number", flow_problem(diagram, self.CHANGED))
+
+    def test_a_flowchart_without_arrows_and_a_sequence_without_messages_break_the_rules(self) -> None:
+        boxes = Diagram(name="flow", title="Flow", mermaid='flowchart LR\n    A["[1] sample.el"]\n',
+                        links=(self.FLOW_LINK,))
+        self.assertEqual(flow_problem(boxes, self.CHANGED), "it has no arrows between its boxes")
+        bare = Diagram(name="flow", title="Flow", mermaid='sequenceDiagram\n    participant Caller as [1] sample.el\n',
+                       links=(self.SEQUENCE_LINK,))
+        self.assertEqual(flow_problem(bare, self.CHANGED), "it has no messages between its participants")
+
+    def test_a_diagram_that_is_not_a_flow_type_breaks_the_rules(self) -> None:
+        pie = Diagram(name="flow", title="Flow", mermaid='pie\n    "a" : 1\n', links=(self.FLOW_LINK,))
+        self.assertEqual(flow_problem(pie, self.CHANGED), "it is not a sequence diagram or a flowchart")
+
+    def test_nothing_is_checked_when_no_file_is_listed(self) -> None:
+        self.assertIsNone(_flow_problem_of([], frozenset(), required=True))
+        self.assertIsNone(_flow_problem_of([], self.CHANGED, required=False))
+        self.assertEqual(_flow_problem_of([], self.CHANGED, required=True), "the answer had no flow diagram")
+
+
+class LinkRepairTests(unittest.TestCase):
+    """The links of a changed diagram: read back, numbered on their boxes, carried over, and checked for gaps."""
+
+    OLD = (
+        'flowchart LR\n    D["[1] PayRunDetails/index.tsx"] --> C["[2] useController.ts"]\n'
+        '%% jump {"element":"D","file":"app/PayRunDetails/index.tsx","line":1,"number":1}\n'
+        '%% jump {"element":"C","file":"app/useController.ts","line":1,"number":2}\n'
+    )
+
+    def test_the_jump_lines_are_read_back_as_links(self) -> None:
+        source, links = read_jump_links(self.OLD)
+        self.assertEqual(source, 'flowchart LR\n    D["[1] PayRunDetails/index.tsx"] --> C["[2] useController.ts"]')
+        self.assertEqual(links, (Link("D", "app/PayRunDetails/index.tsx", 1, "", 1),
+                                 Link("C", "app/useController.ts", 1, "", 2)))
+
+    def test_a_link_that_does_not_read_as_a_link_is_skipped(self) -> None:
+        _source, links = read_jump_links('flowchart LR\n%% jump {"element":"D","file":"a.ts","line":"x","number":1}\n')
+        self.assertEqual(links, ())
+
+    def test_a_link_number_goes_on_its_box_when_the_box_has_none(self) -> None:
+        structured = {"diagrams": [{
+            "name": "flow", "title": "Flow",
+            "mermaid": 'flowchart LR\n    D["PayRunDetails/index.tsx"] --> E["[2] other.ts"]\n',
+            "links": [{"element": "D", "file": "app/PayRunDetails/index.tsx", "line": 1, "symbol": "", "number": 1},
+                      {"element": "E", "file": "app/other.ts", "line": 1, "symbol": "", "number": 3}],
+        }]}
+        numbered = number_unlabelled_links(structured)["diagrams"][0]["mermaid"]
+        self.assertIn('D["[1] PayRunDetails/index.tsx"]', numbered)
+        # A box that has a number keeps it, even when the link gave another.
+        self.assertIn('E["[2] other.ts"]', numbered)
+
+    def test_a_number_that_another_box_has_is_not_given_again(self) -> None:
+        structured = {"diagrams": [{
+            "name": "flow", "title": "Flow", "mermaid": 'flowchart LR\n    F["[1] x.ts"] --> D["PayRunDetails/index.tsx"]\n',
+            "links": [{"element": "D", "file": "app/PayRunDetails/index.tsx", "line": 1, "symbol": "", "number": 1}],
+        }]}
+        self.assertNotIn('D["[1]', number_unlabelled_links(structured)["diagrams"][0]["mermaid"])
+
+    def test_a_number_is_written_on_a_box_or_taken_off_it(self) -> None:
+        self.assertEqual(set_number('flowchart LR\n    A[plain text] --> B\n', "A", 3),
+                         'flowchart LR\n    A["[3] plain text"] --> B\n')
+        self.assertEqual(set_number('flowchart LR\n    A["[2] x"] --> B\n', "A", None),
+                         'flowchart LR\n    A["x"] --> B\n')
+        self.assertEqual(set_number("sequenceDiagram\n    participant Caller\n", "Caller", 1),
+                         "sequenceDiagram\n    participant Caller as [1] Caller\n")
+        self.assertEqual(set_number("sequenceDiagram\n    participant Caller as [1] sample.el\n", "Caller", None),
+                         "sequenceDiagram\n    participant Caller as sample.el\n")
+
+    def test_a_box_that_keeps_its_label_keeps_its_link_and_number(self) -> None:
+        diagram = Diagram(name="flow", title="Flow",
+                          mermaid='flowchart LR\n    D["PayRunDetails/index.tsx"] --> X["Renamed.ts"]\n')
+        carried = carry_links(diagram, read_jump_links(self.OLD))
+        self.assertEqual(carried.links, (Link("D", "app/PayRunDetails/index.tsx", 1, "", 1),))
+        self.assertIn('D["[1] PayRunDetails/index.tsx"]', carried.mermaid)
+        self.assertIn('X["Renamed.ts"]', carried.mermaid)
+
+    def test_a_box_whose_label_changed_is_not_carried(self) -> None:
+        diagram = Diagram(name="flow", title="Flow", mermaid='flowchart LR\n    D["Other label"]\n')
+        self.assertEqual(carry_links(diagram, read_jump_links(self.OLD)).links, ())
+
+    def test_a_carried_link_takes_a_free_number_when_another_place_has_its_number(self) -> None:
+        taken = Link("E", "app/other.ts", 4, "", 1)
+        diagram = Diagram(name="flow", title="Flow", links=(taken,),
+                          mermaid='flowchart LR\n    E["[1] other.ts"] --> D["PayRunDetails/index.tsx"]\n')
+        carried = carry_links(diagram, read_jump_links(self.OLD))
+        self.assertIn(Link("D", "app/PayRunDetails/index.tsx", 1, "", 2), carried.links)
+        self.assertIn('D["[2] PayRunDetails/index.tsx"]', carried.mermaid)
+
+    def test_a_box_without_a_link_loses_its_number(self) -> None:
+        diagram = Diagram(name="flow", title="Flow", mermaid='flowchart LR\n    F["[5] other.ts"] --> G["[1] x.ts"]\n')
+        carried = carry_links(diagram, ("", ()))
+        self.assertEqual(carried.links, ())
+        self.assertEqual(carried.mermaid, 'flowchart LR\n    F["other.ts"] --> G["x.ts"]\n')
+
+    def test_a_box_that_names_a_file_and_has_no_link_is_reported(self) -> None:
+        diagram = Diagram(name="flow", title="Flow",
+                          mermaid='flowchart LR\n    D["PayRunDetails/index.tsx"] --> K["KeyPay API"]\n')
+        self.assertEqual(unlinked_file_labels(diagram), ["PayRunDetails/index.tsx"])
+
+    def test_a_link_that_the_diagram_does_not_keep_is_reported(self) -> None:
+        structured = {"diagrams": [{
+            "name": "flow", "title": "Flow",
+            "mermaid": "sequenceDiagram\n    participant Caller as [1] Caller\n"
+                       "    participant Service as [2] Service\n    Caller->>Service: run()\n",
+            "links": [{"element": "Caller", "file": "lisp/sample.el", "line": 1, "symbol": "greet", "number": 1},
+                      {"element": "Service", "file": "lisp/sample.el", "line": 1, "symbol": "nosuch", "number": 2}],
+        }]}
+        kept = Diagram(name="flow", title="Flow", links=(Link("Caller", "lisp/sample.el", 1, "greet", 1),),
+                       mermaid=structured["diagrams"][0]["mermaid"])
+        self.assertEqual(dropped_link_elements(structured, kept), ["Service"])
+
+
 class DiagramCacheTests(unittest.TestCase):
     PROJECT = "/home/me/dotfiles"
     FILE = "lisp/sample.el"
@@ -1393,6 +1550,101 @@ class DiagramCacheTests(unittest.TestCase):
         self.assertEqual(self.cache.clear(), 2)
         self.assertFalse(location.exists())
         self.assertFalse((self.folder / "flow.mmd").exists())
+
+
+class UiLabelTests(unittest.TestCase):
+    """An arrow into or out of a screen says what the reader sees, and the text is in the project."""
+
+    SCREEN = 'flowchart LR\n    D["ProcessPayments.tsx"] -->|"{label}"| A["[1] sample.el"]\n'
+
+    def _diagram(self, label: str, links: tuple[Link, ...] = ()) -> Diagram:
+        return Diagram(name="flow", title="Flow", mermaid=self.SCREEN.format(label=label), links=links)
+
+    def _found(self, present: set[str]):
+        return lambda text: text in present
+
+    def test_an_arrow_out_of_a_screen_names_its_button_in_quotes(self) -> None:
+        diagram = self._diagram('1. Starts (button #quot;Automated payment#quot;)')
+        self.assertIsNone(ui_label_problem(diagram, self._found({"Automated payment"})))
+
+    def test_an_arrow_out_of_a_screen_without_a_control_is_a_problem(self) -> None:
+        problem = ui_label_problem(self._diagram("1. Starts the payment setup"), self._found(set()))
+        self.assertEqual(problem, 'the arrow "1. Starts the payment setup" names no button, dialog or page in quotes')
+
+    def test_a_page_load_or_no_button_needs_no_quoted_text(self) -> None:
+        self.assertIsNone(ui_label_problem(self._diagram("1. On page load, load payroll"), self._found(set())))
+        self.assertIsNone(ui_label_problem(self._diagram("1. Submits (no button)"), self._found(set())))
+
+    def test_an_arrow_between_plain_boxes_is_not_checked(self) -> None:
+        diagram = Diagram(name="flow", title="Flow",
+                          mermaid='flowchart LR\n    A["[1] sample.el"] -->|"1. Calls"| B["Service"]\n')
+        self.assertIsNone(ui_label_problem(diagram, self._found(set())))
+
+    def test_a_box_linked_to_a_screen_file_is_a_screen_too(self) -> None:
+        diagram = Diagram(name="flow", title="Flow",
+                          mermaid='flowchart LR\n    P["[2] Panel"] -->|"1. Shows the panel"| B["Service"]\n',
+                          links=(Link(element="P", file="ui/Panel.tsx", line=1, symbol="Panel", number=2),))
+        self.assertIn("names no button", ui_label_problem(diagram, self._found(set())))
+
+    def test_a_quoted_text_the_project_does_not_hold_is_a_problem(self) -> None:
+        diagram = self._diagram('1. Starts (button "Nonexistent button")')
+        self.assertEqual(ui_label_problem(diagram, self._found(set())),
+                         'the text "Nonexistent button" does not appear in the project')
+        self.assertIsNone(ui_label_problem(diagram, lambda text: None), "an unsearchable project is not a fault")
+
+    def test_a_sequence_message_out_of_a_screen_is_checked(self) -> None:
+        diagram = Diagram(name="flow", title="Flow", mermaid=(
+            "sequenceDiagram\n    participant Page as PayRunDetails/index.tsx\n    participant Panel\n"
+            '    Page->>Panel: 1. Starts (button "Automated payment")\n'))
+        self.assertIsNone(ui_label_problem(diagram, self._found({"Automated payment"})))
+        bare = Diagram(name="flow", title="Flow", mermaid=(
+            "sequenceDiagram\n    participant Page as PayRunDetails/index.tsx\n    participant Panel\n"
+            "    Page->>Panel: 1. Starts\n"))
+        self.assertIn("names no button", ui_label_problem(bare, self._found(set())))
+
+    def test_straight_quotes_in_a_flowchart_label_are_escaped(self) -> None:
+        source = ('flowchart LR\n%% a comment with "quotes"\n'
+                  '    A["[1] sample.el"] -->|"1. Starts (button "Save")"| B["Service"]\n'
+                  "    Caller->>Service: keeps \"these\"\n")
+        escaped = escape_arrow_quotes(source)
+        self.assertIn('-->|"1. Starts (button #quot;Save#quot;)"| B', escaped)
+        self.assertIn('%% a comment with "quotes"', escaped, "a comment is returned as it was")
+        self.assertIn('Caller->>Service: keeps "these"', escaped, "a sequence message is returned as it was")
+
+    def test_a_ready_flow_has_escaped_labels_and_a_screen_check_reads_them(self) -> None:
+        raw = Diagram(name="flow", title="Flow", mermaid=self.SCREEN.format(
+            label='1. Starts (button "Automated payment")'))
+        ready = ready_for_flow(raw)
+        self.assertIn("#quot;Automated payment#quot;", ready.mermaid)
+        self.assertIsNone(ui_label_problem(ready, self._found({"Automated payment"})))
+
+
+class ProjectTextTests(unittest.TestCase):
+    """The project search: a tracked file of a git repository, or any file of another folder."""
+
+    def test_a_text_in_a_folder_that_is_not_a_repository_is_found_in_its_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "screen").mkdir()
+            (Path(tmp) / "screen" / "Panel.tsx").write_text("<Button>Automated payment</Button>\n", encoding="utf-8")
+            (Path(tmp) / "node_modules").mkdir()
+            (Path(tmp) / "node_modules" / "lib.js").write_text("Hidden text\n", encoding="utf-8")
+            self.assertTrue(project_text.contains(tmp, "Automated payment"))
+            self.assertFalse(project_text.contains(tmp, "Nonexistent button"))
+            self.assertFalse(project_text.contains(tmp, "Hidden text"), "node_modules is not read")
+
+    def test_a_text_in_a_git_repository_is_found_in_its_tracked_files(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "-C", tmp, "init", "-q"], check=True)
+            (Path(tmp) / "Panel.tsx").write_text("<Button>Automated payment</Button>\n", encoding="utf-8")
+            subprocess.run(["git", "-C", tmp, "add", "Panel.tsx"], check=True)
+            self.assertTrue(project_text.contains(tmp, "Automated payment"))
+            self.assertFalse(project_text.contains(tmp, "Nonexistent button"))
+
+    def test_an_empty_text_or_a_missing_folder_cannot_be_checked(self) -> None:
+        self.assertIsNone(project_text.contains("/no/such/folder/for/tests", "text"))
+        self.assertIsNone(project_text.contains("/no/such/folder/for/tests", ""))
 
 
 if __name__ == "__main__":

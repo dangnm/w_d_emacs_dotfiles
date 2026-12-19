@@ -8,7 +8,6 @@ server.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import time
@@ -19,7 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from engine import carry, changed_store, protocol
+from engine import carry, changed_store, project_text, protocol
 from engine.cache import ExplanationCache, make_key, read_text
 from engine.versions import SOURCE_NAME, Versions, blob_id, head_commit, is_blob
 from datetime import datetime, timezone
@@ -33,13 +32,20 @@ from engine.claude.session import SessionRef, SessionStore
 from engine.config import DETAIL_CHUNK_LINES, DETAIL_CONCURRENCY, ENGINE_VERSION, PROGRESS_INTERVAL_S, EngineConfig
 from engine.diagrams import (
     DIAGRAM_SUFFIX,
-    JUMP_PREFIX,
     Diagram,
     Link,
+    carry_links,
     complete_links,
+    dropped_link_elements,
+    flow_problem,
     link_line,
     linked_files,
     normalize_diagrams,
+    number_unlabelled_links,
+    read_jump_links,
+    ready_for_flow,
+    ui_label_problem,
+    unlinked_file_labels,
     with_links,
 )
 from engine.context.collector import ContextPackage, collect_context, split_lines
@@ -76,7 +82,7 @@ from engine.models.schema import DETAIL_SCHEMA, EXPLANATION_SCHEMA, FOLLOW_UP_SC
 from engine.org import ChangedAnswer, Document, DocumentError, DetailLine, Question, Section, code_text, document_from_payload
 from engine.org import parse as parse_document
 from engine.org import render as render_document
-from engine.prompts import build_system_prompt, build_user_prompt, prompt_fingerprint
+from engine.prompts import build_system_prompt, build_user_prompt, flow_rules, prompt_fingerprint
 from engine.requests import REASON_CLIENT, DuplicateRequest, RequestRegistry
 
 log = logging.getLogger(__name__)
@@ -651,13 +657,45 @@ class Orchestrator:
         await emit(protocol.progress(req.id, "validating", _elapsed(started), 0))
         return ctx, call
 
+    def _listed_changed_files(self, root: str) -> frozenset[str]:
+        """Return the files of the Changed files list at the project's current commit, or none when it is not listed."""
+        head = head_commit(root)
+        store = changed_store.load(self._cache, root, head) if head else None
+        return frozenset(store.changed_files or ()) if store else frozenset()
+
+    async def _ask_flow(self, req: ExplainRequest, emit: Emit, task: str, schema: dict[str, Any],
+                        values: dict[str, str], pick: Callable[[dict[str, Any]], list[Diagram]],
+                        check: Callable[[dict[str, Any], list[Diagram]], tuple[str | None, str | None]],
+                        ) -> tuple[ContextPackage, _CallResult, list[Diagram], str | None, str | None]:
+        """Ask the model for an answer whose diagram follows its rules, and ask once more when it does not.
+
+        PICK turns the model's structured answer into the diagrams that would be kept. CHECK returns
+        what the answer gets wrong, as two problems: a fatal one means the diagram must not be kept, and
+        a minor one means it is kept with the problem reported. When either is found, the model is asked
+        once more and told which. The second answer stands either way, and it is dropped when its fatal
+        problem is still there. The problems of the answer that stands are returned, so that the answer
+        can say why.
+        """
+        ctx, call = await self._ask_model(req, emit, task, schema, extra=values)
+        diagrams = pick(call.structured)
+        fatal, minor = check(call.structured, diagrams)
+        if fatal is None and minor is None:
+            return ctx, call, diagrams, None, None
+        problems = "; ".join(problem for problem in (fatal, minor) if problem)
+        ctx, call = await self._ask_model(req, emit, task, schema,
+                                          extra={**values, "retry_note": _retry_note(problems)})
+        diagrams = pick(call.structured)
+        fatal, minor = check(call.structured, diagrams)
+        return ctx, call, ([] if fatal else diagrams), fatal, minor
+
     async def _run_modify_diagram(self, req: ExplainRequest, emit: Emit) -> None:
         """Change one diagram of an explanation, as the reader asks, and record the question.
 
         A diagram that a section question shows belongs to that section, and the change is
         recorded as a question of the section. A diagram under the Changed files list is changed
         in its folder, and the change is recorded in the list's store, nested under the diagram.
-        The new diagram is checked like any other, and it replaces the diagram file in place.
+        A diagram under the list must follow the flow rules: when it does not, the model is asked once more.
+        The new diagram then replaces the diagram file in place.
         The file it replaces is kept beside it as <name>.previous.mmd. When the answer gives
         no valid diagram, the file is left as it was, and the answer is still recorded.
         """
@@ -681,15 +719,40 @@ class Orchestrator:
         ask_req = req
         if section is not None:
             ask_req = replace(req, target=Target(start_line=section.source_start, end_line=section.source_end))
-        ctx, call = await self._ask_model(ask_req, emit, MODIFY_DIAGRAM_TASK, FOLLOW_UP_SCHEMA,
-                                          extra=_modify_values(req, old_text))
+        # A diagram under the list is the flow of the change. It is checked against the flow rules, its links
+        # that the change left alone are carried over from the diagram it replaces, and a box that names a
+        # file must have a link. A diagram of a section is not checked.
+        flow = section is None
+        stem = file_name[: -len(DIAGRAM_SUFFIX)]
+        previous = read_jump_links(old_text)
+        listed = self._listed_changed_files(str(req.project_root)) if flow else frozenset()
+
+        found = _text_finder(str(req.project_root))
+
+        def pick(structured: dict[str, Any]) -> list[Diagram]:
+            prepared = number_unlabelled_links(structured) if flow else structured
+            kept = [replace(item, name=stem) for item in normalize_diagrams(prepared)[:1]]
+            if flow:
+                kept = [carry_links(ready_for_flow(item), previous) for item in kept]
+            return self._checked_links(ask_req, kept)
+
+        def check(structured: dict[str, Any], diagrams: list[Diagram]) -> tuple[str | None, str | None]:
+            if not flow:
+                return None, None
+            gaps = [_link_problems(structured, diagrams), _label_problems(diagrams, found)]
+            return _flow_problem_of(diagrams, listed, False), "; ".join(gap for gap in gaps if gap) or None
+
+        ctx, call, diagrams, fatal, minor = await self._ask_flow(
+            ask_req, emit, MODIFY_DIAGRAM_TASK, FOLLOW_UP_SCHEMA, _modify_values(req, old_text, flow=flow),
+            pick, check)
         try:
             answer = normalize_answer(call.structured)
         except InvalidResponse as exc:
             raise EngineError("invalid_response", str(exc), retryable=True) from exc
-        stem = file_name[: -len(DIAGRAM_SUFFIX)]
-        changed = normalize_diagrams(call.structured)
-        diagrams = self._checked_links(ask_req, [replace(changed[0], name=stem)]) if changed else []
+        if fatal:
+            answer = f"{answer}\n\n{_unchanged_diagram_note(fatal)}"
+        elif minor:
+            answer = f"{answer}\n\n{_gaps_note(minor)}"
 
         if section is not None:
             entry = Question(question=req.question or "", answer=with_links(answer, diagrams),
@@ -1186,7 +1249,8 @@ class Orchestrator:
 
         The question is about the change as a whole, so the answer is not attached to a section. The
         answer and its diagrams go into the project's store first, and then this explanation takes
-        them. The diagrams carry no code links: any link the model gives is dropped.
+        them. The first diagram is the flow of the change and must follow the flow rules, or the model is
+        asked once more. A link is kept only when it names a file of the list, at its first line.
         """
         stored = self._load(req, req.explanation_key or "")
         if stored is None:
@@ -1199,16 +1263,30 @@ class Orchestrator:
         if store is None or store.changed_files is None or head is None:
             raise EngineError("explanation_missing",
                               "the changed files are not listed yet; press D first")
-        ctx, call = await self._ask_model(req, emit, CHANGED_QUESTION_TASK, FOLLOW_UP_SCHEMA,
-                                          extra=_changed_question_values(store, req.question or ""))
+        listed = frozenset(store.changed_files)
+
+        found = _text_finder(root)
+
+        def pick(structured: dict[str, Any]) -> list[Diagram]:
+            linked = _listed_file_links(store, normalize_diagrams(structured, file_links=True))
+            return [ready_for_flow(diagram) for diagram in linked]
+
+        def check(structured: dict[str, Any], diagrams: list[Diagram]) -> tuple[str | None, str | None]:
+            return _flow_problem_of(diagrams, listed, True), _label_problems(diagrams, found)
+
+        ctx, call, flow, problem, gap = await self._ask_flow(
+            req, emit, CHANGED_QUESTION_TASK, FOLLOW_UP_SCHEMA,
+            _changed_question_values(store, req.question or ""), pick, check)
         try:
             answer = normalize_answer(call.structured)
         except InvalidResponse as exc:
             raise EngineError("invalid_response", str(exc), retryable=True) from exc
+        if problem:
+            answer = f"{answer}\n\n{_no_flow_note(problem)}"
+        elif gap:
+            answer = f"{answer}\n\n{_gaps_note(gap)}"
         store_folder = changed_store.store_dir(self._cache, root, head)
-        diagrams = self._write_diagrams(
-            req, _listed_file_links(store, normalize_diagrams(call.structured, file_links=True)),
-            store_folder)
+        diagrams = self._write_diagrams(req, flow, store_folder)
         created_at = _timestamp()
         # Read again after the model ran, so an answer or a change to the list made meanwhile is kept.
         store = changed_store.load(self._cache, root, head)
@@ -1541,7 +1619,76 @@ def _changed_question_values(doc: Document, question: str) -> dict[str, str]:
         "base": doc.changed_base or "the main branch",
         "changed_files": "\n".join(listed) or "(git lists no changed files)",
         "question": question,
+        "changed_flow": flow_rules(),
+        "retry_note": "",
     }
+
+
+def _retry_note(problems: str) -> str:
+    """The prompt note that asks the model again, and says which rules its diagram broke."""
+    return (f"Your last answer did not follow the rules for its diagram: {problems}. Answer again, and "
+            "follow every rule for the diagram, including the rules for its links and its labels.")
+
+
+def _text_finder(root: str) -> Callable[[str], bool | None]:
+    """Return a check that a text is in the project at ROOT, which searches each text once."""
+    seen: dict[str, bool | None] = {}
+
+    def found(text: str) -> bool | None:
+        if text not in seen:
+            seen[text] = project_text.contains(root, text)
+        return seen[text]
+
+    return found
+
+
+def _label_problems(diagrams: list[Diagram], found: Callable[[str], bool | None]) -> str | None:
+    """Return what the first diagram lacks to show the screens in its arrow labels, or None when it has it all."""
+    return ui_label_problem(diagrams[0], found) if diagrams else None
+
+
+def _link_problems(structured: dict[str, Any], diagrams: list[Diagram]) -> str | None:
+    """Return what the first diagram lacks in its links, or None when it has them all.
+
+    A box that names a file must have a link, and each link the answer gave must have been kept.
+    """
+    if not diagrams:
+        return None
+    diagram = diagrams[0]
+    gaps: list[str] = []
+    unlinked = unlinked_file_labels(diagram)
+    if unlinked:
+        gaps.append("boxes that name a file have no link: " + ", ".join(unlinked))
+    dropped = dropped_link_elements(structured, diagram)
+    if dropped:
+        gaps.append("these links did not match the project: " + ", ".join(dropped))
+    return "; ".join(gaps) or None
+
+
+def _gaps_note(gap: str) -> str:
+    """The note on an answer whose diagram still lacks a link or a screen label after the retry."""
+    return f"Some diagram details are missing: {gap}."
+
+
+def _flow_problem_of(diagrams: list[Diagram], changed: frozenset[str], required: bool) -> str | None:
+    """Return why the first of DIAGRAMS breaks a flow rule, or None when it does not.
+
+    Nothing is checked when the list of changed files is empty, since a flow cannot link a file then.
+    A missing diagram is a fault only when REQUIRED.
+    """
+    if not changed:
+        return None
+    if not diagrams:
+        return "the answer had no flow diagram" if required else None
+    return flow_problem(diagrams[0], changed)
+
+
+def _no_flow_note(problem: str) -> str:
+    return f"No flow diagram was kept: {problem}."
+
+
+def _unchanged_diagram_note(problem: str) -> str:
+    return f"The diagram is unchanged: {problem}."
 
 
 def _listed_file_links(doc: Document, diagrams: list[Diagram]) -> list[Diagram]:
@@ -1617,29 +1764,21 @@ def _diagram_owner(doc: Document, file_name: str) -> tuple[Section | None, Chang
     return None
 
 
-def _modify_values(req: ExplainRequest, old_text: str) -> dict[str, str]:
+def _modify_values(req: ExplainRequest, old_text: str, *, flow: bool = False) -> dict[str, str]:
     """Return the prompt values of a diagram change: the diagram as it is, its links, the request.
 
     The jump lines are read back as the links they are, so that the model keeps the links of
-    code that did not change. The diagram source is given without them.
+    code that did not change. The diagram source is given without them. With FLOW, the diagram is
+    the flow of a change, and the flow rules are given too.
     """
-    source_lines: list[str] = []
-    link_lines: list[str] = []
-    for line in old_text.split("\n"):
-        if not line.startswith(JUMP_PREFIX):
-            source_lines.append(line)
-            continue
-        try:
-            link = json.loads(line[len(JUMP_PREFIX):])
-        except ValueError:
-            continue
-        if isinstance(link, dict):
-            link_lines.append(f"  [{link.get('number')}] {link.get('element')} -> "
-                              f"{link.get('file')} line {link.get('line')}")
+    source, links = read_jump_links(old_text)
+    link_lines = [f"  [{link.number}] {link.element} -> {link.file} line {link.line}" for link in links]
     return {
         "question": req.question or "",
-        "diagram_source": "\n".join(source_lines).rstrip("\n"),
+        "diagram_source": source,
         "diagram_links": "\n".join(link_lines) or "  (none)",
+        "changed_flow": flow_rules() if flow else "",
+        "retry_note": "",
     }
 
 

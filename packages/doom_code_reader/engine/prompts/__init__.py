@@ -51,6 +51,11 @@ def _read(name: str) -> str:
     return (_PROMPT_DIR / name).read_text(encoding="utf-8")
 
 
+def flow_rules() -> str:
+    """The rules for the flow diagram of a change, for the prompts that draw or change one."""
+    return _read("changed_flow.md").strip()
+
+
 def render(template: str, values: dict[str, str]) -> str:
     """Substitute ``{{key}}`` placeholders in one pass.
 
