@@ -446,6 +446,54 @@ PICTURE was rendered at SCALE, so its pixel size is divided by SCALE."
     (when native
       (cons (/ (float (car native)) scale) (/ (float (cdr native)) scale)))))
 
+(defun code-reader-diagram--svg-viewbox-size (svg-file)
+  "Return (WIDTH . HEIGHT) of the root element's viewBox in SVG-FILE, or nil.
+The sizes are whole pixels, rounded up, as the Android app draws them.  The
+file is read as text, not parsed, so this works where libxml is missing, as on
+the Android build."
+  (when (file-readable-p svg-file)
+    (with-temp-buffer
+      (insert-file-contents svg-file)
+      (goto-char (point-min))
+      (when (re-search-forward "<svg\\_>[^>]*" nil t)
+        (let ((tag (match-string 0)))
+          (when (string-match "viewBox=\"\\([^\"]+\\)\"" tag)
+            (let ((numbers (mapcar #'string-to-number
+                                   (split-string (match-string 1 tag)
+                                                 "[ ,]+" t))))
+              (when (and (= (length numbers) 4)
+                         (> (nth 2 numbers) 0)
+                         (> (nth 3 numbers) 0))
+                (cons (ceiling (nth 2 numbers))
+                      (ceiling (nth 3 numbers)))))))))))
+
+(defun code-reader-diagram--measure (picture scale)
+  "Return (LOGICAL . SCALE) for PICTURE, which was asked for at SCALE, or nil.
+LOGICAL is the diagram's size (WIDTH . HEIGHT) at scale 1.  SCALE is the scale
+the picture was really drawn at.  The Android app draws a large diagram smaller
+than asked, to keep the picture within `code-reader-diagram-max-pixels', and
+it writes the diagram's SVG beside the picture.  The SVG's viewBox gives the
+size, and the picture's width against that gives the scale.  Any other picture
+is taken to be drawn at SCALE."
+  (let ((native (code-reader-diagram--picture-size picture)))
+    (when native
+      (let ((viewbox (and (string-suffix-p ".ppm" picture)
+                          (code-reader-diagram--svg-viewbox-size
+                           (concat (file-name-sans-extension picture)
+                                   ".svg")))))
+        (if viewbox
+            (cons viewbox (/ (float (car native)) (car viewbox)))
+          (cons (code-reader-diagram--logical-size picture scale) scale))))))
+
+(defun code-reader-diagram--largest-scale ()
+  "Return the largest scale within the pixel limit for this diagram.
+The picture at that scale has no more than `code-reader-diagram-max-pixels'.
+It is nil when the size of the diagram is not known."
+  (let ((logical code-reader-diagram--logical))
+    (when logical
+      (sqrt (/ (float code-reader-diagram-max-pixels)
+               (max 1.0 (* (car logical) (cdr logical))))))))
+
 (defun code-reader-diagram--redraw (buffer window)
   "Draw BUFFER's picture at its zoom, for WINDOW's width, from the top left.
 The drawn size is kept in `code-reader-diagram--size', for panning.  It does
@@ -479,17 +527,16 @@ screen.  A large diagram gets a smaller scale, so that its picture stays within
 `code-reader-diagram-max-pixels'.  The scale is never below the base scale."
   (let* ((wanted (max code-reader-diagram-scale
                       (ceiling (* code-reader-diagram-scale code-reader-diagram--zoom))))
-         (logical code-reader-diagram--logical)
-         (limit (if logical
-                    (floor (sqrt (/ (float code-reader-diagram-max-pixels)
-                                    (max 1.0 (* (car logical) (cdr logical))))))
-                  wanted)))
+         (largest (code-reader-diagram--largest-scale))
+         (limit (if largest (floor largest) wanted)))
     (max code-reader-diagram-scale (min wanted limit))))
 
 (defun code-reader-diagram--sharpen ()
   "Render this diagram at the scale the zoom needs, when that is sharper than now.
 The render runs in the background.  The current picture stays on screen until
-the sharper one is ready, and the view keeps its place when it is swapped in."
+the sharper one is ready, and the view keeps its place when it is swapped in.
+A zoom past the largest scale that fits the pixel limit gains nothing, so it is
+not rendered."
   (let* ((buffer (current-buffer))
          (source code-reader-diagram--source)
          (scale (code-reader-diagram--wanted-scale)))
@@ -497,7 +544,8 @@ the sharper one is ready, and the view keeps its place when it is swapped in."
                code-reader-diagram--logical
                source
                (file-exists-p source)
-               (> scale code-reader-diagram--scale)
+               (> (min scale (code-reader-diagram--largest-scale))
+                  (+ code-reader-diagram--scale 0.001))
                (not (eql scale code-reader-diagram--pending)))
       (setq code-reader-diagram--pending scale)
       (code-reader-diagram--render
@@ -507,15 +555,17 @@ the sharper one is ready, and the view keeps its place when it is swapped in."
            (with-current-buffer buffer
              (when (eql code-reader-diagram--pending scale)
                (setq code-reader-diagram--pending nil))
-             ;; Only the diagram that asked may replace the picture on screen.
-             (when (and picture
-                        (equal source code-reader-diagram--source)
-                        (> scale code-reader-diagram--scale))
-               (setq code-reader-diagram--picture picture
-                     code-reader-diagram--scale scale)
-               (let ((window (get-buffer-window buffer)))
-                 (when window
-                   (code-reader-diagram--redraw buffer window)))))))))))
+             (let* ((measure (and picture (code-reader-diagram--measure picture scale)))
+                    (drawn (if measure (cdr measure) scale)))
+               ;; Only the diagram that asked may replace the picture on screen.
+               (when (and picture
+                          (equal source code-reader-diagram--source)
+                          (> drawn (+ code-reader-diagram--scale 0.001)))
+                 (setq code-reader-diagram--picture picture
+                       code-reader-diagram--scale drawn)
+                 (let ((window (get-buffer-window buffer)))
+                   (when window
+                     (code-reader-diagram--redraw buffer window))))))))))))
 
 (defun code-reader-diagram--reset-scroll (window)
   "Put WINDOW's picture back at its top left."
@@ -1178,7 +1228,8 @@ it goes away.  When the window is too short for the strip, no table is shown."
 RETURN is what `q' restores.  PICTURE is the rendered file, or nil with
 ERROR-TEXT."
   (let* ((buffer (code-reader-diagram--buffer view))
-         (target (if (window-live-p window) window (selected-window))))
+         (target (if (window-live-p window) window (selected-window)))
+         (measure (and picture (code-reader-diagram--measure picture code-reader-diagram-scale))))
     (set-window-buffer target buffer)
     (select-window target)
     ;; The picture is the cursor's place now, so the explanation's key guide goes.
@@ -1188,10 +1239,8 @@ ERROR-TEXT."
             code-reader-diagram--return return
             code-reader-diagram--title title
             code-reader-diagram--picture picture
-            code-reader-diagram--scale (and picture code-reader-diagram-scale)
-            code-reader-diagram--logical (and picture
-                                              (code-reader-diagram--logical-size
-                                               picture code-reader-diagram-scale))
+            code-reader-diagram--scale (and picture (if measure (cdr measure) code-reader-diagram-scale))
+            code-reader-diagram--logical (car measure)
             code-reader-diagram--pending nil
             code-reader-diagram--zoom 1.0
             code-reader-diagram--size nil
