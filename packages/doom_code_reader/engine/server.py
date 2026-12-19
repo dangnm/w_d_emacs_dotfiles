@@ -159,6 +159,10 @@ class EngineServer:
             await _best_effort(emit, self._orchestrator.handle_reset_session(msg))
         elif kind == "clear_cache":
             await _best_effort(emit, self._orchestrator.handle_clear_cache())
+        elif kind == "export_cache":
+            await _best_effort(emit, self._orchestrator.handle_export_cache(msg))
+        elif kind == "import_cache":
+            await _best_effort(emit, self._orchestrator.handle_import_cache(msg))
         elif kind == "status":
             await _best_effort(emit, self._orchestrator.status())
         elif kind == "shutdown":

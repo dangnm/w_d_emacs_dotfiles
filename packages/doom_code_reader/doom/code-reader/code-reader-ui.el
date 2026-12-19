@@ -363,7 +363,8 @@ highlighted section in detail, or works out the Changed files list again when
 point is on it, C collapses every section, a asks about the highlighted line or
 section,
 v shows the diagram that the answer on this line links to, q goes back from it,
-c cancels a running request,
+c cancels a running request, o exports the project's explanations to a zip file,
+i imports explanations from a zip file (see `code-reader-export-cache'),
 t toggles the panel and q closes the view.
 Evil users get the same keys in motion state."
   (setq-local truncate-lines nil)
@@ -579,6 +580,21 @@ it is still working.  A failed one keeps its reason until the next one starts."
   (insert "\n")
   (code-reader-ui--insert-code view))
 
+(defconst code-reader-ui--key-parts-line "^#\\+KEY_PARTS:.*\n?"
+  "A header line that holds the inputs of an explanation's key, with its newline.")
+
+(defun code-reader-ui--hide-key-parts (start end)
+  "Make the #+KEY_PARTS: header lines between START and END invisible.
+The engine writes them so that an imported explanation can be given its key on
+another computer (see engine/org.py).  They are kept in the text, not shown."
+  (unless (and (listp buffer-invisibility-spec)
+               (memq 'code-reader-key-parts buffer-invisibility-spec))
+    (add-to-invisibility-spec 'code-reader-key-parts))
+  (save-excursion
+    (goto-char start)
+    (while (re-search-forward code-reader-ui--key-parts-line end t)
+      (put-text-property (match-beginning 0) (match-end 0) 'invisible 'code-reader-key-parts))))
+
 (defun code-reader-ui--insert-body (view)
   "Insert the body of VIEW's explanation buffer for its current state.
 Return non-nil when the explanation document itself was inserted."
@@ -587,7 +603,11 @@ Return non-nil when the explanation document itself was inserted."
         (status (code-reader-view-status view)))
     (cond
      (failure (code-reader-ui--insert-error view failure) nil)
-     ((stringp document) (insert document) t)
+     ((stringp document)
+      (let ((start (point)))
+        (insert document)
+        (code-reader-ui--hide-key-parts start (point)))
+      t)
      ((memq status '(queued running))
       (insert (propertize "Waiting for Claude…" 'face 'italic) "\n\n")
       (code-reader-ui--insert-code view)

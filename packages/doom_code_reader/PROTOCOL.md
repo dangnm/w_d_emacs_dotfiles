@@ -243,6 +243,22 @@ Reply: `session_reset`. Forgets the Claude session for that project.
 ```
 Reply: `cache_cleared` with `removed`, the number of files deleted: explanations, diagram files, source texts, indexes, version lists and entries of earlier layouts.
 
+### `export_cache`
+```json
+{"type": "export_cache", "id": "r-43", "project_root": "/abs/project", "path": "/abs/export.zip"}
+```
+Writes the saved explanations of the project to the zip file at `path` (see "Export archives" below). `path` must be absolute and its folder must exist. Nothing is written when the project has no saved explanations. The file is replaced in one step. `id` is optional and is echoed in an error.
+
+Reply: `cache_exported`, or `error` with `bad_request`, `bad_archive` or `internal`.
+
+### `import_cache`
+```json
+{"type": "import_cache", "id": "r-44", "project_root": "/abs/project", "path": "/abs/export.zip"}
+```
+Adds the explanations of the zip file at `path` to the saved explanations of `project_root` (see "Export archives" below). The file must exist. Nothing that the project already has is overwritten.
+
+Reply: `cache_imported`, or `error` with `bad_request`, `bad_archive` or `internal`. An error leaves the files it has already written in place, so importing the same file again adds only what is still missing.
+
 ### `status`
 ```json
 {"type": "status"}
@@ -357,6 +373,7 @@ the model turns taken and the reads and searches made so far.
 | `claude_failed`   | the CLI exited non-zero or reported `is_error`           | yes       |
 | `invalid_response`| the CLI output did not match the expected schema         | yes       |
 | `explanation_missing` | a follow-up, section refresh, deletion or detail explanation names an explanation that is not cached, or a section the explanation does not have | no |
+| `bad_archive`     | an import file is not a code reader archive, or holds an entry that is not allowed (a path outside the project folder, a link, a duplicate, or a size over the limit) | no |
 | `internal`        | unexpected engine bug (details in the engine log)        | no        |
 
 ### `cancelled`
@@ -364,10 +381,15 @@ the model turns taken and the reads and searches made so far.
 {"type": "cancelled", "id": "r-42", "reason": "client | superseded | shutdown"}
 ```
 
-### `session_reset`, `cache_cleared`, `status`, `bye`
+### `session_reset`, `cache_cleared`, `cache_exported`, `cache_imported`, `status`, `bye`
 ```json
 {"type": "session_reset", "project_root": "/abs/project", "had_session": true}
 {"type": "cache_cleared", "removed": 7}
+{"type": "cache_exported", "project_root": "/abs/project", "path": "/abs/export.zip",
+ "explanations": 12, "diagrams": 5, "written": true}
+{"type": "cache_imported", "project_root": "/abs/project", "path": "/abs/export.zip",
+ "explanations": 10, "present": 2, "skipped": 0, "keys_rebuilt": 8, "keys_kept": 2,
+ "diagrams": 6, "answers": 1, "warnings": []}
 {"type": "status", "engine_version": "0.1.0",
  "active": [{"id": "r-42", "view": "...", "task": "explain_file", "phase": "running"}],
  "sessions": [{"project_root": "/abs/project", "session_id": "e3b5...", "started": true}],
@@ -383,6 +405,11 @@ An explanation is one Org-mode document. It is the cache entry on disk, and the
 - `#+TITLE:` names the file, `#+PROJECT:` the project root, `#+KEY:` the full cache key,
   and `#+MODEL:` the model the request asked for (`default` when none). The client reads
   the file in the cache directly, and checks the model before showing it.
+- `#+KEY_PARTS:` is one line of JSON: the inputs the key was computed from (task, target,
+  symbol, language, model, project root, file, prompt fingerprint, blob and context version).
+  It is written only for an explanation made after the export feature was added. An import
+  rebuilds the key from it for the new project root (see "Export archives"). The client hides
+  the line.
 - `* Summary` comes first, then one heading per section in file order:
   `* Lines A–B · title`. Then `* Dependencies`, `* Data flow`, `* Changed files`, `* Notes` and
   `* Warnings`, each present only when it has items. `* Changed files` is present once it has been
@@ -412,6 +439,43 @@ An explanation is one Org-mode document. It is the cache entry on disk, and the
   and it has to be asked for again.
 - Body text is indented by two spaces, so text from the model cannot start a heading
   or a drawer.
+
+## Export archives
+
+`export_cache` and `import_cache` move the saved explanations of one project between machines.
+An archive is a zip file with:
+
+- `manifest.json`: `format` (`code-reader-cache`), `version` (1), the engine version, the
+  project's folder name, the root it was exported from (`source_root`), the export time and the counts.
+- `cache/<path>`: the project's folder in the cache, with the same relative paths. The kinds
+  are explanation documents, diagrams (`.mmd`, including `<name>.previous.mmd`), `source.txt`,
+  the Changed files store and commit index of each commit (`commits/<commit>/`), and each
+  file's `.versions.json`. Rendered pictures and Claude sessions are not included.
+
+Anything else in the zip is ignored and counted. A name with a `..` part, an absolute name, a
+backslash, a link, or an entry that appears twice makes the whole archive refused (`bad_archive`).
+
+On import, the project folder is computed from the destination project root, and each document is
+rewritten for it:
+
+- `#+PROJECT:` is set to the destination root.
+- Absolute paths in the body text of documents, diagrams and stores are changed from the old root
+  (the exported root, or a root a document recorded) to the destination root. A root matches only
+  as a whole path, so `/a/proj` does not change `/a/proj-2`. The header lines are not changed.
+- With `#+KEY_PARTS:`, the key is rebuilt from the stored inputs with the destination root in place
+  of the old one, and the file is renamed to the new key's first eight characters. The stored
+  inputs must give the stored key, or the key is kept.
+- Without `#+KEY_PARTS:` (an explanation made before it was recorded), the key and file name are
+  kept. The explanation is found by its folder and content, and by its header key, so it can be
+  read and questioned, but a block or function explanation of the same code is asked again.
+- A document that already exists under the same name is left alone (`present`). A diagram name that
+  the project uses for other text gets a new name, and the links to it follow.
+- A Changed files store that the project lacks is written as it is. One that it has keeps its own
+  list, and gains the answers it lacks, with their diagrams. Commit indexes and version lists are
+  merged, with the project's entries kept first.
+
+`skipped` counts documents that could not be imported (not readable, or not matching their folder or
+key). `warnings` says why, for the first few. Import checks the whole archive before it writes.
 
 Files are stored under `cache/<project folder>/<file path in the project>/<blob>/`, as
 `<scope>-<language>-<8 key chars>.org`, where the scope is `whole-file` or `lines-A-B`. The

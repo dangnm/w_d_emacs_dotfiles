@@ -49,6 +49,7 @@ format and :func:`parse` the only reader, so the two stay in step.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -102,6 +103,8 @@ _KEY_KEYWORD = re.compile(r"^#\+KEY: ?(.*)$")
 _MODEL_KEYWORD = re.compile(r"^#\+MODEL: ?(.*)$")
 _BLOB_KEYWORD = re.compile(r"^#\+BLOB: ?(.*)$")
 _CARRIED_KEYWORD = re.compile(r"^#\+CARRIED_FROM: ?(.*)$")
+# The inputs of the cache key, as JSON, so that the key can be rebuilt for another project (see engine/archive.py).
+_KEY_PARTS_KEYWORD = re.compile(r"^#\+KEY_PARTS: ?(.*)$")
 
 
 class DocumentError(Exception):
@@ -190,6 +193,9 @@ class Document:
     # version whose unchanged sections were carried over, or empty when it was explained in full.
     blob: str = ""
     carried_from: str = ""
+    # The inputs that the key was computed from (engine/orchestrator.py, _key_parts). None for an
+    # explanation saved before they were recorded, whose key can then not be rebuilt for another project.
+    key_parts: dict[str, Any] | None = None
     summary: str = ""
     sections: list[Section] = field(default_factory=list)
     dependencies: list[str] = field(default_factory=list)
@@ -375,6 +381,8 @@ def render(doc: Document) -> str:
         out.append(f"#+PROJECT: {_one_line(doc.project)}")
     if doc.key:
         out.append(f"#+KEY: {_one_line(doc.key)}")
+    if doc.key_parts:
+        out.append(f"#+KEY_PARTS: {_one_line(json.dumps(doc.key_parts, sort_keys=True, ensure_ascii=False, separators=(',', ':')))}")
     if doc.model:
         out.append(f"#+MODEL: {_one_line(doc.model)}")
     if doc.blob:
@@ -579,6 +587,10 @@ def _parse_section(heading: str, props: dict[str, str], body: list[str]) -> Sect
 
 def _read_header_keyword(line: str, doc: Document) -> None:
     """Fill in ``doc`` from one ``#+KEYWORD:`` line of the header, if it is one."""
+    match = _KEY_PARTS_KEYWORD.match(line)
+    if match:
+        doc.key_parts = _decode_key_parts(match.group(1).strip())
+        return
     for pattern, attr in ((_TITLE_KEYWORD, "file"), (_PROJECT_KEYWORD, "project"), (_KEY_KEYWORD, "key"),
                           (_MODEL_KEYWORD, "model"), (_BLOB_KEYWORD, "blob"),
                           (_CARRIED_KEYWORD, "carried_from")):
@@ -586,6 +598,15 @@ def _read_header_keyword(line: str, doc: Document) -> None:
         if match:
             setattr(doc, attr, match.group(1).strip())
             return
+
+
+def _decode_key_parts(text: str) -> dict[str, Any] | None:
+    """Return the key inputs in a ``#+KEY_PARTS:`` line, or None when the text is not a JSON object."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _heading_level(line: str) -> int:

@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from engine import carry, changed_store, project_text, protocol
+from engine import archive, carry, changed_store, project_text, protocol
 from engine.cache import ExplanationCache, make_key, read_text
 from engine.versions import SOURCE_NAME, Versions, blob_id, head_commit, is_blob
 from datetime import datetime, timezone
@@ -242,6 +242,57 @@ class Orchestrator:
     def handle_clear_cache(self) -> dict[str, Any]:
         return {"type": "cache_cleared", "removed": self._cache.clear()}
 
+    def handle_export_cache(self, raw: dict[str, Any]) -> dict[str, Any]:
+        """Write the saved explanations of a project to a zip file (see engine/archive.py)."""
+        request_id = raw.get("id") if isinstance(raw.get("id"), str) else None
+        try:
+            root = _normalized_root(raw.get("project_root"))
+            path = _archive_path(raw.get("path"), must_exist=False)
+            result = archive.export_project(self._cache, root, path, when=datetime.now(timezone.utc))
+        except EngineError as exc:
+            return protocol.error(request_id, exc.code, exc.message)
+        except archive.ArchiveError as exc:
+            return protocol.error(request_id, "bad_archive", str(exc))
+        except OSError as exc:
+            log.warning("could not write the export: %s", exc)
+            return protocol.error(request_id, "internal", f"could not write the export: {exc}")
+        return {
+            "type": "cache_exported",
+            "project_root": root,
+            "path": str(path),
+            "explanations": result.explanations,
+            "diagrams": result.diagrams,
+            "written": result.written,
+        }
+
+    def handle_import_cache(self, raw: dict[str, Any]) -> dict[str, Any]:
+        """Add the saved explanations of a zip file to a project (see engine/archive.py)."""
+        request_id = raw.get("id") if isinstance(raw.get("id"), str) else None
+        try:
+            root = _normalized_root(raw.get("project_root"))
+            path = _archive_path(raw.get("path"), must_exist=True)
+            result = archive.import_project(self._cache, root, path)
+        except EngineError as exc:
+            return protocol.error(request_id, exc.code, exc.message)
+        except archive.ArchiveError as exc:
+            return protocol.error(request_id, "bad_archive", str(exc))
+        except OSError as exc:
+            log.warning("could not import the archive: %s", exc)
+            return protocol.error(request_id, "internal", f"could not import the archive: {exc}")
+        return {
+            "type": "cache_imported",
+            "project_root": root,
+            "path": str(path),
+            "explanations": result.explanations,
+            "present": result.present,
+            "skipped": result.skipped,
+            "keys_rebuilt": result.keys_rebuilt,
+            "keys_kept": result.keys_kept,
+            "diagrams": result.diagrams,
+            "answers": result.answers,
+            "warnings": result.warnings,
+        }
+
     def status(self) -> dict[str, Any]:
         return {
             "type": "status",
@@ -358,6 +409,7 @@ class Orchestrator:
                 "section_id": None,
             })
         doc.blob = blob
+        doc.key_parts = self._key_parts(req, blob)
         path = self._cache.location(str(req.project_root), req.file_relpath, _scope(req), req.explain_language,
                                     key, blob)
         # A full refresh keeps the questions the reader asked before it, as the sections they belong to. The
@@ -421,23 +473,29 @@ class Orchestrator:
         The key holds what changes the answer, and the blob names the content, so the key of one content
         does not depend on the text of any other.
         """
-        return make_key(
-            {
-                "context_version": CONTEXT_VERSION,
-                "task": req.task,
-                "blob": blob,
-                # A whole-file explanation is keyed by "the whole file", not by its line
-                # count, so an edit that adds lines keeps the cached explanation.
-                "target": (["whole_file"] if req.task == WHOLE_FILE_TASK
-                           else [req.target.start_line, req.target.end_line]),
-                "symbol": req.symbol,
-                "explain_language": req.explain_language,
-                "model": self._model_for(req),
-                "project_root": str(req.project_root),
-                "file": req.file_relpath,
-                "prompt": prompt_fingerprint(req.task),
-            }
-        )
+        return make_key(self._key_parts(req, blob))
+
+    def _key_parts(self, req: ExplainRequest, blob: str) -> dict[str, Any]:
+        """Return the inputs of the key of REQ's explanation of BLOB, as the key is computed from them.
+
+        They are also stored in the explanation (``#+KEY_PARTS:``), so that an import into another
+        project can rebuild the key there, with only ``project_root`` changed (see engine/archive.py).
+        """
+        return {
+            "context_version": CONTEXT_VERSION,
+            "task": req.task,
+            "blob": blob,
+            # A whole-file explanation is keyed by "the whole file", not by its line
+            # count, so an edit that adds lines keeps the cached explanation.
+            "target": (["whole_file"] if req.task == WHOLE_FILE_TASK
+                       else [req.target.start_line, req.target.end_line]),
+            "symbol": req.symbol,
+            "explain_language": req.explain_language,
+            "model": self._model_for(req),
+            "project_root": str(req.project_root),
+            "file": req.file_relpath,
+            "prompt": prompt_fingerprint(req.task),
+        }
 
     def _carry_base(self, req: ExplainRequest, blob: str) -> _Base | None:
         """Return the nearest earlier version of the file that has a whole-file explanation, or None.
@@ -497,6 +555,7 @@ class Orchestrator:
             file=req.file_relpath,
             project=str(req.project_root),
             key=key,
+            key_parts=self._key_parts(req, blob),
             model=self._model_for(req) or "default",
             blob=blob,
             carried_from=base.blob,
@@ -1583,6 +1642,29 @@ class Orchestrator:
             "cost_usd": cost_usd,
             "duration_ms": duration_ms,
         }
+
+
+def _normalized_root(value: object) -> str:
+    """Return the project root a client sent, as the engine names it (its real path), or raise bad_request."""
+    if not isinstance(value, str) or not os.path.isabs(value):
+        raise EngineError("bad_request", "'project_root' must be an absolute path")
+    root = os.path.realpath(value)
+    if not os.path.isdir(root):
+        raise EngineError("bad_request", "'project_root' is not a directory")
+    return root
+
+
+def _archive_path(value: object, *, must_exist: bool) -> Path:
+    """Return the zip file path a client sent. It must exist for an import; for an export its folder must."""
+    if not isinstance(value, str) or not os.path.isabs(value):
+        raise EngineError("bad_request", "'path' must be an absolute path")
+    path = Path(value)
+    if must_exist:
+        if not path.is_file():
+            raise EngineError("bad_request", "the file to import does not exist")
+    elif path.is_dir() or not path.parent.is_dir():
+        raise EngineError("bad_request", "the folder for the export does not exist, or the path is a folder")
+    return path
 
 
 def _set_changed_files(doc: Document, found: ChangedFiles | None) -> None:

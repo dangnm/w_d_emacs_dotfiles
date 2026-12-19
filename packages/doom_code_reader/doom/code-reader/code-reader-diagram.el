@@ -122,7 +122,8 @@ It has no folder part, so it stays in the explanation's folder.")
     (("0-9" . "type the number of a part") . ("RET" . "open the code of that number"))
     (("c" . "ask to change the diagram") . ("a" . "ask about the diagram"))
     (("m" . "split with the explanation") . ("DEL" . "take back a digit"))
-    (("x" . "copy for GitHub") . ("D" . "diff with the main branch")))
+    (("x" . "copy for GitHub") . ("D" . "diff with the main branch"))
+    (("o" . "export saved explanations") . ("i" . "import explanations")))
   "Rows of the key table under a diagram.  Each cell is (KEY . TEXT), or nil.")
 
 (defvar-local code-reader-diagram--view nil
@@ -1638,6 +1639,10 @@ m splits the pane with the explanation above the picture."
   (define-key code-reader-diagram-mode-map digit #'code-reader-diagram-type-digit))
 (define-key code-reader-diagram-mode-map (kbd "RET") #'code-reader-diagram-open-typed)
 (define-key code-reader-diagram-mode-map (kbd "DEL") #'code-reader-diagram-delete-digit)
+(declare-function code-reader-export-cache "code-reader-commands" ())
+(declare-function code-reader-import-cache "code-reader-commands" ())
+(define-key code-reader-diagram-mode-map "o" #'code-reader-export-cache)
+(define-key code-reader-diagram-mode-map "i" #'code-reader-import-cache)
 (define-key code-reader-diagram-mode-map "a" #'code-reader-diagram-ask)
 (define-key code-reader-diagram-mode-map "c" #'code-reader-diagram-change)
 (define-key code-reader-diagram-mode-map "x" #'code-reader-diagram-export-github)
@@ -1646,6 +1651,8 @@ m splits the pane with the explanation above the picture."
 (define-key code-reader-diagram-mode-map "m" #'code-reader-diagram-toggle-split)
 (define-key code-reader-explanation-mode-map "v" #'code-reader-diagram-show-at-point)
 (define-key code-reader-explanation-mode-map "m" #'code-reader-diagram-toggle-split)
+(define-key code-reader-explanation-mode-map "o" #'code-reader-export-cache)
+(define-key code-reader-explanation-mode-map "i" #'code-reader-import-cache)
 
 (with-eval-after-load 'evil
   (when (fboundp 'evil-set-initial-state)
@@ -1653,7 +1660,9 @@ m splits the pane with the explanation above the picture."
   (when (fboundp 'evil-define-key*)
     (evil-define-key* 'motion code-reader-explanation-mode-map
       "v" #'code-reader-diagram-show-at-point
-      "m" #'code-reader-diagram-toggle-split)
+      "m" #'code-reader-diagram-toggle-split
+      "o" #'code-reader-export-cache
+      "i" #'code-reader-import-cache)
     (evil-define-key* 'motion code-reader-diagram-mode-map
       "m" #'code-reader-diagram-toggle-split
       "q" #'code-reader-diagram-back
@@ -1674,6 +1683,8 @@ m splits the pane with the explanation above the picture."
       "c" #'code-reader-diagram-change
       "x" #'code-reader-diagram-export-github
       "D" #'code-reader-diagram-toggle-diff
+      "o" #'code-reader-export-cache
+      "i" #'code-reader-import-cache
       (kbd "C-w h") #'code-reader-diagram-go-to-source)))
 
 ;;; Remote clients (w_emacs_remote)

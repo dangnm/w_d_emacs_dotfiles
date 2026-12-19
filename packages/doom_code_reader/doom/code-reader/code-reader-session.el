@@ -1048,6 +1048,36 @@ the engine."
               (code-reader-session--detail-event event))
     (code-reader-session--dispatch event)))
 
+(defun code-reader-session--cache-exported-text (event)
+  "Return the report for an export EVENT: the zip's path, or that nothing was saved."
+  (if (eq (plist-get event :written) t)
+      (format "Code Reader: exported %s explanations and %s diagrams to %s"
+              (or (plist-get event :explanations) 0)
+              (or (plist-get event :diagrams) 0)
+              (plist-get event :path))
+    "Code Reader: no saved explanations for this project, so nothing was exported"))
+
+(defun code-reader-session--cache-imported-text (event)
+  "Return the report for an import EVENT: its counts and its first warning."
+  (let ((warnings (plist-get event :warnings)))
+    (format "Code Reader: imported %s explanations and %s diagrams (%s already here, %s skipped); reopen a file to see its explanation%s"
+            (or (plist-get event :explanations) 0)
+            (or (plist-get event :diagrams) 0)
+            (or (plist-get event :present) 0)
+            (or (plist-get event :skipped) 0)
+            (if warnings (format "; %d warning(s), first: %s" (length warnings) (car warnings)) ""))))
+
+(defun code-reader-session--on-cache-exported (event)
+  "Report an export EVENT."
+  (message "%s" (code-reader-session--cache-exported-text event)))
+
+(defun code-reader-session--on-cache-imported (event)
+  "Report an import EVENT, and log the counts that the report leaves out."
+  (code-reader--log "import: %s explanations, %s keys rebuilt, %s keys kept, %s answers"
+                    (plist-get event :explanations) (plist-get event :keys_rebuilt)
+                    (plist-get event :keys_kept) (plist-get event :answers))
+  (message "%s" (code-reader-session--cache-imported-text event)))
+
 (defun code-reader-session--dispatch (event)
   "Dispatch an explanation EVENT by its `:type'."
   (pcase (plist-get event :type)
@@ -1065,6 +1095,8 @@ the engine."
               (if (eq (plist-get event :had_session) t) "forgotten" "was not set")))
     ("cache_cleared"
      (message "Code Reader: cleared %s cache entries" (or (plist-get event :removed) 0)))
+    ("cache_exported" (code-reader-session--on-cache-exported event))
+    ("cache_imported" (code-reader-session--on-cache-imported event))
     ("status" (code-reader-session--show-status event))
     ("pong" (code-reader-session--on-pong event))
     ("bye" (message "Code Reader: engine stopped"))
