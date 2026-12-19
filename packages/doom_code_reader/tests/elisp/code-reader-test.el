@@ -3420,6 +3420,93 @@ The focus stays on the picture."
           (should (= (code-reader-diagram--wanted-scale) 4)))
       (kill-buffer diagram))))
 
+(ert-deftest code-reader-test-diagram-svg-viewbox-gives-the-size-in-whole-pixels ()
+  "The size of a diagram is the viewBox of its root element, rounded up.  A marker's viewBox is not used."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (svg (expand-file-name "flow.svg" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file svg
+            (insert "<svg id=\"diagram\" width=\"100%\" viewBox=\"-8 -8 4966.2 943\">\n"
+                    "<defs><marker id=\"arrow\" viewBox=\"0 0 10 10\"></marker></defs></svg>\n"))
+          (should (equal (code-reader-diagram--svg-viewbox-size svg) '(4967 . 943)))
+          (should-not (code-reader-diagram--svg-viewbox-size (expand-file-name "missing.svg" dir))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-app-picture-is-measured-by-its-svg ()
+  "A picture that the app drew smaller than asked is measured by the SVG beside it."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "0123.ppm" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file picture (insert "P6\n"))
+          (with-temp-file (expand-file-name "0123.svg" dir)
+            (insert "<svg viewBox=\"0 0 4966 943\"></svg>"))
+          ;; Batch Emacs cannot measure a picture, so the size the app drew is set here.
+          (cl-letf (((symbol-function 'code-reader-diagram--picture-size)
+                     (lambda (_picture) (cons 9182 1743))))
+            (let ((measure (code-reader-diagram--measure picture 2)))
+              (should (equal (car measure) '(4966 . 943)))
+              (should (< (abs (- (cdr measure) (/ 9182.0 4966))) 1e-6)))
+            ;; Without an SVG, a picture is taken to be drawn at the scale asked for.
+            (let ((measure (code-reader-diagram--measure (expand-file-name "plain.png" dir) 2)))
+              (should (equal (car measure) (cons 4591.0 871.5)))
+              (should (= (cdr measure) 2)))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-large-picture-is-shown-at-the-scale-the-app-drew ()
+  "A large diagram that the app drew at a smaller scale is shown at that scale, with its own size."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "0123.ppm" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (with-temp-file (expand-file-name "0123.svg" dir)
+            (insert "<svg viewBox=\"0 0 4966 943\"></svg>"))
+          (cl-letf (((symbol-function 'code-reader-diagram--picture-size)
+                     (lambda (_picture) (cons 9182 1743))))
+            (pcase-let ((`(,explanation ,view ,_window ,diagram)
+                         (code-reader-test--diagram-on-screen picture)))
+              (unwind-protect
+                  (with-current-buffer diagram
+                    (should (equal code-reader-diagram--logical '(4966 . 943)))
+                    (should (< (abs (- code-reader-diagram--scale (/ 9182.0 4966))) 1e-6)))
+                (code-reader-test--cleanup-diagram-on-screen explanation view)))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-zoom-does-not-render-past-the-largest-scale ()
+  "A zoom gains nothing past the largest scale that fits the pixel limit, so it is not rendered."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (source (expand-file-name "big.mmd" dir))
+         (picture (expand-file-name "big.ppm" dir))
+         (requested nil)
+         (diagram (generate-new-buffer " *cr-diagram-large*"))
+         (code-reader-diagram-scale 2)
+         (code-reader-diagram-max-pixels 16000000))
+    (unwind-protect
+        (progn
+          (with-temp-file source (insert "flowchart LR\n  A --> B\n"))
+          (with-current-buffer diagram
+            (code-reader-diagram-mode)
+            (setq code-reader-diagram--source source
+                  code-reader-diagram--picture picture
+                  code-reader-diagram--logical (cons 4966.0 943.0))
+            (setq code-reader-diagram--scale (code-reader-diagram--largest-scale))
+            (cl-letf (((symbol-function 'code-reader-diagram--render)
+                       (lambda (_source scale _callback) (push scale requested))))
+              (setq code-reader-diagram--zoom 1.0)
+              (code-reader-diagram--sharpen)
+              (setq code-reader-diagram--zoom 2.0)
+              (code-reader-diagram--sharpen)
+              (should-not requested)
+              ;; A small diagram has room for the zoom's scale, so it is rendered.
+              (setq code-reader-diagram--logical (cons 1000.0 1000.0)
+                    code-reader-diagram--scale 2)
+              (code-reader-diagram--sharpen)
+              (should (equal requested '(4))))))
+      (kill-buffer diagram)
+      (delete-directory dir t))))
+
 (defun code-reader-test--mmdc-copies-png (log picture)
   "Fake mmdc body: append its arguments to LOG, and copy PICTURE to the file after -o."
   (format "echo \"$@\" >> %s
