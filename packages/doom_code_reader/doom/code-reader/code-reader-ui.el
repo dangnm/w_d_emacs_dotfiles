@@ -362,7 +362,8 @@ explains the whole file in detail (after a yes or no), s explains the
 highlighted section in detail, or works out the Changed files list again when
 point is on it, C collapses every section, a asks about the highlighted line or
 section,
-v shows the diagram that the answer on this line links to, q goes back from it,
+v or a click on the line shows the diagram that the answer on this line
+links to, q goes back from it,
 c cancels a running request, o exports the project's explanations to a zip file,
 i imports explanations from a zip file (see `code-reader-export-cache'),
 t toggles the panel and q closes the view.

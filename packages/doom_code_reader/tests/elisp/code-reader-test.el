@@ -664,7 +664,7 @@ Binds `view', `source', `src-win' and `exp-win'."
   (let ((text (mapconcat #'substring-no-properties (code-reader-guide--lines) "\n")))
     (should (string-match-p "Go to.*Actions" text))
     (should (string-match-p "RET / click: jump to the source" text))
-    (should (string-match-p "v: show the diagram on this line" text))
+    (should (string-match-p "v / click: show the diagram on this line" text))
     (should (string-match-p "g: refresh the explanation" text))
     (should (string-match-p "c: cancel the running request" text))
     (should (string-match-p "r: refresh this section" text))
@@ -2585,6 +2585,26 @@ An entity code such as #59; or #quot; is a legal character reference, so its sem
   (should (equal (code-reader-diagram--mermaid-text "    Note over P: say #quot#59;hi#quot#59;\n")
                  "    Note over P: say #quot;hi#quot;\n")))
 
+(ert-deftest code-reader-test-diagram-mermaid-text-quotes-an-arrow-label-with-a-bracket-or-at-sign ()
+  "An unquoted arrow label with a bracket or an @ is written in quotes, so Mermaid can read it.
+A plain label and a label already in quotes are kept, and so is a comment."
+  (should (equal (code-reader-diagram--mermaid-text
+                  (concat "    L e13@-->|14. [13] Submit through| C\n"
+                          "    S -->|13. Submit with the return URL| C\n"
+                          "    C -->|\"15. Already quoted [x]\"| R\n"
+                          "%% jump {\"label\":\"|[x]|\"}\n"))
+                 (concat "    L e13@-->|\"14. [13] Submit through\"| C\n"
+                         "    S -->|13. Submit with the return URL| C\n"
+                         "    C -->|\"15. Already quoted [x]\"| R\n"
+                         "%% jump {\"label\":\"|[x]|\"}\n"))))
+
+(ert-deftest code-reader-test-diagram-mermaid-text-quotes-a-label-and-escapes-its-quotes-and-semicolons ()
+  "A label in quotes keeps the straight quotes as #quot; and its semicolon as #59;."
+  (should (equal (code-reader-diagram--mermaid-text "    A -->|say \"hi\" [x]; now| B\n")
+                 "    A -->|\"say #quot;hi#quot; [x]#59; now\"| B\n"))
+  (should (equal (code-reader-diagram--mermaid-text "    D -->|\"1. Starts (button \"Save\")\"| E\n")
+                 "    D -->|\"1. Starts (button #quot;Save#quot;)\"| E\n")))
+
 (ert-deftest code-reader-test-diagram-render-escapes-semicolons-before-drawing ()
   "A diagram saved with a semicolon in a label is drawn from a copy with the semicolon escaped.
 The saved file keeps its text."
@@ -2720,6 +2740,60 @@ The saved file keeps its text."
       (delete-other-windows)
       (delete-directory dir t))))
 
+(ert-deftest code-reader-test-mouse-click-on-a-diagram-line-shows-the-diagram ()
+  "A click on a line with a diagram link shows the diagram, as v does.
+A click on any other line still jumps to the source."
+  (code-reader-test--with-panes 200
+      (code-reader-test--replace-explanation
+       code-reader-test--window-sections "w-s1"
+       "Intro explained.\n  Diagram: [[file:checkout-url.mmd][Sequence of checkoutUrl]]\n")
+    (code-reader-ui-render view nil nil t)
+    (let ((shown nil)
+          (jumped nil))
+      (cl-letf (((symbol-function 'code-reader-diagram-show-at-point)
+                 (lambda ()
+                   (setq shown (buffer-substring-no-properties
+                                (line-beginning-position) (line-end-position)))))
+                ((symbol-function 'code-reader-sync-jump-at-point)
+                 (lambda () (setq jumped t))))
+        (with-current-buffer (code-reader-view-explanation-buffer view)
+          (code-reader-sync-mouse-jump
+           (list 'mouse-1 (list exp-win (code-reader-test--text-pos "  Diagram:") '(0 . 0) 0))))
+        (should (string-match-p "Diagram: \\[\\[file:checkout-url\\.mmd\\]" shown))
+        (should-not jumped)
+        (setq shown nil)
+        (with-current-buffer (code-reader-view-explanation-buffer view)
+          (code-reader-sync-mouse-jump
+           (list 'mouse-1 (list exp-win (code-reader-test--text-pos "Intro explained.") '(0 . 0) 0))))
+        (should-not shown)
+        (should jumped)))))
+
+(ert-deftest code-reader-test-clicking-the-text-of-a-diagram-link-shows-the-diagram ()
+  "A click on the text of a diagram link shows the diagram, not Org's file opener.
+Org would open the file from the explanation's default folder, which is not where
+the diagram is, so the link text is not a file link here."
+  (code-reader-test--with-panes 200
+      (code-reader-test--replace-explanation
+       code-reader-test--window-sections "w-s1"
+       "Intro explained.\n  Diagram: [[file:checkout-url.mmd][Sequence of checkoutUrl]]\n")
+    (code-reader-ui-render view nil nil t)
+    (let ((shown 0))
+      (cl-letf (((symbol-function 'code-reader-diagram-show-at-point)
+                 (lambda () (setq shown (1+ shown)))))
+        (with-current-buffer (code-reader-view-explanation-buffer view)
+          (goto-char (code-reader-test--text-pos "Sequence of checkoutUrl"))
+          (org-open-at-point))
+        (should (= shown 1))
+        (with-current-buffer (code-reader-view-explanation-buffer view)
+          (org-open-at-mouse
+           (list 'mouse-2 (list exp-win (code-reader-test--text-pos "Sequence of checkoutUrl")
+                                '(0 . 0) 0))))
+        (should (= shown 2))
+        (with-current-buffer (code-reader-view-explanation-buffer view)
+          (goto-char (code-reader-test--text-pos "Intro explained."))
+          (should-not (code-reader-diagram--open-link-at-point)))
+        (should (= shown 2))))))
+
 (defconst code-reader-test--export-source
   "flowchart TD\n A[\"Application server\"] --> D[\"[5] POST pay-runs\"]\n%% jump {\"element\":\"D\",\"file\":\"config/egress-stub/presets/crezco/default.json\",\"line\":54,\"number\":5}\n"
   "A flowchart with one code link, as the engine writes it.")
@@ -2750,6 +2824,28 @@ The saved file keeps its text."
                     "%% jump {\"element\":\"P\",\"file\":\"cmd/proxy.go\",\"line\":3,\"number\":1}\n"))
           (should-not (string-match-p "^click " (code-reader-diagram--github-markdown
                                                  source "EH-POC" "agent-sandbox" "3499"))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-export-github-finds-a-flowchart-after-its-directive ()
+  "A flowchart is still a flowchart when a directive or comment line comes before its type.
+The engine writes a %%{init} line for the ELK layout above the flowchart line."
+  (should (code-reader-diagram--github-flowchart-p
+           "%%{init: {\"flowchart\": {\"defaultRenderer\": \"elk\"}}}%%\nflowchart LR\n A-->B\n"))
+  (should (code-reader-diagram--github-flowchart-p "%% a note\n\ngraph TD\n A-->B\n"))
+  (should (code-reader-diagram--github-flowchart-p "flowchart TD\n A-->B\n"))
+  (should-not (code-reader-diagram--github-flowchart-p
+               "%%{init: {}}%%\nsequenceDiagram\n  Alice->>Bob: flowchart\n"))
+  (should-not (code-reader-diagram--github-flowchart-p "sequenceDiagram\n  P->>P: graph\n"))
+  (let* ((dir (make-temp-file "cr-export" t))
+         (source (expand-file-name "d.mmd" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file source
+            (insert "%%{init: {\"flowchart\": {\"defaultRenderer\": \"elk\"}}}%%\n"
+                    code-reader-test--export-source))
+          (should (string-match-p "^click D href \"https://github.com/EH-POC/agent-sandbox/pull/3499/changes#diff-"
+                                  (code-reader-diagram--github-markdown
+                                   source "EH-POC" "agent-sandbox" "3499"))))
       (delete-directory dir t))))
 
 (ert-deftest code-reader-test-diagram-export-github-reads-the-commit-and-the-repository ()
@@ -3224,9 +3320,9 @@ Return (EXPLANATION VIEW WINDOW DIAGRAM-BUFFER)."
                   (should (= (window-start strip) (with-current-buffer (window-buffer strip) (point-min))))
                   (let ((keys (with-current-buffer (window-buffer strip) (buffer-string))))
                     (should (string-match-p "q: quit the diagram" keys))
-                    (should (string-match-p "\\+: zoom in" keys))
-                    (should (string-match-p "-: zoom out" keys))
-                    (should (string-match-p "h j k l: move the picture" keys)))
+                    (should (string-match-p "\\+ / wheel up: zoom in" keys))
+                    (should (string-match-p "- / wheel down: zoom out" keys))
+                    (should (string-match-p "h j k l / drag: move the picture" keys)))
                   (with-selected-window window
                     (code-reader-diagram-back))
                   (should-not (window-live-p strip))
@@ -3347,6 +3443,47 @@ The focus stays on the picture."
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
 
+(ert-deftest code-reader-test-diagram-drag-in-a-split-puts-the-explanation-at-the-last-answer ()
+  "In a split, dragging the picture puts the explanation's point at the last answer about it.
+The focus stays on the picture, as it does for zoom and pan."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram)
+                       (code-reader-test--diagram-on-screen picture "/nonexistent/flow.mmd")))
+            (unwind-protect
+                (progn
+                  (with-current-buffer explanation
+                    (org-mode)
+                    (insert code-reader-test--answers-org)
+                    (goto-char (point-min)))
+                  (with-selected-window window
+                    (code-reader-diagram-toggle-split))
+                  (let ((picture-window (code-reader-diagram--window view))
+                        (answer (with-current-buffer explanation
+                                  (save-excursion (goto-char (point-min))
+                                                  (search-forward "The caller answers.")
+                                                  (line-beginning-position)))))
+                    (should picture-window)
+                    (with-selected-window picture-window
+                      ;; A picture larger than the pane, so that the drag has a view to move.
+                      (with-current-buffer diagram
+                        (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                        (code-reader-diagram--zoom-by 1.0))
+                      (with-current-buffer explanation (goto-char (point-min)))
+                      (let ((start (list picture-window 1 (cons 50 5) 0 nil 1
+                                         (cons 0 0) (cons 0 0) (cons 50 5) (cons 100 50)))
+                            (end (list picture-window 1 (cons 40 5) 0 nil 1
+                                       (cons 0 0) (cons 0 0) (cons 40 5) (cons 100 50))))
+                        (code-reader-diagram-drag-start (list 'down-mouse-1 start))
+                        (code-reader-diagram-drag (list 'drag-mouse-1 start end)))
+                      (should (eq (selected-window) picture-window))
+                      (should (= (with-current-buffer explanation (point)) answer)))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-diagram-moves-in-the-full-view-leave-the-explanation-alone ()
   "In the full diagram view the explanation is not on screen, so a picture move does not move it."
   (let* ((dir (make-temp-file "cr-diagram" t))
@@ -3397,6 +3534,110 @@ The focus stays on the picture."
                         (code-reader-diagram-pan-up))
                       (should (equal (reverse vscrolls)
                                      (list code-reader-diagram-pan-pixels 0 0))))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-scroll-arithmetic-keeps-the-view-on-the-picture ()
+  "A zoom keeps the point under the pointer, a drag moves the view the other way, and the view stops at the edges."
+  ;; Zooming from 1000 to 2000 wide enlarges the point 150 across by 150: the view moves 150 right.
+  (let ((view (code-reader-diagram--anchored-scroll 50 0 '(150 . 50) '(1000 . 500) '(2000 . 1000))))
+    (should (= (car view) 200))
+    (should (= (cdr view) 50)))
+  ;; Dragging left and up moves the picture left and up, so the view moves right and down.
+  (should (equal (code-reader-diagram--dragged-scroll '(0 . 100) '(50 . 50) '(40 . 40))
+                 '(10 . 110)))
+  (delete-other-windows)
+  (let ((window (selected-window)))
+    ;; A picture that fits the window does not move.
+    (should (equal (code-reader-diagram--clamp-scroll '(10 . 10) window 500 500) '(0 . 0)))
+    ;; Negative offsets stop at the top left, and large ones at the bottom right.
+    (should (equal (code-reader-diagram--clamp-scroll '(4000 . 3000) window -20 -5) '(0 . 0)))
+    (should (= (cdr (code-reader-diagram--clamp-scroll '(4000 . 3000) window 0 100000))
+               (- 3000 (window-body-height window t))))))
+
+(ert-deftest code-reader-test-diagram-wheel-zooms-and-a-drag-moves-the-picture ()
+  "The wheel zooms the picture under the pointer, and a press-and-drag moves its view."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  ;; A picture much larger than the pane, so that it can be zoomed and moved.
+                  (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                  (code-reader-diagram--zoom-by 1.0)
+                  (let ((at (lambda (type x offset)
+                              ;; A wheel or mouse event at X in the window, over the picture at OFFSET.
+                              (list type (list window 1 (cons x 5) 0 nil 1
+                                               (cons 0 0) (cons 0 0) (cons offset 5) (cons 100 50))))))
+                    (code-reader-diagram-wheel-zoom-in (funcall at 'wheel-up 20 0))
+                    (should (= code-reader-diagram--zoom code-reader-diagram-wheel-zoom-step))
+                    ;; The point at the pointer's offset 0 is the top left, so the view stays there.
+                    (should (= (window-hscroll window) 0))
+                    (code-reader-diagram-wheel-zoom-in (funcall at 'wheel-up 20 40))
+                    (should (> (window-hscroll window) 0))
+                    (code-reader-diagram-wheel-zoom-out (funcall at 'wheel-down 20 40))
+                    (code-reader-diagram-wheel-zoom-out (funcall at 'wheel-down 20 0))
+                    (should (< (abs (- code-reader-diagram--zoom 1.0)) 0.0001))
+                    ;; A drag to the left moves the picture left, so the view moves right.
+                    (code-reader-diagram--zoom-by 2.0)
+                    (set-window-hscroll window 0)
+                    (let ((start (list window 1 (cons 50 5) 0 nil 1 (cons 0 0) (cons 0 0) (cons 50 5) (cons 100 50)))
+                          (end (list window 1 (cons 40 5) 0 nil 1 (cons 0 0) (cons 0 0) (cons 40 5) (cons 100 50))))
+                      (code-reader-diagram-drag-start (list 'down-mouse-1 start))
+                      (code-reader-diagram-drag (list 'drag-mouse-1 start end))
+                      (should (= (window-hscroll window) 10)))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-view-stays-inside-the-picture-when-it-is-drawn-again ()
+  "A picture drawn again for a narrower pane keeps its view inside the picture."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                  (code-reader-diagram--zoom-by 2.0)
+                  ;; Scrolled far right in the full-width pane, where that is allowed.
+                  (set-window-hscroll window 60)
+                  (let ((other (split-window-right)))
+                    (set-window-buffer other explanation)
+                    (code-reader-diagram--redraw diagram window)
+                    (should (<= (window-hscroll window)
+                                (max 0 (- (car code-reader-diagram--size)
+                                          (window-body-width window t)))))
+                    (delete-window other)))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-is-drawn-again-when-its-pane-changes-size ()
+  "A pane that changes size draws its picture again, for the new width."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                  (code-reader-diagram--zoom-by 2.0)
+                  (set-window-hscroll window 60)
+                  (let ((other (split-window-right)))
+                    (set-window-buffer other explanation)
+                    (code-reader-diagram--refit (selected-frame))
+                    (should (= (car code-reader-diagram--size)
+                               (round (* 2.0 (window-body-width window t)))))
+                    (should (<= (window-hscroll window)
+                                (max 0 (- (car code-reader-diagram--size)
+                                          (window-body-width window t)))))
+                    (delete-window other)))
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
 
