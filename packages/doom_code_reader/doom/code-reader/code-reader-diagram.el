@@ -821,7 +821,9 @@ A press with no drag is still a click, which opens the code behind the part."
                        (window-vscroll window t)))))))
 
 (defun code-reader-diagram-drag (event)
-  "Move the picture with the pointer, while mouse-1 is dragged over it."
+  "Move the picture with the pointer, while mouse-1 is dragged over it.
+In a split the explanation goes to the last answer about the picture, as it does
+for zoom and pan."
   (interactive "e")
   (code-reader-diagram--on-event
    event
@@ -831,7 +833,8 @@ A press with no drag is still a click, which opens the code behind the part."
         (when (eq start-window window)
           (let ((target (code-reader-diagram--dragged-scroll
                          scroll start (posn-x-y (event-end event)))))
-            (code-reader-diagram--scroll-to window (car target) (cdr target)))))))))
+            (code-reader-diagram--scroll-to window (car target) (cdr target))
+            (code-reader-diagram--show-last-answer))))))))
 
 ;;; Code links: the jump lines in the Mermaid file
 
@@ -1759,8 +1762,10 @@ Return the number as a string."
 
 (defun code-reader-diagram--github-flowchart-p (text)
   "Return non-nil when the Mermaid TEXT is a flowchart.
-Only a flowchart takes the click links that GitHub draws here."
-  (string-match-p "\\`[ \t\n]*\\(flowchart\\|graph\\)\\_>" text))
+Only a flowchart takes the click links that GitHub draws here.  Blank, comment
+and directive lines may come before the diagram type, as the %%{init} line that
+sets the ELK layout does."
+  (string-match-p "\\`\\(?:[ \t]*\\(?:%%.*\\)?\n\\)*[ \t]*\\(?:flowchart\\|graph\\)\\_>" text))
 
 (defun code-reader-diagram--github-clicks (links owner repo number)
   "Return one Mermaid click line for each element of LINKS.

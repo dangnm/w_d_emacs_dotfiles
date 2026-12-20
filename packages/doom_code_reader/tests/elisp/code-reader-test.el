@@ -2806,6 +2806,28 @@ the diagram is, so the link text is not a file link here."
                                                  source "EH-POC" "agent-sandbox" "3499"))))
       (delete-directory dir t))))
 
+(ert-deftest code-reader-test-diagram-export-github-finds-a-flowchart-after-its-directive ()
+  "A flowchart is still a flowchart when a directive or comment line comes before its type.
+The engine writes a %%{init} line for the ELK layout above the flowchart line."
+  (should (code-reader-diagram--github-flowchart-p
+           "%%{init: {\"flowchart\": {\"defaultRenderer\": \"elk\"}}}%%\nflowchart LR\n A-->B\n"))
+  (should (code-reader-diagram--github-flowchart-p "%% a note\n\ngraph TD\n A-->B\n"))
+  (should (code-reader-diagram--github-flowchart-p "flowchart TD\n A-->B\n"))
+  (should-not (code-reader-diagram--github-flowchart-p
+               "%%{init: {}}%%\nsequenceDiagram\n  Alice->>Bob: flowchart\n"))
+  (should-not (code-reader-diagram--github-flowchart-p "sequenceDiagram\n  P->>P: graph\n"))
+  (let* ((dir (make-temp-file "cr-export" t))
+         (source (expand-file-name "d.mmd" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file source
+            (insert "%%{init: {\"flowchart\": {\"defaultRenderer\": \"elk\"}}}%%\n"
+                    code-reader-test--export-source))
+          (should (string-match-p "^click D href \"https://github.com/EH-POC/agent-sandbox/pull/3499/changes#diff-"
+                                  (code-reader-diagram--github-markdown
+                                   source "EH-POC" "agent-sandbox" "3499"))))
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-diagram-export-github-reads-the-commit-and-the-repository ()
   "The commit comes from the folder of a Changed files diagram; the repository from an SSH or HTTPS origin."
   (should (equal (code-reader-diagram--commit-in-path
@@ -3396,6 +3418,47 @@ The focus stays on the picture."
                       (should (= (with-current-buffer explanation (point)) answer))
                       (with-current-buffer explanation (goto-char (point-min)))
                       (code-reader-diagram-pan-right)
+                      (should (eq (selected-window) picture-window))
+                      (should (= (with-current-buffer explanation (point)) answer)))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-drag-in-a-split-puts-the-explanation-at-the-last-answer ()
+  "In a split, dragging the picture puts the explanation's point at the last answer about it.
+The focus stays on the picture, as it does for zoom and pan."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram)
+                       (code-reader-test--diagram-on-screen picture "/nonexistent/flow.mmd")))
+            (unwind-protect
+                (progn
+                  (with-current-buffer explanation
+                    (org-mode)
+                    (insert code-reader-test--answers-org)
+                    (goto-char (point-min)))
+                  (with-selected-window window
+                    (code-reader-diagram-toggle-split))
+                  (let ((picture-window (code-reader-diagram--window view))
+                        (answer (with-current-buffer explanation
+                                  (save-excursion (goto-char (point-min))
+                                                  (search-forward "The caller answers.")
+                                                  (line-beginning-position)))))
+                    (should picture-window)
+                    (with-selected-window picture-window
+                      ;; A picture larger than the pane, so that the drag has a view to move.
+                      (with-current-buffer diagram
+                        (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                        (code-reader-diagram--zoom-by 1.0))
+                      (with-current-buffer explanation (goto-char (point-min)))
+                      (let ((start (list picture-window 1 (cons 50 5) 0 nil 1
+                                         (cons 0 0) (cons 0 0) (cons 50 5) (cons 100 50)))
+                            (end (list picture-window 1 (cons 40 5) 0 nil 1
+                                       (cons 0 0) (cons 0 0) (cons 40 5) (cons 100 50))))
+                        (code-reader-diagram-drag-start (list 'down-mouse-1 start))
+                        (code-reader-diagram-drag (list 'drag-mouse-1 start end)))
                       (should (eq (selected-window) picture-window))
                       (should (= (with-current-buffer explanation (point)) answer)))))
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
