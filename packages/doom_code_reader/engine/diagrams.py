@@ -40,6 +40,10 @@ MAX_LINK_FILE_CHARS = 512
 MAX_LINK_SYMBOL_CHARS = 80
 MAX_LINK_NUMBER = 99
 JUMP_PREFIX = "%% jump "
+# The first line of a flowchart file. Mermaid's default layout draws each arrow label where it falls, so two
+# labels can lie on top of each other, and the ELK layout keeps them apart. The engine writes this line and
+# the model never does, so it is taken off again when a file is read back (see read_jump_links).
+RENDERER_LINE = '%%{init: {"flowchart": {"defaultRenderer": "elk"}}}%%'
 
 # The first word of a Mermaid diagram (its type). A diagram that starts with any other
 # word is rejected before it is stored, so a stray sentence never becomes a file.
@@ -98,8 +102,8 @@ class Diagram:
 
     @property
     def file_text(self) -> str:
-        """The text of the .mmd file: the Mermaid source, then one jump comment per link."""
-        return with_jump_comments(escape_statement_ends(self.mermaid), self.links)
+        """The text of the .mmd file: a flowchart's renderer line, the Mermaid source, then a jump comment per link."""
+        return with_jump_comments(with_renderer(escape_statement_ends(self.mermaid)), self.links)
 
 
 def diagram_slug(raw: object) -> str:
@@ -262,6 +266,26 @@ def escape_statement_ends(mermaid: str) -> str:
             repaired = _ESCAPED_ENTITY.sub(r"\1;", line)
             lines.append(_ENTITY_OR_SEMICOLON.sub(lambda m: m.group(1) or "#59;", repaired))
     return "\n".join(lines)
+
+
+def _is_flowchart(source: str) -> bool:
+    """Return True when SOURCE is a flowchart or a graph, which Mermaid lays out as a flowchart."""
+    for line in source.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("%%"):
+            return stripped.split()[0] in ("flowchart", "graph")
+    return False
+
+
+def with_renderer(mermaid: str) -> str:
+    """Return MERMAID with :data:`RENDERER_LINE` before it, when it is a flowchart that names no renderer.
+
+    A sequence diagram is returned as it is, as ELK lays out only flowcharts. A flowchart that names its
+    own renderer keeps it.
+    """
+    if not _is_flowchart(mermaid) or "defaultRenderer" in mermaid:
+        return mermaid
+    return RENDERER_LINE + "\n" + mermaid
 
 
 def with_jump_comments(mermaid: str, links: tuple[Link, ...] | list[Link]) -> str:
@@ -579,10 +603,13 @@ def read_jump_links(text: str) -> tuple[str, tuple[Link, ...]]:
     """Split a diagram file into its Mermaid source and the code links its ``%% jump`` lines hold.
 
     A jump line that does not read as a link is skipped, as the diagram is still drawn without it.
+    The renderer line that the engine writes is left out too, as the model never wrote it.
     """
     source_lines: list[str] = []
     links: list[Link] = []
     for line in text.split("\n"):
+        if line == RENDERER_LINE:
+            continue
         if not line.startswith(JUMP_PREFIX):
             source_lines.append(line)
             continue
