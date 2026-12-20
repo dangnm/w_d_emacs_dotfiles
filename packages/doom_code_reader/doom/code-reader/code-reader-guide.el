@@ -30,7 +30,7 @@
 (defconst code-reader-guide-rows
   '((("RET / click" . "jump to the source") . ("g" . "refresh the explanation"))
     (("a" . "ask about the highlighted line or section") . ("r" . "refresh this section"))
-    (("v" . "show the diagram on this line") . ("c" . "cancel the running request"))
+    (("v / click" . "show the diagram on this line") . ("c" . "cancel the running request"))
     (("C-w h" . "go back to the source") . ("t / q" . "toggle the pane / close the reader"))
     (("C-w j" . "go to the question box") . ("p" . "copy the cache file path"))
     (("d" . "delete the question or answer at point") . ("D" . "explain the whole file in detail"))

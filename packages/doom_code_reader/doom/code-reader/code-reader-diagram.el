@@ -8,7 +8,9 @@
 ;;   Diagram: [[file:checkout-url.mmd][Sequence diagram of checkoutUrl]]
 ;;
 ;; v on that line renders the file and shows the
-;; picture in the explanation pane, with a key table under it.  + and - zoom, and
+;; picture in the explanation pane, with a key table under it.  A click on the
+;; link's text does the same: Org would open the file from the wrong folder, so
+;; the link is handed to this module instead.  + and - zoom, and
 ;; h, j, k and l move the picture when it is larger than the pane.  q goes back to
 ;; the explanation.  The explanation buffer is not rebuilt, so its folds and cursor
 ;; stay.  e opens the Mermaid source, for example after a render error.  m splits the
@@ -100,6 +102,10 @@ It has no folder part, so it stays in the explanation's folder.")
 (defconst code-reader-diagram-zoom-step 1.25
   "Each + or - multiplies the zoom by this factor.")
 
+(defconst code-reader-diagram-wheel-zoom-step 1.1
+  "Each turn of the mouse wheel over the picture multiplies the zoom by this factor.
+A smaller step than + and - keeps a trackpad's many small turns from zooming too far.")
+
 (defconst code-reader-diagram-zoom-min 0.2
   "The smallest zoom: a fifth of the size that fits the pane.")
 
@@ -116,8 +122,8 @@ It has no folder part, so it stays in the explanation's folder.")
   "How far, in pixels, a click may be from a diagram element and still hit it.")
 
 (defconst code-reader-diagram-guide-rows
-  '((("q" . "quit the diagram") . ("+" . "zoom in"))
-    (("-" . "zoom out") . ("h j k l" . "move the picture"))
+  '((("q" . "quit the diagram") . ("+ / wheel up" . "zoom in"))
+    (("- / wheel down" . "zoom out") . ("h j k l / drag" . "move the picture"))
     (("click" . "open the code behind it") . ("e" . "open the Mermaid source"))
     (("0-9" . "type the number of a part") . ("RET" . "open the code of that number"))
     (("c" . "ask to change the diagram") . ("a" . "ask about the diagram"))
@@ -589,16 +595,26 @@ not rendered."
                     ""
                   (format "    go to link %s_" code-reader-diagram--typed)))))
 
-(defun code-reader-diagram--zoom-by (factor)
-  "Multiply the zoom of this diagram by FACTOR, within the zoom limits."
+(defun code-reader-diagram--zoom-by (factor &optional anchor)
+  "Multiply the zoom of this diagram by FACTOR, within the zoom limits.
+ANCHOR, when given, is the point of the picture under the pointer, as (X . Y) in
+pixels at the current zoom.  That point stays under the pointer.  Without an
+ANCHOR the view goes back to the top left."
   (unless code-reader-diagram--picture
     (user-error "Code Reader: there is no picture to zoom"))
-  (let ((window (or (get-buffer-window (current-buffer)) (selected-window))))
+  (let* ((window (or (get-buffer-window (current-buffer)) (selected-window)))
+         (old-size code-reader-diagram--size)
+         (old-hscroll (* (window-hscroll window) (frame-char-width (window-frame window))))
+         (old-vscroll (window-vscroll window t)))
     (setq code-reader-diagram--zoom
           (min code-reader-diagram-zoom-max
                (max code-reader-diagram-zoom-min (* code-reader-diagram--zoom factor))))
     (code-reader-diagram--redraw (current-buffer) window)
-    (code-reader-diagram--reset-scroll window)
+    (if (and anchor old-size code-reader-diagram--size)
+        (let ((view (code-reader-diagram--anchored-scroll
+                     old-hscroll old-vscroll anchor old-size code-reader-diagram--size)))
+          (code-reader-diagram--scroll-to window (car view) (cdr view)))
+      (code-reader-diagram--reset-scroll window))
     (code-reader-diagram--update-header)
     (code-reader-diagram--sharpen)
     (code-reader-diagram--show-last-answer)))
@@ -696,6 +712,104 @@ The view stops at the picture's edges, and a picture that fits does not move."
   "Move the view of the picture down, so the bottom of the picture comes into view."
   (interactive)
   (code-reader-diagram--pan 0 code-reader-diagram-pan-pixels))
+
+;;; Mouse: the wheel zooms, and a drag moves the picture
+
+(defun code-reader-diagram--anchored-scroll (hpx vpx anchor old-size new-size)
+  "Return (HPX . VPX), the view that keeps a point of the picture under the pointer.
+HPX and VPX are the view's offsets in pixels before a zoom.  ANCHOR is (X . Y), the
+point under the pointer in pixels from the picture's top left, at the old zoom.
+OLD-SIZE and NEW-SIZE are the picture's (WIDTH . HEIGHT) before and after the zoom.
+The zoom enlarges the anchor by the same factor as the picture, so the view moves
+by the part of it that the zoom added."
+  (cons (+ hpx (* (car anchor) (- (/ (float (car new-size)) (car old-size)) 1)))
+        (+ vpx (* (cdr anchor) (- (/ (float (cdr new-size)) (cdr old-size)) 1)))))
+
+(defun code-reader-diagram--dragged-scroll (scroll start pointer)
+  "Return (HPX . VPX), the view after dragging the picture from START to POINTER.
+SCROLL is the view's (HPX . VPX) at START.  START and POINTER are (X . Y) in pixels.
+The picture follows the pointer, so the view moves the opposite way."
+  (cons (- (car scroll) (- (car pointer) (car start)))
+        (- (cdr scroll) (- (cdr pointer) (cdr start)))))
+
+(defun code-reader-diagram--clamp-scroll (size window hpx vpx)
+  "Return (COLUMNS . PIXELS), the view of a picture of SIZE in WINDOW.
+HPX and VPX are how far right and how far down the view should start, in pixels.
+The view stops at the picture's edges, and a picture that fits does not move."
+  (let ((char (frame-char-width (window-frame window))))
+    (cons (min (ceiling (max 0 (- (car size) (window-body-width window t))) char)
+               (max 0 (round (/ hpx (float char)))))
+          (min (max 0 (- (cdr size) (window-body-height window t)))
+               (max 0 (round vpx))))))
+
+(defun code-reader-diagram--scroll-to (window hpx vpx)
+  "Show WINDOW's picture from HPX pixels across and VPX pixels down, within its edges."
+  (let ((size code-reader-diagram--size))
+    (when (and size (eq (window-buffer window) (current-buffer)))
+      (let ((target (code-reader-diagram--clamp-scroll size window hpx vpx)))
+        (set-window-hscroll window (car target))
+        (set-window-vscroll window (cdr target) t)))))
+
+(defun code-reader-diagram--on-event (event function)
+  "Call FUNCTION with the window of EVENT, in that window's buffer, if it is a picture.
+The pointer may be over a pane that is not selected, so the buffer comes from the
+event and not from the selection.  Nothing happens for any other buffer."
+  (let ((window (posn-window (event-start event))))
+    (when (and (window-live-p window)
+               (with-current-buffer (window-buffer window)
+                 (derived-mode-p 'code-reader-diagram-mode)))
+      (with-current-buffer (window-buffer window)
+        (funcall function window)))))
+
+(defun code-reader-diagram--wheel-zoom (event factor)
+  "Zoom the picture under EVENT by FACTOR, keeping the point under the pointer."
+  (code-reader-diagram--on-event
+   event
+   (lambda (_window)
+     (when code-reader-diagram--picture
+       (let* ((position (event-start event))
+              (anchor (and (posn-image position) (posn-object-x-y position))))
+         (code-reader-diagram--zoom-by factor anchor))))))
+
+(defun code-reader-diagram-wheel-zoom-in (event)
+  "Zoom the picture in for a turn of the mouse wheel up."
+  (interactive "e")
+  (code-reader-diagram--wheel-zoom event code-reader-diagram-wheel-zoom-step))
+
+(defun code-reader-diagram-wheel-zoom-out (event)
+  "Zoom the picture out for a turn of the mouse wheel down."
+  (interactive "e")
+  (code-reader-diagram--wheel-zoom event (/ 1.0 code-reader-diagram-wheel-zoom-step)))
+
+(defvar-local code-reader-diagram--drag nil
+  "Where a press on the picture began, as (WINDOW (X . Y) (HPX . VPX)), or nil.
+A drag from there moves the view; see `code-reader-diagram-drag'.")
+
+(defun code-reader-diagram-drag-start (event)
+  "Remember where a press on the picture began, so that a drag can move the picture.
+A press with no drag is still a click, which opens the code behind the part."
+  (interactive "e")
+  (code-reader-diagram--on-event
+   event
+   (lambda (window)
+     (setq code-reader-diagram--drag
+           (list window
+                 (posn-x-y (event-start event))
+                 (cons (* (window-hscroll window) (frame-char-width (window-frame window)))
+                       (window-vscroll window t)))))))
+
+(defun code-reader-diagram-drag (event)
+  "Move the picture with the pointer, while mouse-1 is dragged over it."
+  (interactive "e")
+  (code-reader-diagram--on-event
+   event
+   (lambda (window)
+     (pcase code-reader-diagram--drag
+       (`(,start-window ,start ,scroll)
+        (when (eq start-window window)
+          (let ((target (code-reader-diagram--dragged-scroll
+                         scroll start (posn-x-y (event-end event)))))
+            (code-reader-diagram--scroll-to window (car target) (cdr target)))))))))
 
 ;;; Code links: the jump lines in the Mermaid file
 
@@ -1698,9 +1812,11 @@ The text goes to the kill ring and the clipboard."
 
 (define-derived-mode code-reader-diagram-mode special-mode "Code-Reader-Diagram"
   "Major mode for a Mermaid diagram shown in the explanation pane.
-Click a part of the picture to open its code.  + and - zoom the picture, h, j,
-k and l move it, q goes back to the explanation, e opens the Mermaid source, and
-m splits the pane with the explanation above the picture."
+Click a part of the picture to open its code.  + and - zoom the picture, and so
+does the mouse wheel, keeping the point under the pointer.  h, j, k and l move
+the picture, and so does a drag with mouse-1.  q goes back to the explanation,
+e opens the Mermaid source, and m splits the pane with the explanation above the
+picture."
   (setq-local truncate-lines t)
   (setq-local cursor-type nil))
 
@@ -1713,6 +1829,12 @@ m splits the pane with the explanation above the picture."
 (define-key code-reader-diagram-mode-map "k" #'code-reader-diagram-pan-up)
 (define-key code-reader-diagram-mode-map "l" #'code-reader-diagram-pan-right)
 (define-key code-reader-diagram-mode-map [mouse-1] #'code-reader-diagram-click)
+(define-key code-reader-diagram-mode-map [down-mouse-1] #'code-reader-diagram-drag-start)
+(define-key code-reader-diagram-mode-map [drag-mouse-1] #'code-reader-diagram-drag)
+(define-key code-reader-diagram-mode-map [wheel-up] #'code-reader-diagram-wheel-zoom-in)
+(define-key code-reader-diagram-mode-map [wheel-down] #'code-reader-diagram-wheel-zoom-out)
+(define-key code-reader-diagram-mode-map [mouse-4] #'code-reader-diagram-wheel-zoom-in)
+(define-key code-reader-diagram-mode-map [mouse-5] #'code-reader-diagram-wheel-zoom-out)
 (dolist (digit '("0" "1" "2" "3" "4" "5" "6" "7" "8" "9"))
   (define-key code-reader-diagram-mode-map digit #'code-reader-diagram-type-digit))
 (define-key code-reader-diagram-mode-map (kbd "RET") #'code-reader-diagram-open-typed)
@@ -1731,6 +1853,21 @@ m splits the pane with the explanation above the picture."
 (define-key code-reader-explanation-mode-map "m" #'code-reader-diagram-toggle-split)
 (define-key code-reader-explanation-mode-map "o" #'code-reader-export-cache)
 (define-key code-reader-explanation-mode-map "i" #'code-reader-import-cache)
+
+(defun code-reader-diagram--open-link-at-point ()
+  "Show the diagram that the link at point holds, and return t; else return nil.
+This is in `org-open-at-point-functions' in the explanation pane.  Org would
+open the link as a file from its own default folder, where the diagram is not,
+so a click on the link text shows the picture, as v does on the line."
+  (when (code-reader-diagram-link-on-line)
+    (code-reader-diagram-show-at-point)
+    t))
+
+(defun code-reader-diagram--enable-link-at-point ()
+  "Make a diagram link in this explanation pane open its picture."
+  (add-hook 'org-open-at-point-functions #'code-reader-diagram--open-link-at-point nil t))
+
+(add-hook 'code-reader-explanation-mode-hook #'code-reader-diagram--enable-link-at-point)
 
 (with-eval-after-load 'evil
   (when (fboundp 'evil-set-initial-state)
@@ -1751,7 +1888,13 @@ m splits the pane with the explanation above the picture."
       "j" #'code-reader-diagram-pan-down
       "k" #'code-reader-diagram-pan-up
       "l" #'code-reader-diagram-pan-right
-      [mouse-1] #'code-reader-diagram-click)
+      [mouse-1] #'code-reader-diagram-click
+      [down-mouse-1] #'code-reader-diagram-drag-start
+      [drag-mouse-1] #'code-reader-diagram-drag
+      [wheel-up] #'code-reader-diagram-wheel-zoom-in
+      [wheel-down] #'code-reader-diagram-wheel-zoom-out
+      [mouse-4] #'code-reader-diagram-wheel-zoom-in
+      [mouse-5] #'code-reader-diagram-wheel-zoom-out)
     (dolist (digit '("0" "1" "2" "3" "4" "5" "6" "7" "8" "9"))
       (evil-define-key* 'motion code-reader-diagram-mode-map digit #'code-reader-diagram-type-digit))
     (evil-define-key* 'motion code-reader-diagram-mode-map

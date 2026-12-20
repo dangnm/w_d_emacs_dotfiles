@@ -17,7 +17,8 @@
 ;;      section, that section is placed at the top of the explanation pane, even
 ;;      if it is already on screen.  A scroll that the cursor caused is left to C.
 ;;   D. Explanation RET or mouse-1: the source point moves to the section, the
-;;      source pane recentres, and the source range is highlighted.
+;;      source pane recentres, and the source range is highlighted.  A mouse-1
+;;      on a line with a diagram link shows the diagram instead, as v does.
 ;;   E. Explanation point moved onto a detail line: after idle, that line is
 ;;      highlighted in the explanation, and the one source line it explains is
 ;;      marked and shown in the middle of the source pane.
@@ -515,11 +516,17 @@ Changed files list, show that file in the source pane."
         (code-reader-sync-jump view id (and entry (plist-get entry :line)))))
      (t (message "Code Reader: point is not on a section")))))
 
+(declare-function code-reader-diagram-link-on-line "code-reader-diagram" ())
+(declare-function code-reader-diagram-show-at-point "code-reader-diagram" ())
+
 (defun code-reader-sync-mouse-jump (event)
-  "Mouse-1 handler: move point to the click, then jump to its section."
+  "Mouse-1 handler: move point to the click, then jump to its section.
+On a line that holds a diagram link, show the diagram instead, as v does."
   (interactive "e")
   (mouse-set-point event)
-  (code-reader-sync-jump-at-point))
+  (if (code-reader-diagram-link-on-line)
+      (code-reader-diagram-show-at-point)
+    (code-reader-sync-jump-at-point)))
 
 (provide 'code-reader-sync)
 ;;; code-reader-sync.el ends here
