@@ -5214,6 +5214,31 @@ under their names, as they are when the list is worked out.  The paths stay fold
               (kill-buffer tracked))))
       (delete-directory dir t))))
 
+(ert-deftest code-reader-test-diff-toggle-refuses-a-buffer-that-is-behind-the-disk ()
+  "A buffer whose file changed on disk is refused, since its lines would not match the marks."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (let ((file (expand-file-name "a.txt" dir)))
+          (code-reader-test--git dir "init" "-q" "-b" "main")
+          (code-reader-test--commit-file dir "a.txt" "one\ntwo\nthree\n")
+          (code-reader-test--git dir "checkout" "-q" "-b" "feature")
+          (with-temp-file file (insert "one\nTWO\nthree\nfour\n"))
+          (let ((buffer (find-file-noselect file)))
+            (unwind-protect
+                (progn
+                  ;; Another checkout changes the file; the buffer keeps the text it had.
+                  (with-temp-file file (insert "zero\none\nTWO\nthree\nfour\n"))
+                  (set-file-times file (time-add (current-time) 2))
+                  (should-error (code-reader-diff-toggle buffer) :type 'user-error)
+                  (should-not (code-reader-test--diff-marks buffer))
+                  ;; Once the buffer is reverted to the disk, the marks are drawn.
+                  (with-current-buffer buffer (revert-buffer t t))
+                  (should (code-reader-diff-toggle buffer))
+                  (should (code-reader-test--diff-marks buffer)))
+              (kill-buffer buffer))))
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-diff-toggle-asks-for-the-base-when-there-is-no-main ()
   "With no origin, main or master, the toggle says which variable to set."
   (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
@@ -5300,12 +5325,14 @@ The explanation's own buffer gets no marks."
   (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
          (code-reader-diff-base nil)
          (windows (current-window-configuration))
-         (code (find-file-noselect (expand-file-name "a.txt" dir)))
+         (code nil)
          (view nil)
          (picture nil))
     (unwind-protect
         (progn
           (code-reader-test--changed-files dir '("a.txt"))
+          ;; Visit the file once it exists, so the buffer matches the disk.
+          (setq code (find-file-noselect (expand-file-name "a.txt" dir)))
           (setq view (code-reader-session-view-for code)
                 picture (code-reader-diagram--buffer view))
           (code-reader-ui-explanation-buffer view)
@@ -5351,6 +5378,82 @@ The picture's own file, which the explanation no longer shows, gets no marks."
       (when shown-view (code-reader-session-dispose shown-view))
       (when picture-view (code-reader-session-dispose picture-view))
       (when (buffer-live-p picture) (kill-buffer picture))
+      (dolist (buffer (list a b))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer)))
+      (delete-directory dir t))))
+
+(defun code-reader-test--typed-number-jump (picture number file line)
+  "Type NUMBER in PICTURE and press RET, with one link numbered NUMBER that opens FILE at LINE."
+  (with-current-buffer picture
+    (setq-local code-reader-diagram--links (list (list :number number :file file :line line)))
+    (setq-local code-reader-diagram--typed (number-to-string number))
+    (code-reader-diagram-open-typed)))
+
+(ert-deftest code-reader-test-diff-key-marks-the-file-last-opened-by-number ()
+  "With no explanation on screen, D marks the file that a typed number opened, not the picture's file."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-number-" t)))
+         (code-reader-diff-base nil)
+         (windows (current-window-configuration))
+         (a nil) (b nil) (picture-view nil) (picture nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--changed-files dir '("a.txt" "b.txt"))
+          (setq a (find-file-noselect (expand-file-name "a.txt" dir))
+                b (find-file-noselect (expand-file-name "b.txt" dir))
+                picture-view (code-reader-session-view-for a)
+                picture (code-reader-diagram--buffer picture-view))
+          (delete-other-windows)
+          (set-window-buffer (selected-window) a)
+          (let ((right (split-window-right)))
+            (set-window-buffer right picture)
+            (select-window right))
+          (code-reader-test--typed-number-jump picture 2 "b.txt" 2)
+          (should (get-buffer-window b))
+          (with-current-buffer picture (code-reader-diagram-toggle-diff))
+          (should (code-reader-test--diff-marks b))
+          (should-not (code-reader-test--diff-marks a)))
+      (set-window-configuration windows)
+      (when picture-view (code-reader-session-dispose picture-view))
+      (when (buffer-live-p picture) (kill-buffer picture))
+      (dolist (buffer (list a b))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer)))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diff-key-shows-the-marked-file-when-no-window-has-it ()
+  "D shows the file it marks when no window shows it, as a jump does."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-hidden-" t)))
+         (code-reader-diff-base nil)
+         (windows (current-window-configuration))
+         (scratch (generate-new-buffer "cr-diff-scratch"))
+         (a nil) (b nil) (picture-view nil) (picture nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--changed-files dir '("a.txt" "b.txt"))
+          (setq a (find-file-noselect (expand-file-name "a.txt" dir))
+                b (find-file-noselect (expand-file-name "b.txt" dir))
+                picture-view (code-reader-session-view-for a)
+                picture (code-reader-diagram--buffer picture-view))
+          (delete-other-windows)
+          (set-window-buffer (selected-window) a)
+          (let ((right (split-window-right)))
+            (set-window-buffer right picture)
+            (select-window right))
+          (code-reader-test--typed-number-jump picture 2 "b.txt" 2)
+          ;; The window that showed the jumped file now shows something else.
+          (set-window-buffer (get-buffer-window b) scratch)
+          (should-not (get-buffer-window b))
+          (with-current-buffer picture (code-reader-diagram-toggle-diff))
+          (should (code-reader-test--diff-marks b))
+          (should (get-buffer-window b))
+          (should-not (code-reader-test--diff-marks a)))
+      (set-window-configuration windows)
+      (when picture-view (code-reader-session-dispose picture-view))
+      (when (buffer-live-p picture) (kill-buffer picture))
+      (when (buffer-live-p scratch) (kill-buffer scratch))
       (dolist (buffer (list a b))
         (when (buffer-live-p buffer)
           (with-current-buffer buffer (set-buffer-modified-p nil))
