@@ -421,16 +421,18 @@ so a sequence diagram is copied without them. The program is `code-reader-diagra
 and `i` to add the explanations from a zip file to this project (see
 [Exporting and importing](#exporting-and-importing)).
 
-**Diff with the main branch.** Press `D` in the picture to mark the changes of the file that the
-explanation beside the picture is about, against the main branch. The file's buffer can be in any
-window; it must be open. After a jump to another file, the explanation is that file's, so `D` marks
-that file. The main branch is the one of the file's own git repository. Added lines get the `diff-added` face,
+**Diff with the main branch.** Press `D` in the picture to mark the changes of the file it picks,
+against the main branch. The file is the one of the explanation on screen, if there is one;
+otherwise the one the last jump from this picture opened, by a typed number or a click; otherwise
+the picture's own file. The file's buffer can be in any window, and when no window shows it, `D`
+shows it in the window a jump would use. The file must be open. The main branch is the one of the file's own git repository. Added lines get the `diff-added` face,
 and removed lines appear as `diff-removed` lines above the line where they were. Unchanged lines are drawn in the theme's default text colour, so the changes stand out; changed lines keep their syntax colours. Press `D` again
 to remove the marks. The comparison is with the merge point of the main branch and HEAD, and it
 includes uncommitted edits. The main branch is the remote's default branch (`origin/HEAD`, for
 example `staging`), and otherwise a local `main` or `master`. Set `code-reader-diff-base` to name
 it by hand. Save the file first: the marks follow the file on disk, and a buffer with unsaved
-edits is refused.
+edits is refused. A buffer whose file changed on disk is refused too, because its lines would not
+match the marks; revert it first.
 
 A key table under the picture lists its keys. It goes at the next key you type, in the picture or
 in the explanation, and it comes back with the picture, when `v` or `m` shows one. `+` and `-` zoom the picture in and out, by

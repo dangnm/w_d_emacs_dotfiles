@@ -171,6 +171,11 @@ It has no folder part, so it stays in the explanation's folder.")
 (defvar-local code-reader-diagram--typed ""
   "The digits typed so far, for the number of the link to open.")
 
+(defvar-local code-reader-diagram--jumped-file nil
+  "The file that the last jump from this picture opened.
+A typed number or a click makes a jump.  D marks this file when no explanation
+is on screen; see `code-reader-diagram--diff-file'.")
+
 (defun code-reader-diagram-link-on-line ()
   "Return (FILE . TITLE) for the first diagram link on the current line, or nil.
 TITLE is the link's description, or FILE when the link has none."
@@ -1049,6 +1054,11 @@ of DIAGRAM-WINDOW.  VIEW is the picture's view, used when no explanation is show
         (and left (not (code-reader-diagram--code-reader-window-p left)) left)
         (split-window diagram-window nil 'left))))
 
+(defun code-reader-diagram--remember-jump (diagram-window path)
+  "Record PATH as the file that a jump from the picture in DIAGRAM-WINDOW opened."
+  (with-current-buffer (window-buffer diagram-window)
+    (setq-local code-reader-diagram--jumped-file path)))
+
 (defun code-reader-diagram--jump (view diagram-window file line element &optional approximate)
   "Show FILE, a project file, at LINE in the source pane, or the window that shows it.
 See `code-reader-diagram--jump-window' for the window.  FILE is relative to VIEW's
@@ -1056,7 +1066,8 @@ project root, or an absolute path.  The line is pulsed so that it can be seen.
 ELEMENT names the part of the diagram that was clicked, for the message.  The
 explanation pane above the picture is switched to FILE too (see
 `code-reader-diagram--show-explanation-of').  The diagram keeps the focus, so the
-next click works without a key."
+next click works without a key.  The file is remembered for D (see
+`code-reader-diagram--remember-jump')."
   (let* ((path (expand-file-name file (code-reader-view-project-root view)))
          (buffer (if (file-readable-p path)
                      (find-file-noselect path)
@@ -1067,6 +1078,7 @@ next click works without a key."
                        (goto-char (point-min))
                        (forward-line (1- line))
                        (point)))))
+    (code-reader-diagram--remember-jump diagram-window path)
     (set-window-buffer target buffer)
     (set-window-point target position)
     (with-selected-window target
@@ -1512,16 +1524,33 @@ Without an explanation on screen, the picture's own view is used."
    (or (get-buffer-window (current-buffer)) (selected-window))
    code-reader-diagram--view))
 
+(defun code-reader-diagram--diff-file (window)
+  "Return the file that D marks for the picture shown in WINDOW, or nil.
+The explanation on screen decides it, because a jump to another file switches
+that explanation to the jumped file.  With no explanation on screen, the file
+that the last jump from this picture opened decides it, whether by a typed
+number or a click.  Otherwise the picture's own file is used, though one
+picture can serve several explanations."
+  (let ((view (code-reader-diagram--explained-view-in window nil)))
+    (cond (view (code-reader-view-file view))
+          (code-reader-diagram--jumped-file)
+          (code-reader-diagram--view (code-reader-view-file code-reader-diagram--view)))))
+
 (defun code-reader-diagram-toggle-diff ()
-  "Mark the changes of the file that this picture's explanation is about.
-The file's buffer is found among all live buffers, so it may be in any window,
-or in none of them.  A second press unmarks it.  See `code-reader-diff.el'."
+  "Mark the changes of the file that D picks for this picture.
+See `code-reader-diagram--diff-file'.  The file's buffer is found among all
+live buffers.  When the marks are shown and no window shows the file, it is
+shown in the window that a jump would use.  A second press unmarks it.
+See `code-reader-diff.el'."
   (interactive)
-  (let* ((view (code-reader-diagram--explained-view))
-         (file (and view (code-reader-view-file view)))
-         (buffer (and file (find-buffer-visiting file))))
-    (code-reader-diff-toggle
-     (or buffer (user-error "Code Reader: open the explained file to mark its changes")))))
+  (let* ((window (or (get-buffer-window (current-buffer)) (selected-window)))
+         (file (code-reader-diagram--diff-file window))
+         (buffer (or (and file (find-buffer-visiting file))
+                     (user-error "Code Reader: open the file to mark its changes")))
+         (shown (code-reader-diff-toggle buffer)))
+    (when (and shown (not (get-buffer-window buffer)))
+      (set-window-buffer (code-reader-diagram--jump-window nil window buffer) buffer))
+    shown))
 
 (defun code-reader-diagram-go-to-source ()
   "Go to the source of this picture's explanation, wherever its window is.

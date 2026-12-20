@@ -2,11 +2,11 @@
 
 ;;; Commentary:
 
-;; In the diagram view, D marks the changes of the file that the explanation
-;; beside the picture is about, against the main branch of that file's own git
-;; repository.  The file's buffer is found among all live buffers, so it may be
-;; in any window.  Added lines get the `diff-added' face.  Removed lines appear as `diff-removed'
-;; lines above the line where they were.  Unchanged lines are drawn in the
+;; In the diagram view, D marks the changes of the file that it picks for the
+;; picture (`code-reader-diagram--diff-file'), against the main branch of that
+;; file's own git repository.  The file's buffer is found among all live
+;; buffers, so it may be in any window.  Added lines get the `diff-added' face.
+;; Removed lines appear as `diff-removed' lines above the line where they were.  Unchanged lines are drawn in the
 ;; theme's default text colour, so the changes stand out; changed lines keep
 ;; their syntax colours.
 ;;
@@ -14,6 +14,9 @@
 ;; diagram's jump links do not change.  The changes compare the file on disk
 ;; with the merge point of the main branch and HEAD, so uncommitted edits show.
 ;; The buffer must be saved first, because the marks follow the file on disk.
+;; It must also match the disk: a buffer whose file was changed on disk since
+;; it was read is refused, because its lines would not be the lines the marks
+;; count.  Reverting it makes it match.
 ;;
 ;; The main branch is found the way the engine finds it
 ;; (engine/changed_files.py): the remote's default branch (origin/HEAD), then
@@ -193,6 +196,9 @@ Return non-nil when marks are shown."
          (relative (file-relative-name (file-truename file) root)))
     (when (buffer-modified-p buffer)
       (user-error "Code Reader: save the file first, the marks follow the file on disk"))
+    (unless (verify-visited-file-modtime buffer)
+      (user-error "Code Reader: %s changed on disk; revert the buffer first"
+                  (file-name-nondirectory file)))
     (let* ((base (or (code-reader-diff-base-branch root)
                      (user-error "Code Reader: no main branch found; set code-reader-diff-base")))
            (target (code-reader-diff--target root base)))
