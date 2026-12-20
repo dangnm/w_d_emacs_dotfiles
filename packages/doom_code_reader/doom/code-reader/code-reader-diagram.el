@@ -529,7 +529,29 @@ not depend on the scale of the picture, so a sharper picture keeps the view."
                                     :max-width fit)
                       code-reader-diagram--title)
         (setq code-reader-diagram--size nil))
-      (goto-char (point-min)))))
+      (goto-char (point-min))
+      ;; The view was set for the picture as it was.  A smaller picture must not keep
+      ;; a view past its edge, so the view is kept inside the picture as it is now.
+      (when (and (window-live-p window) (eq (window-buffer window) buffer))
+        (if code-reader-diagram--size
+            (code-reader-diagram--scroll-to
+             window
+             (* (window-hscroll window) (frame-char-width (window-frame window)))
+             (window-vscroll window t))
+          (code-reader-diagram--reset-scroll window))))))
+
+(defun code-reader-diagram--refit (frame)
+  "Draw again each picture in FRAME, at the width of its window, after a size change.
+A picture is drawn for the width of its pane, so a pane that changes size changes
+what the picture should show.  Each one is drawn again, and its view kept inside it."
+  (dolist (window (window-list frame))
+    (let ((buffer (window-buffer window)))
+      (when (with-current-buffer buffer
+              (and (derived-mode-p 'code-reader-diagram-mode)
+                   code-reader-diagram--picture))
+        (code-reader-diagram--redraw buffer window)))))
+
+(add-hook 'window-size-change-functions #'code-reader-diagram--refit)
 
 (defun code-reader-diagram--wanted-scale ()
   "Return the render scale that the current zoom needs, within the pixel limit.

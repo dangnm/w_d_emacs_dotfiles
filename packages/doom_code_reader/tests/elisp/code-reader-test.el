@@ -3509,6 +3509,55 @@ The focus stays on the picture."
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
 
+(ert-deftest code-reader-test-diagram-view-stays-inside-the-picture-when-it-is-drawn-again ()
+  "A picture drawn again for a narrower pane keeps its view inside the picture."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                  (code-reader-diagram--zoom-by 2.0)
+                  ;; Scrolled far right in the full-width pane, where that is allowed.
+                  (set-window-hscroll window 60)
+                  (let ((other (split-window-right)))
+                    (set-window-buffer other explanation)
+                    (code-reader-diagram--redraw diagram window)
+                    (should (<= (window-hscroll window)
+                                (max 0 (- (car code-reader-diagram--size)
+                                          (window-body-width window t)))))
+                    (delete-window other)))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-is-drawn-again-when-its-pane-changes-size ()
+  "A pane that changes size draws its picture again, for the new width."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                  (code-reader-diagram--zoom-by 2.0)
+                  (set-window-hscroll window 60)
+                  (let ((other (split-window-right)))
+                    (set-window-buffer other explanation)
+                    (code-reader-diagram--refit (selected-frame))
+                    (should (= (car code-reader-diagram--size)
+                               (round (* 2.0 (window-body-width window t)))))
+                    (should (<= (window-hscroll window)
+                                (max 0 (- (car code-reader-diagram--size)
+                                          (window-body-width window t)))))
+                    (delete-window other)))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-diagram-scale-follows-the-zoom-within-the-pixel-limit ()
   "The render scale grows with the zoom, and a large diagram gets a smaller scale."
   (let ((diagram (generate-new-buffer " *cr-diagram-scale*"))
