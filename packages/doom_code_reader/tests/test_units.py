@@ -24,6 +24,7 @@ from engine.diagrams import (
     link_line,
     normalize_diagrams,
     number_unlabelled_links,
+    quote_arrow_labels,
     read_jump_links,
     ready_for_flow,
     set_number,
@@ -1635,6 +1636,35 @@ class UiLabelTests(unittest.TestCase):
         self.assertIn('-->|"1. Starts (button #quot;Save#quot;)"| B', escaped)
         self.assertIn('%% a comment with "quotes"', escaped, "a comment is returned as it was")
         self.assertIn('Caller->>Service: keeps "these"', escaped, "a sequence message is returned as it was")
+
+    def test_two_quoted_labels_on_one_line_are_each_kept(self) -> None:
+        source = 'flowchart LR\n    A -->|"1. One (say "x")"| B -->|"2. Two"| C\n'
+        self.assertIn('A -->|"1. One (say #quot;x#quot;)"| B -->|"2. Two"| C', escape_arrow_quotes(source))
+
+    def test_a_label_with_a_bracket_or_an_at_sign_is_written_in_quotes(self) -> None:
+        source = ('flowchart LR\n%% a comment with [brackets]\n'
+                  '    S -->|13. Submit with the supplied return URL| C\n'
+                  '    L e13@-->|14. [13] Submit through the alternate entry point| C\n'
+                  '    C -->|"15. Already quoted [x]"| R\n'
+                  '    A -->|say "hi" (now)| B\n'
+                  '    D -->|"1. Starts (button "Save")"| E\n')
+        quoted = quote_arrow_labels(source)
+        self.assertIn('    D -->|"1. Starts (button #quot;Save#quot;)"| E', quoted,
+                      "a quote inside a quoted label is written as #quot; and the label is quoted again")
+        self.assertIn("    S -->|13. Submit with the supplied return URL| C", quoted, "a plain label is kept")
+        self.assertIn('    L e13@-->|"14. [13] Submit through the alternate entry point"| C', quoted)
+        self.assertIn('    C -->|"15. Already quoted [x]"| R', quoted, "a label already in quotes is kept")
+        self.assertIn('    A -->|"say #quot;hi#quot; (now)"| B', quoted)
+        self.assertIn("%% a comment with [brackets]", quoted, "a comment is returned as it was")
+
+    def test_a_sequence_diagram_and_its_labels_are_returned_as_they_are(self) -> None:
+        sequence = "sequenceDiagram\n    A->>B: 1. Starts |[x]| now\n"
+        self.assertEqual(quote_arrow_labels(sequence), sequence)
+
+    def test_a_diagram_file_has_its_labels_quoted_and_its_semicolons_escaped(self) -> None:
+        diagram = Diagram(name="flow", title="Flow", mermaid="flowchart LR\n    A -->|1. [2] one; two| B\n")
+        self.assertIn('    A -->|"1. [2] one#59; two"| B', diagram.file_text)
+        self.assertIn("flowchart LR\n", diagram.file_text)
 
     def test_a_ready_flow_has_escaped_labels_and_a_screen_check_reads_them(self) -> None:
         raw = Diagram(name="flow", title="Flow", mermaid=self.SCREEN.format(

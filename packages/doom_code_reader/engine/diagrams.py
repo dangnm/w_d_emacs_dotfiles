@@ -103,7 +103,8 @@ class Diagram:
     @property
     def file_text(self) -> str:
         """The text of the .mmd file: a flowchart's renderer line, the Mermaid source, then a jump comment per link."""
-        return with_jump_comments(with_renderer(escape_statement_ends(self.mermaid)), self.links)
+        return with_jump_comments(
+            with_renderer(escape_statement_ends(quote_arrow_labels(self.mermaid))), self.links)
 
 
 def diagram_slug(raw: object) -> str:
@@ -268,6 +269,49 @@ def escape_statement_ends(mermaid: str) -> str:
     return "\n".join(lines)
 
 
+# A flowchart arrow's label between pipes, as in A -->|text| B.
+_PIPE_LABEL = re.compile(r"\|([^|]*)\|")
+# The characters that Mermaid reads as the start of a shape, or of an animation, in a label that is not
+# quoted. A label with one of them is written in quotes.
+_LABEL_NEEDS_QUOTES = re.compile(r'[\[\](){}@"]')
+
+
+def quote_arrow_labels(mermaid: str) -> str:
+    """Return MERMAID with each flowchart arrow label that needs it written in quotes.
+
+    Mermaid takes a bracket inside an unquoted label between pipes as the start of a box, so a label such as
+    ``A -->|14. [13] Submit| B`` makes the diagram fail to parse. The label is written as ``|"14. [13] Submit"|``,
+    and a straight quote inside it as ``#quot;``. A label already in quotes, a comment, and a sequence diagram
+    are returned as they are.
+    """
+    if not _is_flowchart(mermaid):
+        return mermaid
+    lines = []
+    for line in mermaid.split("\n"):
+        if line.lstrip().startswith("%%"):
+            lines.append(line)
+        else:
+            lines.append(_PIPE_LABEL.sub(_quoted_label, line))
+    return "\n".join(lines)
+
+
+def _quoted_label(match: re.Match[str]) -> str:
+    """Return the arrow label MATCH, with its pipes, written in quotes when it needs them.
+
+    A label is already in quotes when its outer quotes are the only ones. One with a straight quote inside
+    is written again, so that the inner quote is ``#quot;``.
+    """
+    label = match.group(1)
+    text = label
+    if len(label) >= 2 and label[0] == '"' and label[-1] == '"':
+        text = label[1:-1]
+        if '"' not in text:
+            return match.group(0)
+    if not _LABEL_NEEDS_QUOTES.search(text):
+        return match.group(0)
+    return '|"' + text.replace('"', "#quot;") + '"|'
+
+
 def _is_flowchart(source: str) -> bool:
     """Return True when SOURCE is a flowchart or a graph, which Mermaid lays out as a flowchart."""
     for line in source.splitlines():
@@ -387,7 +431,7 @@ _UI_NO_CONTROL = re.compile(r"\bpage load\b|\bno button\b", re.IGNORECASE)
 # A flowchart arrow's label: |...| after the arrow, or -- ... --> between the boxes.
 _EDGE_LABEL = re.compile(r"\s*\|(.*?)\|")
 _DASHED_LABEL = re.compile(r"[A-Za-z_][\w-]*\s*--\s*(.*?)\s*--?>")
-_QUOTED_EDGE_LABEL = re.compile(r'\|"(.*)"\|')
+_QUOTED_EDGE_LABEL = re.compile(r'\|"(.*?)"\|')
 
 
 def escape_arrow_quotes(mermaid: str) -> str:

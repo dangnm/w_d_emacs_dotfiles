@@ -609,6 +609,13 @@ The Emacs loader (`code-reader-diagram--mermaid-text`) applies the same rule whe
 a file on disk does not change. One cost: a literal `#word;` in a label is read as an entity, so
 an unknown name draws as `&word;`.
 
+**Quoting labels.** Mermaid takes a bracket, parenthesis, brace or `@` in an arrow label between
+pipes that is not quoted as the start of a box or an animation, so `A -->|14. [13] Submit| B` fails
+to parse. The engine writes such a label in quotes (`quote_arrow_labels`, as `|"14. [13] Submit"|`),
+and a straight quote inside it as `#quot;`. The Emacs loader (`code-reader-diagram--quote-label`)
+does the same when it draws, so a saved file that the engine wrote before this is repaired on
+screen. Labels in the `-- text -->` form were not affected in the characters tested with `mmdc`.
+
 **Mapping elements to project files.** The `follow_up`, `follow_up_line` and `modify_diagram`
 prompts ask Claude to search the project with Glob and Grep for each element that names a file,
 class, function, module, configuration block or service, and to Read the file to confirm the

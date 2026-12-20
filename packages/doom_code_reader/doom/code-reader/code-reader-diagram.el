@@ -363,20 +363,39 @@ app writes the output or an error, or until the timeout."
      (buffer-string))
    'utf-8))
 
+(defun code-reader-diagram--quote-label (label)
+  "Return the arrow label LABEL, with its pipes, in quotes when it needs them.
+Mermaid takes a bracket, parenthesis, brace or @ in an unquoted label as the start
+of a box or of an animation, so such a label breaks the diagram.  A straight quote
+inside the quotes is written as #quot;.  The engine writes these labels in quotes
+now, and this covers the diagrams saved before that."
+  (let* ((text (substring label 1 -1))
+         (inner (and (>= (length text) 2)
+                     (string-prefix-p "\"" text) (string-suffix-p "\"" text)
+                     (substring text 1 -1)))
+         (body (or inner text)))
+    (cond ((and inner (not (string-match-p "\"" inner))) label)
+          ((not (string-match-p "[][(){}@\"]" body)) label)
+          (t (concat "|\"" (replace-regexp-in-string "\"" "#quot;" body t t) "\"|")))))
+
 (defun code-reader-diagram--mermaid-text (text)
-  "Return the Mermaid TEXT with each semicolon outside a %% comment escaped.
-The escape is the entity code #59;.  Mermaid reads a bare semicolon as the end
-of a statement, so a label that has one breaks the diagram, while #59; draws
-the same character.  A semicolon that ends an entity code such as #quot; is
-part of the code and stays.  A code that an earlier escape turned into #quot#59;
-is written back as #quot;.  The engine writes diagrams this way now, and this
-covers the diagrams saved before that."
+  "Return the Mermaid TEXT with its arrow labels and semicolons made safe, outside %% comments.
+An arrow label between pipes that has a bracket, parenthesis, brace, @ or quote
+is written in quotes, as `code-reader-diagram--quote-label' does.  Each semicolon
+is escaped as the entity code #59;.  Mermaid reads a bare semicolon as the end of
+a statement, so a label that has one breaks the diagram, while #59; draws the same
+character.  A semicolon that ends an entity code such as #quot; is part of the code
+and stays.  A code that an earlier escape turned into #quot#59; is written back as
+#quot;.  The engine writes diagrams this way now, and this covers the diagrams saved
+before that."
   (mapconcat (lambda (line)
                (if (string-prefix-p "%%" (string-trim-left line))
                    line
                  ;; Entity codes already in the line are kept as they are.
-                 (let ((repaired (replace-regexp-in-string
-                                  "\\(#[A-Za-z0-9_]+\\)#59;" "\\1;" line t)))
+                 (let* ((labelled (replace-regexp-in-string
+                                   "|[^|]*|" #'code-reader-diagram--quote-label line t t))
+                        (repaired (replace-regexp-in-string
+                                   "\\(#[A-Za-z0-9_]+\\)#59;" "\\1;" labelled t)))
                    (replace-regexp-in-string
                     "#[A-Za-z0-9_]+;\\|;"
                     (lambda (match) (if (string= match ";") "#59;" match))
@@ -386,8 +405,8 @@ covers the diagrams saved before that."
 
 (defun code-reader-diagram--mermaid-input (source)
   "Return the file that is drawn for the Mermaid file SOURCE.
-That is SOURCE itself when it has no semicolon to escape.  Otherwise it is a
-copy in the render folder, named by its text, with the semicolons escaped.  The
+That is SOURCE itself when it needs no repair.  Otherwise it is a copy in the
+render folder, named by its text, with its labels and semicolons repaired.  The
 saved file is not changed."
   (let* ((text (code-reader-diagram--file-text source))
          (escaped (code-reader-diagram--mermaid-text text)))

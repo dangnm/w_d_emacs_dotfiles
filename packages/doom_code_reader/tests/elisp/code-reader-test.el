@@ -2585,6 +2585,26 @@ An entity code such as #59; or #quot; is a legal character reference, so its sem
   (should (equal (code-reader-diagram--mermaid-text "    Note over P: say #quot#59;hi#quot#59;\n")
                  "    Note over P: say #quot;hi#quot;\n")))
 
+(ert-deftest code-reader-test-diagram-mermaid-text-quotes-an-arrow-label-with-a-bracket-or-at-sign ()
+  "An unquoted arrow label with a bracket or an @ is written in quotes, so Mermaid can read it.
+A plain label and a label already in quotes are kept, and so is a comment."
+  (should (equal (code-reader-diagram--mermaid-text
+                  (concat "    L e13@-->|14. [13] Submit through| C\n"
+                          "    S -->|13. Submit with the return URL| C\n"
+                          "    C -->|\"15. Already quoted [x]\"| R\n"
+                          "%% jump {\"label\":\"|[x]|\"}\n"))
+                 (concat "    L e13@-->|\"14. [13] Submit through\"| C\n"
+                         "    S -->|13. Submit with the return URL| C\n"
+                         "    C -->|\"15. Already quoted [x]\"| R\n"
+                         "%% jump {\"label\":\"|[x]|\"}\n"))))
+
+(ert-deftest code-reader-test-diagram-mermaid-text-quotes-a-label-and-escapes-its-quotes-and-semicolons ()
+  "A label in quotes keeps the straight quotes as #quot; and its semicolon as #59;."
+  (should (equal (code-reader-diagram--mermaid-text "    A -->|say \"hi\" [x]; now| B\n")
+                 "    A -->|\"say #quot;hi#quot; [x]#59; now\"| B\n"))
+  (should (equal (code-reader-diagram--mermaid-text "    D -->|\"1. Starts (button \"Save\")\"| E\n")
+                 "    D -->|\"1. Starts (button #quot;Save#quot;)\"| E\n")))
+
 (ert-deftest code-reader-test-diagram-render-escapes-semicolons-before-drawing ()
   "A diagram saved with a semicolon in a label is drawn from a copy with the semicolon escaped.
 The saved file keeps its text."
