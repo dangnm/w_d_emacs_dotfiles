@@ -992,5 +992,36 @@ worked out again."
             (code-reader-session-note-explanation view window)))
         (code-reader-ui--reapply-active-marks view)))))
 
+(defun code-reader-ui-show-question (view created)
+  "Put point on the question or answer written at CREATED, in VIEW's explanation.
+The entry is opened first, with the section or detail explanation that holds it,
+and a question about a line also opens its answer.  Every window that shows the
+explanation then shows that place, with its cursor on it, and the scroll sync is
+told, so that the move is not taken for a scroll.  Nothing changes when no entry
+has that time."
+  (let ((buffer (code-reader-view-explanation-buffer view)))
+    (when (and (stringp created) (not (string-empty-p created)))
+      (with-current-buffer buffer
+        (let ((found (save-excursion
+                       (goto-char (point-min))
+                       (and (search-forward created nil t) (match-beginning 0)))))
+          (when found
+            (goto-char found)
+            (if (save-excursion
+                  (beginning-of-line)
+                  (looking-at "^[ \t]+Question about line [0-9]+ (asked "))
+                (beginning-of-line)
+              (org-back-to-heading t)
+              (org-fold-show-entry))
+            (org-reveal)
+            (let ((answer (code-reader-ui--answer-drawer-pos)))
+              (when (and answer (invisible-p (save-excursion (goto-char answer) (line-beginning-position 2))))
+                (save-excursion (goto-char answer) (org-cycle))))
+            (let ((position (point)))
+              (dolist (window (get-buffer-window-list buffer nil t))
+                (set-window-point window position)
+                (with-selected-window window (recenter))
+                (code-reader-session-note-explanation view window)))))))))
+
 (provide 'code-reader-ui)
 ;;; code-reader-ui.el ends here

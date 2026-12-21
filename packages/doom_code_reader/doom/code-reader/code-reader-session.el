@@ -27,6 +27,7 @@
 
 (declare-function code-reader-ui-render "code-reader-ui"
                   (view &optional keep-top reveal-id show-details fold-changed-files))
+(declare-function code-reader-ui-show-question "code-reader-ui" (view created))
 (declare-function code-reader-ui-update-header "code-reader-ui" (view))
 (declare-function code-reader-sync-place-view "code-reader-sync" (view))
 (declare-function code-reader-sync-refresh-highlight "code-reader-sync" (view))
@@ -1078,6 +1079,16 @@ fresh request is made for each summary, so one does not replace another."
           (cl-remove id code-reader-session--summary-requests :key #'car :test #'equal))
     (message "Code Reader: could not summarise: %s" message)))
 
+(defun code-reader-session--on-summary (view event)
+  "Show the summary in EVENT in VIEW.  The explanation is drawn again from the
+document it sends back, its section is opened, and point goes to the summary, so
+that the reader sees what changed."
+  (code-reader-session-apply-result view event)
+  (let ((section (code-reader-session-section-for-target view event)))
+    (code-reader-ui-render view t (and section (plist-get section :id))))
+  (code-reader-ui-show-question view (plist-get event :created_at))
+  (message "Code Reader: %s questions summarised into one" (plist-get event :removed)))
+
 (defun code-reader-session--summary-event (event)
   "Handle EVENT if it answers a question summary.  Return non-nil when it did."
   (let* ((id (plist-get event :id))
@@ -1085,16 +1096,17 @@ fresh request is made for each summary, so one does not replace another."
     (when entry
       (let ((view (cdr entry))
             (type (plist-get event :type)))
-        (setq code-reader-session--summary-requests
-              (cl-remove id code-reader-session--summary-requests :key #'car :test #'equal))
+        ;; Progress arrives while the model runs; only the final event ends the request.
+        (unless (equal type "progress")
+          (setq code-reader-session--summary-requests
+                (cl-remove id code-reader-session--summary-requests :key #'car :test #'equal)))
         (cond
+         ((equal type "progress") nil)
          ((not (equal type "result"))
           (message "Code Reader: could not summarise: %s"
                    (or (plist-get event :message) (plist-get event :code) type)))
          ((memq view code-reader-session--views)
-          (code-reader-session-apply-result view event)
-          (code-reader-ui-render view t)
-          (message "Code Reader: %s questions summarised into one" (plist-get event :removed))))
+          (code-reader-session--on-summary view event)))
         t))))
 
 (defun code-reader-session-handle-event (event)

@@ -1326,6 +1326,100 @@ answer leaves the pane once the engine has done it."
              :message "there are fewer than two questions to summarise here"))
       (should-not code-reader-session--summary-requests))))
 
+(defconst code-reader-test--summary-section-sections
+  (list (append (code-reader-test--section "sm-s2" 1 2 "Greet" "Greets.")
+                (list :followups (list (list :question "Why greet?" :answer "To say hello."
+                                             :created_at "2026-11-22T10:01:00")
+                                       (list :question "Who calls it?" :answer "Nobody yet."
+                                             :created_at "2026-11-22T10:02:00")))))
+  "A section with two questions about the whole section, which a section summary replaces.")
+
+(defun code-reader-test--summary-result (id sections created answer-text)
+  "Return the result event of a summary with request ID, SECTIONS and its CREATED time, for the section 1-2."
+  (code-reader-test--result id sections :task "summarize_questions" :removed 2 :created_at created
+                            :target (list :start_line 1 :end_line 2)
+                            :answer answer-text))
+
+(ert-deftest code-reader-test-a-line-summary-puts-point-on-it-and-opens-its-answer ()
+  "After a summary of a line's questions, point is on the new question and its answer is in view, though the detail was folded."
+  (code-reader-test--with-panes 200 code-reader-test--summary-sections
+    (code-reader-ui-render view nil nil t)
+    (with-current-buffer source (goto-char (code-reader-test--line-pos source 1)))
+    (code-reader-sync--run-point view)
+    (let ((sent nil))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) t))
+                  ((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-summarize-questions)))
+      (code-reader-session-handle-event
+       (code-reader-test--result
+        (plist-get sent :id)
+        (list (append (code-reader-test--section "sm-s1" 1 2 "Greet" "Greets.")
+                      (list :detail (list (list 1 "Starts greet.") (list 2 "The docstring."))
+                            :line-followups (list (list 1 "Why one and two?" "Because they greet."
+                                                        "2026-11-22T10:03:00")))))
+        :task "summarize_questions" :removed 2 :created_at "2026-11-22T10:03:00"
+        :target (list :start_line 1 :end_line 2)))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should (looking-at "^ +Question about line 1 (asked 2026-11-22T10:03:00"))
+        (should (= (window-point (code-reader-ui-explanation-window view)) (point)))
+        (save-excursion
+          (search-forward "Because they greet." nil t)
+          (should-not (invisible-p (match-beginning 0))))))))
+
+(ert-deftest code-reader-test-a-section-summary-puts-point-on-its-heading-and-shows-its-answer ()
+  "After a summary of the section's questions, point is on the new question's heading and its answer is in view."
+  (code-reader-test--with-panes 200 code-reader-test--summary-section-sections
+    (let ((sent nil))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (cl-letf (((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-session-summarize-questions view (code-reader-session-section-by-id view "sm-s2") nil)))
+      (code-reader-session-handle-event
+       (code-reader-test--summary-result
+        (plist-get sent :id)
+        (list (append (code-reader-test--section "sm-s2" 1 2 "Greet" "Greets.")
+                      (list :followups (list (list :question "Why greet, and who calls it?"
+                                                   :answer "To say hello, and nobody calls it yet."
+                                                   :created_at "2026-11-22T10:03:00")))))
+        "2026-11-22T10:03:00" nil))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should (looking-at "^\*\* Question: Why greet, and who calls it\\?"))
+        (should (= (window-point (code-reader-ui-explanation-window view)) (point)))
+        (save-excursion
+          (search-forward "To say hello, and nobody calls it yet." nil t)
+          (should-not (invisible-p (match-beginning 0))))))))
+
+(ert-deftest code-reader-test-a-summary-progress-keeps-it-pending-until-the-result ()
+  "Progress for a summary is not a failure: the request stays pending, and the result still puts point on the new question."
+  (code-reader-test--with-panes 200 code-reader-test--summary-sections
+    (code-reader-ui-render view nil nil t)
+    (with-current-buffer source (goto-char (code-reader-test--line-pos source 1)))
+    (code-reader-sync--run-point view)
+    (let ((sent nil))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) t))
+                  ((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-summarize-questions)))
+      (code-reader-session-handle-event
+       (list :type "progress" :id (plist-get sent :id) :phase "running" :elapsed_ms 500 :output_chars 0))
+      (should (= (length code-reader-session--summary-requests) 1))
+      (code-reader-session-handle-event
+       (code-reader-test--result
+        (plist-get sent :id)
+        (list (append (code-reader-test--section "sm-s1" 1 2 "Greet" "Greets.")
+                      (list :detail (list (list 1 "Starts greet.") (list 2 "The docstring."))
+                            :line-followups (list (list 1 "Why one and two?" "Because they greet."
+                                                        "2026-11-22T10:03:00")))))
+        :task "summarize_questions" :removed 2 :created_at "2026-11-22T10:03:00"
+        :target (list :start_line 1 :end_line 2)))
+      (should-not code-reader-session--summary-requests)
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should (looking-at "^ +Question about line 1 (asked 2026-11-22T10:03:00"))
+        (should (= (window-point (code-reader-ui-explanation-window view)) (point)))))))
+
 ;;; Detail explanation
 
 (defconst code-reader-test--detail-sections
