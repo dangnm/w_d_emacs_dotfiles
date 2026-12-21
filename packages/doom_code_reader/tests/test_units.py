@@ -51,6 +51,7 @@ from engine.models.response import (
     normalize_detail,
     normalize_output,
     normalize_section_explanation,
+    normalize_summary,
     parse_structured,
 )
 from engine.orchestrator import _carry_details, _carry_questions, _detail_pieces, _flow_problem_of, _split_range
@@ -586,6 +587,24 @@ class FollowUpRequestTests(unittest.TestCase):
                                             explanation_key=KEY, question_at="2026-11-22T10:00:00.000001+00:00"))
         self.assertEqual(req.question_at, "2026-11-22T10:00:00.000001+00:00")
         self.assertEqual(req.explanation_key, KEY)
+
+    def test_summary_takes_an_optional_line_inside_the_target(self) -> None:
+        req = parse_explain(explain_message(self.root, self.source, task="summarize_questions", target=(2, 3),
+                                            explanation_key=KEY))
+        self.assertEqual((req.task, req.line), ("summarize_questions", None))
+        req = parse_explain(explain_message(self.root, self.source, task="summarize_questions", target=(2, 3),
+                                            explanation_key=KEY, line=3))
+        self.assertEqual(req.line, 3)
+        with self.assertRaises(BadRequest):
+            parse_explain(explain_message(self.root, self.source, task="summarize_questions", target=(2, 3),
+                                          explanation_key=KEY, line=5))
+
+    def test_summary_needs_a_question_and_an_answer(self) -> None:
+        self.assertEqual(normalize_summary({"question": "  What   does it do? ", "answer": " It adds. "}),
+                         ("What does it do?", "It adds."))
+        for bad in ({"question": "", "answer": "x"}, {"question": "q", "answer": "  "}, {"answer": "x"}):
+            with self.subTest(bad=bad), self.assertRaises(InvalidResponse):
+                normalize_summary(bad)
 
     def test_other_tasks_carry_no_question(self) -> None:
         req = parse_explain(explain_message(self.root, self.source, target=(1, 3), task="explain_block"))

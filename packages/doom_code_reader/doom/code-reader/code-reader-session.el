@@ -1038,6 +1038,65 @@ the engine."
                    (or (plist-get event :message) (plist-get event :code) type)))
         t))))
 
+;;; Summarising questions
+
+(defvar code-reader-session--summary-requests nil
+  "Alist of (REQUEST-ID . VIEW) for question summaries the engine has not answered yet.")
+
+(defun code-reader-session-summarize-questions (view section line)
+  "Ask the engine to replace the questions of VIEW under SECTION, or under LINE when LINE is given.
+The engine writes the summary into the explanation and returns the explanation,
+which the view then takes.  The questions it replaces are gone from the file.  A
+fresh request is made for each summary, so one does not replace another."
+  (unless (code-reader-view-explanation-key view)
+    (user-error "Code Reader: there is no explanation to change yet"))
+  (let* ((id (code-reader-session--new-id))
+         (request (with-current-buffer (code-reader-view-source-buffer view)
+                    (code-reader-session-build-request
+                     :id id :task "summarize_questions"
+                     :start-line (plist-get section :start-line)
+                     :end-line (plist-get section :end-line)
+                     :use-cache nil))))
+    (setq request (plist-put request :explanation_key (code-reader-view-explanation-key view)))
+    (when line
+      (setq request (plist-put request :line line)))
+    (setq request (plist-put request :view (format "%s#summary-%s" (code-reader-view-file view) id)))
+    (push (cons id view) code-reader-session--summary-requests)
+    (message "Code Reader: summarising the questions")
+    (code-reader-transport-connect
+     (lambda (error-message)
+       (if error-message
+           (code-reader-session--summary-failed id error-message)
+         (condition-case err
+             (code-reader--send request)
+           (error (code-reader-session--summary-failed id (error-message-string err)))))))))
+
+(defun code-reader-session--summary-failed (id message)
+  "Report that the summary ID could not run, because of MESSAGE."
+  (when (assoc id code-reader-session--summary-requests)
+    (setq code-reader-session--summary-requests
+          (cl-remove id code-reader-session--summary-requests :key #'car :test #'equal))
+    (message "Code Reader: could not summarise: %s" message)))
+
+(defun code-reader-session--summary-event (event)
+  "Handle EVENT if it answers a question summary.  Return non-nil when it did."
+  (let* ((id (plist-get event :id))
+         (entry (and (stringp id) (assoc id code-reader-session--summary-requests))))
+    (when entry
+      (let ((view (cdr entry))
+            (type (plist-get event :type)))
+        (setq code-reader-session--summary-requests
+              (cl-remove id code-reader-session--summary-requests :key #'car :test #'equal))
+        (cond
+         ((not (equal type "result"))
+          (message "Code Reader: could not summarise: %s"
+                   (or (plist-get event :message) (plist-get event :code) type)))
+         ((memq view code-reader-session--views)
+          (code-reader-session-apply-result view event)
+          (code-reader-ui-render view t)
+          (message "Code Reader: %s questions summarised into one" (plist-get event :removed))))
+        t))))
+
 (defun code-reader-session-handle-event (event)
   "Dispatch one engine EVENT: a question, a section refresh, a deletion, or an explanation event."
   (unless (or (code-reader-chat-handle-event event)
@@ -1045,6 +1104,7 @@ the engine."
               (code-reader-session--changed-event event)
               (code-reader-session--sync-event event)
               (code-reader-session--delete-event event)
+              (code-reader-session--summary-event event)
               (code-reader-session--detail-event event))
     (code-reader-session--dispatch event)))
 

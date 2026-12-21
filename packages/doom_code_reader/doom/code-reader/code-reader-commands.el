@@ -13,6 +13,7 @@
 (require 'code-reader-transport)
 (require 'code-reader-session)
 (require 'code-reader-ui)
+(require 'code-reader-chat)
 (require 'code-reader-sync)
 (require 'code-reader-cache)
 
@@ -369,6 +370,22 @@ The answer's diagram file goes with it.  It cannot be undone."
                                   (truncate-string-to-width (plist-get question :text) 60 nil nil "...")))
                 (code-reader-session-delete-question view section (plist-get question :created))
               (message "Code Reader: question kept"))))))))
+
+(defun code-reader-summarize-questions ()
+  "Replace the questions about the highlighted line, or about the highlighted section, with one question and one answer.
+The line is the one the question box would ask about, when its detail entry is on
+screen (see `a'); otherwise the section is used.  Claude writes the summary from
+the questions as they are stored.  The questions it replaces are deleted from the
+saved file and cannot be undone, so this asks first.  Two or more are needed."
+  (interactive)
+  (let* ((view (code-reader-commands--existing-view))
+         (section (or (code-reader-chat--target view)
+                      (user-error "Code Reader: no section is highlighted; move the cursor in the source")))
+         (line (code-reader-chat--line-target view))
+         (what (if line (format "the questions about line %d" line) "the questions about this section")))
+    (if (y-or-n-p (format "Replace %s with one question and one answer? The questions are deleted from the saved file and cannot be undone. " what))
+        (code-reader-session-summarize-questions view section line)
+      (message "Code Reader: questions kept"))))
 
 (defun code-reader-toggle-panel ()
   "Show or hide the explanation pane.  The explanation is kept while hidden."

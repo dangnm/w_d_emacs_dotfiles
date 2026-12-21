@@ -23,7 +23,11 @@ from engine.config import (
 ALLOWED_TASKS = ("explain_file", "explain_block", "explain_function", "follow_up", "explain_section",
                  "delete_question", "explain_detail", "explain_detail_section", "follow_up_line",
                  "modify_diagram", "diagram_question", "changed_files", "changed_question",
-                 "delete_changed_answer", "delete_diagram_question", "sync_changed")
+                 "delete_changed_answer", "delete_diagram_question", "sync_changed", "summarize_questions")
+# Replace the questions under one section, or under one line of it, with one question and one answer
+# that cover them all. The originals are removed. Claude writes the summary, from the stored questions
+# and answers only. "line" is optional: without it, the questions about the whole section are summarised.
+SUMMARIZE_QUESTIONS_TASK = "summarize_questions"
 # Bring the Changed files list of a saved whole-file explanation up to date with the project's store,
 # which is the single source of truth for it. No model call. The client sends it when it shows a saved
 # explanation, so the list and its answers are those the store holds now. The source is not read, so
@@ -69,7 +73,7 @@ _EXPLANATION_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 _KEY_TASKS = (FOLLOW_UP_TASK, FOLLOW_UP_LINE_TASK, SECTION_TASK, DELETE_QUESTION_TASK, DETAIL_TASK,
               DETAIL_SECTION_TASK, MODIFY_DIAGRAM_TASK, DIAGRAM_QUESTION_TASK, CHANGED_FILES_TASK,
               CHANGED_QUESTION_TASK, DELETE_CHANGED_ANSWER_TASK, DELETE_DIAGRAM_QUESTION_TASK,
-              SYNC_CHANGED_TASK)
+              SYNC_CHANGED_TASK, SUMMARIZE_QUESTIONS_TASK)
 
 
 class BadRequest(Exception):
@@ -218,7 +222,7 @@ def parse_explain(msg: dict) -> ExplainRequest:
                 raise BadRequest("'diagram' is not the file name of a diagram")
 
         line = None
-        if task == FOLLOW_UP_LINE_TASK:
+        if task == FOLLOW_UP_LINE_TASK or (task == SUMMARIZE_QUESTIONS_TASK and msg.get("line") is not None):
             line = _require_int(msg.get("line"), "line")
             if not target.start_line <= line <= target.end_line:
                 raise BadRequest("'line' must be one of the lines of the target")

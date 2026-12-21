@@ -35,6 +35,7 @@
     (("C-w j" . "go to the question box") . ("p" . "copy the cache file path"))
     (("d" . "delete the question or answer at point") . ("D" . "explain the whole file in detail"))
     (("C" . "collapse all sections") . ("s" . "explain this section in detail"))
+    (("S" . "summarise the questions about this line or section") . nil)
     (("o" . "export the explanations to a zip") . ("i" . "import explanations from a zip")))
   "Rows of the key guide.
 Each row is (LEFT . RIGHT), and each cell is (KEY . TEXT), or nil for an empty cell.")

@@ -1248,6 +1248,84 @@ answer leaves the pane once the engine has done it."
       (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) (error "must not ask"))))
         (should-error (code-reader-delete-question) :type 'user-error)))))
 
+;;; Summarising questions
+
+(defconst code-reader-test--summary-sections
+  (list (append (code-reader-test--section "sm-s1" 1 2 "Greet" "Greets.")
+                (list :detail (list (list 1 "Starts greet.") (list 2 "The docstring."))
+                      :line-followups (list (list 1 "Why one?" "Because line one." "2026-11-22T10:01:00")
+                                            (list 1 "And why not two?" "Because two is a docstring."
+                                                  "2026-11-22T10:02:00")))))
+  "A section with two questions about line 1, which the summary tests replace.")
+
+(ert-deftest code-reader-test-S-is-bound-and-the-key-guide-lists-it ()
+  "S summarises the questions about the highlighted line or section, and the key guide says so."
+  (should (eq (lookup-key code-reader-explanation-mode-map "S") #'code-reader-summarize-questions))
+  (let ((text (mapconcat #'substring-no-properties (code-reader-guide--lines) "\n")))
+    (should (string-match-p "S: summarise the questions about this line or section" text))))
+
+(ert-deftest code-reader-test-S-asks-yes-or-no-and-sends-nothing-on-no ()
+  "S asks before it replaces the questions, and a no sends nothing."
+  (code-reader-test--with-panes 200 code-reader-test--summary-sections
+    (code-reader-ui-render view nil nil t)
+    (with-current-buffer source (goto-char (code-reader-test--line-pos source 1)))
+    (code-reader-sync--run-point view)
+    (let ((sent nil) (asked nil))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (cl-letf (((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request)))
+                  ((symbol-function 'y-or-n-p) (lambda (prompt) (setq asked prompt) nil)))
+          (code-reader-summarize-questions)))
+      (should (string-match-p "Replace the questions about line 1" asked))
+      (should-not sent)
+      (should-not code-reader-session--summary-requests))))
+
+(ert-deftest code-reader-test-S-on-a-line-sends_its_questions-and-takes-the-result ()
+  "S on a line with its detail on screen sends the summary for that line, and the result replaces its questions."
+  (code-reader-test--with-panes 200 code-reader-test--summary-sections
+    (code-reader-ui-render view nil nil t)
+    (with-current-buffer source (goto-char (code-reader-test--line-pos source 1)))
+    (code-reader-sync--run-point view)
+    (let ((sent nil))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) t))
+                  ((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-summarize-questions)))
+      (should (equal (plist-get sent :task) "summarize_questions"))
+      (should (= (plist-get sent :line) 1))
+      (should (equal (plist-get sent :explanation_key) code-reader-test--key))
+      (should (= (length code-reader-session--summary-requests) 1))
+      (code-reader-session-handle-event
+       (code-reader-test--result
+        (plist-get sent :id)
+        (list (append (code-reader-test--section "sm-s1" 1 2 "Greet" "Greets.")
+                      (list :detail (list (list 1 "Starts greet.") (list 2 "The docstring."))
+                            :line-followups (list (list 1 "Why one and two?" "Because they greet."
+                                                        "2026-11-22T10:03:00")))))
+        :task "summarize_questions" :removed 2))
+      (should-not code-reader-session--summary-requests)
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (should (string-match-p "Why one and two\\?" (buffer-string)))
+        (should-not (string-match-p "And why not two\\?" (buffer-string)))))))
+
+(ert-deftest code-reader-test-a-refused-summary-is-reported-and-forgotten ()
+  "A summary that the engine refuses says why, and the pending request is forgotten."
+  (code-reader-test--with-panes 200 code-reader-test--summary-sections
+    (code-reader-ui-render view nil nil t)
+    (let ((section (code-reader-session-section-by-id view "sm-s1"))
+          (sent nil))
+      (with-current-buffer (code-reader-view-explanation-buffer view)
+        (cl-letf (((symbol-function 'code-reader-transport-connect) (lambda (callback) (funcall callback nil)))
+                  ((symbol-function 'code-reader--send) (lambda (request) (setq sent request))))
+          (code-reader-session-summarize-questions view section nil)))
+      (should (equal (plist-get sent :task) "summarize_questions"))
+      (should-not (plist-get sent :line))
+      (code-reader-session-handle-event
+       (list :type "error" :id (plist-get sent :id) :code "bad_request"
+             :message "there are fewer than two questions to summarise here"))
+      (should-not code-reader-session--summary-requests))))
+
 ;;; Detail explanation
 
 (defconst code-reader-test--detail-sections

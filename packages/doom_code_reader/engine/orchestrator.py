@@ -37,6 +37,7 @@ from engine.diagrams import (
     carry_links,
     complete_links,
     dropped_link_elements,
+    file_link_line,
     flow_problem,
     link_line,
     linked_files,
@@ -62,6 +63,7 @@ from engine.models.request import (
     FOLLOW_UP_TASK,
     MODIFY_DIAGRAM_TASK,
     SECTION_TASK,
+    SUMMARIZE_QUESTIONS_TASK,
     SYNC_CHANGED_TASK,
     WHOLE_FILE_TASK,
     BadRequest,
@@ -76,10 +78,28 @@ from engine.models.response import (
     normalize_detail,
     normalize_output,
     normalize_section_explanation,
+    normalize_summary,
     parse_structured,
 )
-from engine.models.schema import DETAIL_SCHEMA, EXPLANATION_SCHEMA, FOLLOW_UP_SCHEMA, SECTION_EXPLANATION_SCHEMA
-from engine.org import ChangedAnswer, Document, DocumentError, DetailLine, Question, Section, code_text, document_from_payload
+from engine.models.schema import (
+    DETAIL_SCHEMA,
+    EXPLANATION_SCHEMA,
+    FOLLOW_UP_SCHEMA,
+    SECTION_EXPLANATION_SCHEMA,
+    SUMMARY_SCHEMA,
+)
+from engine.org import (
+    ChangedAnswer,
+    DetailLine,
+    Document,
+    DocumentError,
+    Question,
+    Section,
+    code_text,
+    document_from_payload,
+    split_links,
+    with_link_lines,
+)
 from engine.org import parse as parse_document
 from engine.org import render as render_document
 from engine.prompts import build_system_prompt, build_user_prompt, flow_rules, prompt_fingerprint
@@ -96,6 +116,9 @@ _MAX_ATTEMPTS = 3
 API_MIN_TIMEOUT_S = 300.0
 # A question is sent with the saved explanation it is about. A longer one is cut here.
 MAX_EXPLANATION_CHARS = 60_000
+# The questions and answers that one summary reads. A summary that would need more is refused, because the
+# originals are removed when a summary is made, and a cut-off text would lose what it left out.
+MAX_SUMMARY_INPUT_CHARS = 40_000
 # A code link is checked by reading its file. A larger file is not read, so its links are dropped.
 MAX_LINK_FILE_BYTES = 2_000_000
 # The warning kept while the changed files cannot be listed, so that only one is ever there.
@@ -319,6 +342,9 @@ class Orchestrator:
             return
         if req.task == DELETE_QUESTION_TASK:
             await self._run_delete_question(req, emit)
+            return
+        if req.task == SUMMARIZE_QUESTIONS_TASK:
+            await self._run_summarize_questions(req, emit)
             return
         if req.task in (DETAIL_TASK, DETAIL_SECTION_TASK):
             await self._run_detail(req, emit)
@@ -997,6 +1023,82 @@ class Orchestrator:
         path, text, doc, _section = self._edit_section(req, drop)
         await emit(self._delete_message(req, path, text, doc))
 
+    async def _run_summarize_questions(self, req: ExplainRequest, emit: Emit) -> None:
+        """Replace the questions under one section, or under one line of it, with one question and one answer.
+
+        Claude writes the summary from the questions and answers as they are stored, and the originals
+        are removed. The diagrams the answers show are kept: the summary's answer links them, and the
+        questions asked about those diagrams stay under them. Nothing else of the originals is kept, so
+        the summary's question and answer have to carry what they said. The prompt asks Claude not to
+        search the project; the call keeps the read-only tools that every call has, so that is a request,
+        not a limit.
+        """
+        _path, _text, _doc, section = self._locate_section(req)  # fail before a model call when it is gone
+        if req.line is None:
+            originals = list(section.followups)
+            scope = f"lines {section.source_start}-{section.source_end}"
+        else:
+            originals = [entry for entry in section.line_followups if entry.line == req.line]
+            scope = f"line {req.line}"
+        if len(originals) < 2:
+            raise EngineError("bad_request", "there are fewer than two questions to summarise here")
+        source = _questions_text(originals)
+        if len(source) > MAX_SUMMARY_INPUT_CHARS:
+            raise EngineError("bad_request",
+                              f"these questions are too long to summarise in one call ({len(source)} characters, "
+                              f"the limit is {MAX_SUMMARY_INPUT_CHARS}), so nothing was changed")
+
+        user_prompt = build_user_prompt(SUMMARIZE_QUESTIONS_TASK, {
+            "file": req.file_relpath,
+            "language": req.language,
+            "scope": scope,
+            "count": str(len(originals)),
+            "explanation": _summary_context(section, req.line),
+            "questions": source,
+        })
+        system_prompt = build_system_prompt(req.explain_language)
+        model = self._model_for(req)
+        claude_path = self._claude_path(model)
+        # A fresh call: it does not join the project's question session, so the session that answers
+        # questions is left as it is.
+        call = await self._call_with_progress(req, None, system_prompt, user_prompt, model, claude_path, emit,
+                                              time.monotonic(), schema=SUMMARY_SCHEMA, fresh=True)
+        try:
+            question, answer = normalize_summary(call.structured)
+        except InvalidResponse as exc:
+            raise EngineError("invalid_response", str(exc), retryable=True) from exc
+
+        # The diagrams the originals show, once each, with their titles, and the questions asked about them.
+        links: list[tuple[str, str]] = []
+        followups: dict[str, list[Question]] = {}
+        for entry in originals:
+            _body, found = split_links(entry.answer)
+            for file_name, title in found:
+                if file_name not in {kept for kept, _title in links}:
+                    links.append((file_name, title))
+            for file_name, items in entry.diagram_followups.items():
+                followups.setdefault(file_name, []).extend(items)
+        if links:
+            answer = with_link_lines(answer, [file_link_line(file_name, title) for file_name, title in links])
+
+        # The summary takes the place of the first original, and keeps the line and its fingerprint, so that
+        # a full refresh carries it over like any other question about that line.
+        summary = Question(question=question, answer=answer, created_at=_timestamp(), line=req.line,
+                           fingerprint=originals[-1].fingerprint, diagram_followups=followups)
+        created = {entry.created_at for entry in originals}
+
+        def replace(target: Section) -> None:
+            questions = target.followups if req.line is None else target.line_followups
+            found = [index for index, entry in enumerate(questions) if entry.created_at in created]
+            if len(found) != len(originals):
+                raise EngineError("explanation_missing",
+                                  "some of these questions are no longer in the explanation; nothing was changed")
+            questions[:] = [entry for entry in questions if entry.created_at not in created]
+            questions.insert(found[0], summary)
+
+        path, text, doc, _section = self._edit_section(req, replace)
+        await emit(self._summary_message(req, path, text, doc, summary, len(originals), call))
+
     async def _run_delete_diagram_question(self, req: ExplainRequest, emit: Emit) -> None:
         """Remove one question about a diagram from under the diagram's node. No model call is made.
 
@@ -1280,6 +1382,29 @@ class Orchestrator:
             "sections": _section_dicts(doc),
         }
 
+    def _summary_message(self, req: ExplainRequest, path: Path, text: str, doc: Document, summary: Question,
+                         removed: int, call: _CallResult) -> dict[str, Any]:
+        return {
+            "type": "result",
+            "id": req.id,
+            "view": req.view,
+            "task": SUMMARIZE_QUESTIONS_TASK,
+            "file": req.file_relpath,
+            "explain_language": req.explain_language,
+            "target": {"start_line": req.target.start_line, "end_line": req.target.end_line},
+            "explanation_key": req.explanation_key,
+            "line": req.line,
+            "cache_path": str(path),
+            "question": summary.question,
+            "answer": summary.answer,
+            "created_at": summary.created_at,
+            "removed": removed,
+            "document": text,
+            "sections": _section_dicts(doc),
+            "cost_usd": call.cost_usd,
+            "duration_ms": call.duration_ms,
+        }
+
     def _section_message(self, req: ExplainRequest, ctx: ContextPackage, section: Section,
                          call: _CallResult, path: Path, text: str, doc: Document) -> dict[str, Any]:
         return {
@@ -1401,7 +1526,7 @@ class Orchestrator:
     async def _call_with_progress(
         self,
         req: ExplainRequest,
-        ctx: ContextPackage,
+        ctx: ContextPackage | None,
         system_prompt: str,
         user_prompt: str,
         model: str | None,
@@ -1409,6 +1534,8 @@ class Orchestrator:
         emit: Emit,
         started: float,
         schema: dict = EXPLANATION_SCHEMA,
+        *,
+        fresh: bool = False,
     ) -> _CallResult:
         """Run the model while a ticker emits progress; cancels the ticker on exit."""
         chars = {"value": 0}
@@ -1428,7 +1555,7 @@ class Orchestrator:
         ticking = asyncio.create_task(ticker())
         try:
             return await self._call_model(req, system_prompt, user_prompt, model, claude_path, on_progress,
-                                          schema=schema)
+                                          schema=schema, fresh=fresh)
         finally:
             ticking.cancel()
 
@@ -1812,6 +1939,25 @@ def _changed_answers(question: str, answer: str, diagrams: list[Diagram],
         entries.append(ChangedAnswer(title=diagram.title, question=question, answer=text,
                                      file=diagram.file_name, created_at=created_at))
     return entries
+
+
+def _questions_text(entries: list[Question]) -> str:
+    """The questions and their answers, numbered in the order asked, without their diagram links."""
+    blocks = []
+    for number, entry in enumerate(entries, start=1):
+        body, _links = split_links(entry.answer)
+        blocks.append(f"Question {number}: {entry.question}\nAnswer {number}:\n{body}")
+    return "\n\n".join(blocks)
+
+
+def _summary_context(section: Section, line: int | None) -> str:
+    """The explanation that the questions were asked about: the section's, and the line's detail when they are about a line."""
+    parts = [section.explanation]
+    if line is not None:
+        detail = next((item for item in section.detail if item.line == line), None)
+        if detail is not None:
+            parts.append(f"Line {line}: {detail.explanation}")
+    return "\n\n".join(part for part in parts if part)
 
 
 def _drop_entry(entries: list[Question], created_at: str | None) -> bool:

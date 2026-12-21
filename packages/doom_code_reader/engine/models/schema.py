@@ -48,6 +48,17 @@ FOLLOW_UP_SCHEMA: dict = {
     "required": ["answer", "diagrams"],
 }
 
+# One summary of several questions about the same section or line (task "summarize_questions"): one
+# question that asks what they asked, and one answer that keeps what their answers said.
+SUMMARY_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "question": {"type": "string"},
+        "answer": {"type": "string"},
+    },
+    "required": ["question", "answer"],
+}
+
 # Line-by-line explanation of a piece of a lines group (task "explain_detail").
 DETAIL_SCHEMA: dict = {
     "type": "object",

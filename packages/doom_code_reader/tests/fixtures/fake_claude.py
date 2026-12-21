@@ -26,6 +26,7 @@ Behaviour is chosen with ``FAKE_CLAUDE_MODE``:
 * ``links``: a follow-up answer has a diagram with three code links, of which one is right.
 * ``flow_retry``: a question under the Changed files list breaks a flow rule until it is asked again.
 * ``flow_never``: a question under the Changed files list breaks a flow rule every time.
+* ``summary_empty``: a summary has no question and no answer.
 """
 
 from __future__ import annotations
@@ -317,7 +318,17 @@ def _modify_structured(mode: str, prompt: str) -> dict:
     }
 
 
+def _summary_structured(prompt: str, mode: str) -> dict:
+    """A summary of the questions in the prompt: its question names how many were summarised, so a test can check it."""
+    if mode == "summary_empty":
+        return {"question": "", "answer": ""}
+    count = len(re.findall(r"^Question \d+: ", prompt, re.MULTILINE))
+    return {"question": f"Tóm tắt {count} câu hỏi", "answer": f"Tóm tắt giả lập cho {count} câu hỏi."}
+
+
 def _structured(prompt: str, mode: str) -> dict:
+    if "Task: write one question and one answer that replace" in prompt:
+        return _summary_structured(prompt, mode)
     if "Task: change a diagram" in prompt:
         return _modify_structured(mode, prompt)
     if "Task: answer a question about one diagram" in prompt:

@@ -38,6 +38,7 @@
 (declare-function code-reader-chat--ensure-buffer "code-reader-chat" (view))
 (declare-function code-reader-copy-cache-path "code-reader-commands" ())
 (declare-function code-reader-delete-question "code-reader-commands" ())
+(declare-function code-reader-summarize-questions "code-reader-commands" ())
 (declare-function code-reader-refresh-section "code-reader-commands" ())
 (declare-function code-reader-explain-detail "code-reader-commands" ())
 (declare-function code-reader-explain-section-detail "code-reader-commands" ())
@@ -347,6 +348,7 @@ toggles the list itself."
     (define-key map "d" #'code-reader-delete-question)
     (define-key map "D" #'code-reader-explain-detail)
     (define-key map "s" #'code-reader-explain-section-detail)
+    (define-key map "S" #'code-reader-summarize-questions)
     (define-key map "C" #'code-reader-collapse-all)
     (define-key map (kbd "C-w h") #'code-reader-sync-go-to-source)
     map)
@@ -397,6 +399,7 @@ Evil users get the same keys in motion state."
       "d" #'code-reader-delete-question
       "D" #'code-reader-explain-detail
       "s" #'code-reader-explain-section-detail
+      "S" #'code-reader-summarize-questions
       "C" #'code-reader-collapse-all
       (kbd "C-w h") #'code-reader-sync-go-to-source
       "q" #'code-reader-close)))

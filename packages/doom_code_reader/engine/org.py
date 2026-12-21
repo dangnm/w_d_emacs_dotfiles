@@ -297,7 +297,7 @@ def _render_section(section: Section) -> list[str]:
     return lines
 
 
-def _split_links(answer: str) -> tuple[str, list[tuple[str, str]]]:
+def split_links(answer: str) -> tuple[str, list[tuple[str, str]]]:
     """Return ANSWER without its diagram link lines, and the (file, title) of each link, in order."""
     body: list[str] = []
     links: list[tuple[str, str]] = []
@@ -324,7 +324,7 @@ def _render_question(entry: Question) -> list[str]:
     diagram are nested under the node. A diagram that has questions but no link in the answer is
     still written, so that its questions are kept.
     """
-    body, links = _split_links(entry.answer)
+    body, links = split_links(entry.answer)
     lines = [f"** Question: {_one_line(entry.question)}",
              *_drawer([("KIND", QUESTION_KIND), ("CREATED", entry.created_at)]),
              *_body(body), ""]
@@ -625,7 +625,7 @@ def _parse_diagram_question(block: _Block, props: dict[str, str], body: list[str
                     created_at=props.get("CREATED", ""))
 
 
-def _with_link_lines(answer: str, lines: list[str]) -> str:
+def with_link_lines(answer: str, lines: list[str]) -> str:
     """Return ANSWER with its diagram link lines after it, as the engine writes an answer."""
     links = "\n".join(lines)
     return "\n\n".join(part for part in (answer, links) if part)
@@ -722,5 +722,5 @@ def parse(text: str) -> Document:
             section.followups.append(question)
     # A question's answer ends with the link lines of its diagram nodes, as the engine stores it.
     for owner, lines in node_links.values():
-        owner.answer = _with_link_lines(owner.answer, lines)
+        owner.answer = with_link_lines(owner.answer, lines)
     return doc
