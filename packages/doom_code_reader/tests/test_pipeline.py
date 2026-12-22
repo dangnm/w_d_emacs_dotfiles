@@ -17,16 +17,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from engine import protocol
+from engine import changed_store, protocol
 from engine.cache import ExplanationCache, project_folder
-from engine.versions import WORKING_KEEP
+from engine.prompts import build_user_prompt
+from engine.versions import WORKING_KEEP, head_commit
 from engine.claude.cli import build_env, run_claude
 from engine.claude.session import SessionStore
 from engine.diagrams import Link
 from engine.orchestrator import EngineError, Orchestrator, _reading_folders
 from engine.models.request import BadRequest, parse_explain
 from engine.models.response import NO_DETAIL_TEXT
-from engine.org import Section
+from engine.org import ChangedAnswer, Document, Section
 from engine.org import parse as parse_document
 from engine.org import render as render_document
 from engine.requests import REASON_SUPERSEDED, RequestRegistry
@@ -2467,6 +2468,52 @@ class ChangedFilesPipelineTests(PipelineCase):
         self.assertEqual(self._store_diagram_names(), [])
         self.assertEqual(parse_document(Path(explained["cache_path"]).read_text(encoding="utf-8")).changed_answers,
                          [])
+
+    async def test_questions_about_the_change_are_given_what_a_sibling_saved_about_its_own(self) -> None:
+        # The sibling is a repository beside the project, with a saved answer at its current commit.
+        sibling = self.project.parent / "shop-web"
+        sibling.mkdir()
+        _git_in(sibling, "init", "-q", "-b", "main")
+        (sibling / "checkout.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        _git_in(sibling, "add", "-A")
+        _git_in(sibling, "commit", "-q", "-m", "base")
+        head = head_commit(str(sibling))
+        assert head is not None
+        saved = ChangedAnswer(title="Checkout warning", question="Why does checkout warn about the pay date?",
+                              answer="It warns before finalise.", file="",
+                              created_at="2026-12-01T10:00:00.000001+00:00")
+        store = Document(file="Changed files", project=str(sibling), changed_files=["checkout.ts"],
+                         changed_base="main", changed_answers=[saved])
+        changed_store.save(ExplanationCache(self.state / "cache"), str(sibling), head, store)
+        self._start_feature_branch()
+        sent: list[tuple[str, str]] = []
+
+        def record(task: str, values: dict[str, str]) -> str:
+            text = build_user_prompt(task, values)
+            sent.append((task, text))
+            return text
+
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")), \
+                mock.patch("engine.orchestrator.build_user_prompt", side_effect=record):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._list_the_changes(orchestrator, explained)
+            listed = await self._ask_about_the_change(orchestrator, explained,
+                                                      "Why does checkout need the pay date?", "q-1")
+            file = listed.of_type("result")[0]["diagrams"][0]["file"]
+            asked = explain_message(self.project, self.source, task="diagram_question", view="view-ask",
+                                    request_id="q-2", explanation_key=explained["explanation_key"],
+                                    question="Who calls it?", diagram=file)
+            emit = Collector()
+            await orchestrator.handle_explain(asked, emit, "o")
+        self.assertEqual(listed.of_type("error"), [], listed.messages)
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        for task in ("changed_question", "diagram_question"):
+            prompts = [text for name, text in sent if name == task]
+            self.assertTrue(prompts, task)
+            self.assertIn("Other projects sit beside this one", prompts[-1])
+            self.assertIn(f"shop-web, at commit {head[:12]}", prompts[-1])
+            self.assertIn("It warns before finalise.", prompts[-1])
 
 
 class VersionPipelineTests(PipelineCase):

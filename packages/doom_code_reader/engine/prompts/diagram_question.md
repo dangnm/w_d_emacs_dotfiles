@@ -15,6 +15,7 @@ The diagram now (Mermaid source, where the labels in square brackets are numbers
 Its code links now (number, element, file and line):
 {{diagram_links}}
 
+{{siblings}}
 Produce:
 - answer: the answer to the question, in plain text, in a few short paragraphs. Base it on the diagram and the source. If the diagram does not show the answer, say so, and say what the code does instead.
 - diagrams: an empty list. Do not draw a diagram in this answer.
