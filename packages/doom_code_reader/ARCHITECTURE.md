@@ -118,7 +118,7 @@ on steps, tool calls and tokens.
 | `project_text.py` | Whether a text is in the project's files: `git grep` in a repository (tracked files), a file-by-file read in any other folder. Checks the text that a diagram says a screen shows (§18) |
 | `changed_files.py` | The Changed files list: the main branch's name, and the files the current branch changed since it left it (`git diff --diff-filter=d main...HEAD`, run in the project folder). Git makes it, not Claude. |
 | `changed_store.py` | The store of the Changed files list for one commit: its answers and the diagram questions under them. Each explanation of that commit takes its list from it when it is opened, so a change made in one shows in the others the next time they are opened. |
-| `orchestrator.py` | Pipeline for `explain`, `follow_up`, `explain_section`, `delete_question`, `changed_files`, `sync_changed`, `changed_question` and `delete_changed_answer`, and for the diagram tasks `modify_diagram` (`c`), `diagram_question` (`a`) and `delete_diagram_question` (`d`). Carries questions and the changed files over on full regeneration. `_key_parts()` gives the key's inputs, which are stored with each new document. `handle_export_cache` and `handle_import_cache` run the archive (§8.17). Builds result messages. |
+| `orchestrator.py` | Pipeline for `explain`, `follow_up`, `explain_section`, `delete_question`, `summarize_questions` (`S`), `changed_files`, `sync_changed`, `changed_question` and `delete_changed_answer`, and for the diagram tasks `modify_diagram` (`c`), `diagram_question` (`a`) and `delete_diagram_question` (`d`). Carries questions and the changed files over on full regeneration. `_key_parts()` gives the key's inputs, which are stored with each new document. `handle_export_cache` and `handle_import_cache` run the archive (§8.17). Builds result messages. |
 
 ### 4.2 Emacs frontend (`doom/code-reader/`)
 
@@ -217,6 +217,7 @@ Explanation tasks go through `explain`:
 | `follow_up_line` | Yes | Adds a question under one line's detail item | Yes | `answer`, `line`, `document`, `sections` |
 | `explain_section` | Yes | Replaces the section text and removes its questions | Yes | `explanation`, `document`, `sections` |
 | `delete_question` | **No** | Removes one question | Yes | `document`, `sections`, `cache_path` |
+| `summarize_questions` (`S`) | Yes, in a session of its own | Replaces several questions about one section or line with one question and one answer. The originals are removed, and the diagrams they show are kept under the summary | Yes | `question`, `answer`, `removed`, `document`, `sections` |
 | `modify_diagram` (`c`) | Yes | Rewrites one diagram file, keeping the old one as `<name>.previous.mmd`, and adds a question under the diagram's node | Yes | `answer`, `document`, `sections`, `diagrams` |
 | `diagram_question` (`a`) | Yes | Adds a text question under the diagram's node. The diagram file is not changed | Yes | `document`, `sections` |
 | `delete_diagram_question` (`d`) | **No** | Removes one question under the diagram's node | Yes | `document`, `sections`, `cache_path` |
@@ -257,6 +258,11 @@ Error codes: `bad_request`, `claude_not_found`, `claude_timeout`, `claude_failed
 1. Point must be on a `**` question heading or in its text, or on a question about a line (its first line or its answer). Otherwise the command refuses without asking.
 2. `y-or-n-p` asks first, showing the question text.
 3. `delete_question` removes the question in the engine, with no Claude call. The view re-renders with its anchors kept.
+
+**8.5a Summarise questions (`S`)**
+1. `S` takes the questions the question box would ask about: those about the highlighted line when its detail entry is on screen, otherwise those about the section. It needs two or more. `y-or-n-p` asks first, because the originals are removed.
+2. `summarize_questions` makes one model call, in a fresh Claude session that does not join the project's question session. Claude gets the stored questions and answers (without their diagram links), and the section's explanation. It writes one question and one answer, and the engine checks both.
+3. The engine replaces the originals with the summary, at the place of the first one. The diagram links of the originals move to the summary's answer, and their questions move under those diagrams. No diagram file is written or removed.
 
 **8.6 Copy the cache path (`p`)**
 The path goes to the kill ring and the clipboard, and the echo area shows it. Clipboard: the window-system selection in a GUI, or `pbcopy` in a terminal on macOS.

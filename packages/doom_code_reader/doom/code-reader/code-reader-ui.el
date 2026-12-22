@@ -38,6 +38,7 @@
 (declare-function code-reader-chat--ensure-buffer "code-reader-chat" (view))
 (declare-function code-reader-copy-cache-path "code-reader-commands" ())
 (declare-function code-reader-delete-question "code-reader-commands" ())
+(declare-function code-reader-summarize-questions "code-reader-commands" ())
 (declare-function code-reader-refresh-section "code-reader-commands" ())
 (declare-function code-reader-explain-detail "code-reader-commands" ())
 (declare-function code-reader-explain-section-detail "code-reader-commands" ())
@@ -347,6 +348,7 @@ toggles the list itself."
     (define-key map "d" #'code-reader-delete-question)
     (define-key map "D" #'code-reader-explain-detail)
     (define-key map "s" #'code-reader-explain-section-detail)
+    (define-key map "S" #'code-reader-summarize-questions)
     (define-key map "C" #'code-reader-collapse-all)
     (define-key map (kbd "C-w h") #'code-reader-sync-go-to-source)
     map)
@@ -397,6 +399,7 @@ Evil users get the same keys in motion state."
       "d" #'code-reader-delete-question
       "D" #'code-reader-explain-detail
       "s" #'code-reader-explain-section-detail
+      "S" #'code-reader-summarize-questions
       "C" #'code-reader-collapse-all
       (kbd "C-w h") #'code-reader-sync-go-to-source
       "q" #'code-reader-close)))
@@ -988,6 +991,37 @@ worked out again."
             (code-reader-ui--place-window window start point (nth 3 place))
             (code-reader-session-note-explanation view window)))
         (code-reader-ui--reapply-active-marks view)))))
+
+(defun code-reader-ui-show-question (view created)
+  "Put point on the question or answer written at CREATED, in VIEW's explanation.
+The entry is opened first, with the section or detail explanation that holds it,
+and a question about a line also opens its answer.  Every window that shows the
+explanation then shows that place, with its cursor on it, and the scroll sync is
+told, so that the move is not taken for a scroll.  Nothing changes when no entry
+has that time."
+  (let ((buffer (code-reader-view-explanation-buffer view)))
+    (when (and (stringp created) (not (string-empty-p created)))
+      (with-current-buffer buffer
+        (let ((found (save-excursion
+                       (goto-char (point-min))
+                       (and (search-forward created nil t) (match-beginning 0)))))
+          (when found
+            (goto-char found)
+            (if (save-excursion
+                  (beginning-of-line)
+                  (looking-at "^[ \t]+Question about line [0-9]+ (asked "))
+                (beginning-of-line)
+              (org-back-to-heading t)
+              (org-fold-show-entry))
+            (org-reveal)
+            (let ((answer (code-reader-ui--answer-drawer-pos)))
+              (when (and answer (invisible-p (save-excursion (goto-char answer) (line-beginning-position 2))))
+                (save-excursion (goto-char answer) (org-cycle))))
+            (let ((position (point)))
+              (dolist (window (get-buffer-window-list buffer nil t))
+                (set-window-point window position)
+                (with-selected-window window (recenter))
+                (code-reader-session-note-explanation view window)))))))))
 
 (provide 'code-reader-ui)
 ;;; code-reader-ui.el ends here

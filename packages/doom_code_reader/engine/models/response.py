@@ -67,6 +67,10 @@ def parse_structured(structured: Any, result_text: str | None) -> dict[str, Any]
 
 
 MAX_ANSWER_CHARS = 6000
+# A summary keeps the points of several answers, so its answer may be longer than one answer. Its
+# question is one line that asks what all the questions asked.
+MAX_SUMMARY_ANSWER_CHARS = 12000
+MAX_SUMMARY_QUESTION_CHARS = 300
 
 
 def normalize_answer(structured: dict[str, Any]) -> str:
@@ -75,6 +79,17 @@ def normalize_answer(structured: dict[str, Any]) -> str:
     if not isinstance(answer, str) or not answer.strip():
         raise InvalidResponse("the model returned no answer")
     return answer.strip()[:MAX_ANSWER_CHARS]
+
+
+def normalize_summary(structured: dict[str, Any]) -> tuple[str, str]:
+    """Return the (question, answer) of a summary, or raise :class:`InvalidResponse`."""
+    question = structured.get("question")
+    answer = structured.get("answer")
+    if not isinstance(question, str) or not question.strip():
+        raise InvalidResponse("the model returned no question for the summary")
+    if not isinstance(answer, str) or not answer.strip():
+        raise InvalidResponse("the model returned no answer for the summary")
+    return " ".join(question.split())[:MAX_SUMMARY_QUESTION_CHARS], answer.strip()[:MAX_SUMMARY_ANSWER_CHARS]
 
 
 MAX_SECTION_CHARS = 3000

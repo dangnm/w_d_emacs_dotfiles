@@ -693,6 +693,143 @@ class DeleteQuestionPipelineTests(PipelineCase):
         self.assertEqual(self._calls(), [])
 
 
+class SummarizeQuestionsPipelineTests(PipelineCase):
+    """Several questions about one section or one line are replaced by one question and one answer."""
+
+    async def _explain(self, orchestrator: Orchestrator, request_id: str = "s-0") -> dict:
+        emit = Collector()
+        await orchestrator.handle_explain(explain_message(self.project, self.source, request_id=request_id), emit, "o")
+        return emit.of_type("result")[0]
+
+    async def _ask(self, orchestrator: Orchestrator, explained: dict, question: str, request_id: str,
+                   line: int | None = None) -> dict:
+        task = "follow_up" if line is None else "follow_up_line"
+        extra = {} if line is None else {"line": line}
+        asked = explain_message(self.project, self.source, task=task, target=(1, 7), question=question,
+                                view="view-sum-chat", request_id=request_id,
+                                explanation_key=explained["explanation_key"], **extra)
+        emit = Collector()
+        await orchestrator.handle_explain(asked, emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        return emit.of_type("result")[0]
+
+    def _summarize(self, explained: dict, request_id: str, line: int | None = None) -> dict:
+        extra = {} if line is None else {"line": line}
+        return explain_message(self.project, self.source, task="summarize_questions", target=(1, 7),
+                               view="view-sum-1", request_id=request_id,
+                               explanation_key=explained["explanation_key"], **extra)
+
+    async def test_section_questions_become_one_question_and_answer(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            for index, text in enumerate(["What does greet return?", "Does it print anything?", "Who calls it?"]):
+                await self._ask(orchestrator, explained, text, f"ask-{index}")
+            calls_before = len(self._calls())
+            emit = Collector()
+            await orchestrator.handle_explain(self._summarize(explained, "sum-1"), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(result["task"], "summarize_questions")
+        self.assertEqual(result["removed"], 3)
+        self.assertEqual(result["question"], "Tóm tắt 3 câu hỏi")
+        self.assertIn("giả lập cho 3 câu hỏi", result["answer"])
+        self.assertEqual(len(self._calls()), calls_before + 1, "one model call writes the summary")
+        self.assertNotIn("--resume", self._calls()[-1], "the summary does not join the question session")
+        self.assertEqual([entry["question"] for entry in result["sections"][0]["followups"]],
+                         ["Tóm tắt 3 câu hỏi"])
+        for gone in ("What does greet return?", "Does it print anything?", "Who calls it?"):
+            self.assertNotIn(gone, result["document"])
+        self.assertEqual(Path(result["cache_path"]).read_text(encoding="utf-8"), result["document"])
+
+    async def test_questions_about_one_line_are_summarised_and_other_lines_are_kept(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._ask(orchestrator, explained, "Why line two?", "ask-2a", line=2)
+            await self._ask(orchestrator, explained, "What is the docstring?", "ask-2b", line=2)
+            await self._ask(orchestrator, explained, "Why line five?", "ask-5", line=5)
+            await self._ask(orchestrator, explained, "A section question?", "ask-section")
+            emit = Collector()
+            await orchestrator.handle_explain(self._summarize(explained, "sum-2", line=2), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual((result["removed"], result["line"]), (2, 2))
+        followups = result["sections"][0]["followups"]
+        self.assertEqual(len(followups), 3)
+        by_question = {entry["question"]: entry for entry in followups}
+        self.assertEqual(by_question["Tóm tắt 2 câu hỏi"]["line"], 2)
+        self.assertEqual(by_question["Why line five?"]["line"], 5)
+        self.assertIsNone(by_question["A section question?"]["line"])
+        self.assertNotIn("Why line two?", result["document"])
+        self.assertNotIn("What is the docstring?", result["document"])
+
+    async def test_diagrams_the_questions_showed_are_kept_with_their_links(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="diagram")):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            first = await self._ask(orchestrator, explained, "Draw the call?", "ask-d1")
+            await self._ask(orchestrator, explained, "Draw it again?", "ask-d2")
+            folder = Path(first["cache_path"]).parent
+            diagrams_before = sorted(path.name for path in folder.glob("*.mmd"))
+            self.assertEqual(len(diagrams_before), 2)
+            emit = Collector()
+            await orchestrator.handle_explain(self._summarize(explained, "sum-3"), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertEqual(sorted(path.name for path in folder.glob("*.mmd")), diagrams_before)
+        for name in diagrams_before:
+            self.assertIn(f"[[file:{name}]", result["document"])
+
+    async def test_fewer_than_two_questions_are_refused_and_nothing_changes(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            asked = await self._ask(orchestrator, explained, "Only one?", "ask-one")
+            path = Path(asked["cache_path"])
+            before = path.read_text(encoding="utf-8")
+            calls_before = len(self._calls())
+            emit = Collector()
+            await orchestrator.handle_explain(self._summarize(explained, "sum-4"), emit, "o")
+        self.assertEqual(emit.of_type("error")[0]["code"], "bad_request")
+        self.assertEqual(len(self._calls()), calls_before, "no model call for one question")
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+    async def test_an_empty_summary_is_refused_and_the_questions_are_kept(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._ask(orchestrator, explained, "First?", "ask-e1")
+            asked = await self._ask(orchestrator, explained, "Second?", "ask-e2")
+            path = Path(asked["cache_path"])
+            before = path.read_text(encoding="utf-8")
+        # The orchestrator reads the fake CLI's mode when it is built, so it is built under this mode.
+        with EnvPatch(fake_env(self.state_file, self.argv_log, mode="summary_empty")):
+            orchestrator, _ = self._orchestrator()
+            emit = Collector()
+            await orchestrator.handle_explain(self._summarize(explained, "sum-5"), emit, "o")
+        self.assertEqual(emit.of_type("error")[0]["code"], "invalid_response")
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+    async def test_a_full_refresh_keeps_the_summary_of_a_line(self) -> None:
+        with EnvPatch(fake_env(self.state_file, self.argv_log)):
+            orchestrator, _ = self._orchestrator()
+            explained = await self._explain(orchestrator)
+            await self._ask(orchestrator, explained, "Why line two?", "ask-r1", line=2)
+            await self._ask(orchestrator, explained, "What is the docstring?", "ask-r2", line=2)
+            emit = Collector()
+            await orchestrator.handle_explain(self._summarize(explained, "sum-6", line=2), emit, "o")
+            self.assertEqual(emit.of_type("error"), [], emit.messages)
+            emit = Collector()
+            await orchestrator.handle_explain(explain_message(self.project, self.source, request_id="s-refresh",
+                                                              use_cache=False), emit, "o")
+        self.assertEqual(emit.of_type("error"), [], emit.messages)
+        result = emit.of_type("result")[0]
+        self.assertIn("Question about line 2", result["document"])
+        self.assertIn("Tóm tắt 2 câu hỏi", result["document"])
+        self.assertNotIn("Why line two?", result["document"])
+
+
 class DetailPipelineTests(PipelineCase):
     """A line-by-line detail explanation, run through the orchestrator and the fake CLI."""
 

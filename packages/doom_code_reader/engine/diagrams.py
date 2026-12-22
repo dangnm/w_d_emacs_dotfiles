@@ -740,9 +740,14 @@ def dropped_link_elements(structured: dict[str, Any], diagram: Diagram) -> list[
     return []
 
 
+def file_link_line(file_name: str, title: str) -> str:
+    """Return the Org line that links to the diagram file FILE_NAME, under TITLE."""
+    return f"Diagram: [[file:{file_name}][{title}]]"
+
+
 def link_line(diagram: Diagram) -> str:
     """Return the Org line that links to DIAGRAM's file."""
-    return f"Diagram: [[file:{diagram.file_name}][{diagram.title}]]"
+    return file_link_line(diagram.file_name, diagram.title)
 
 
 def with_links(answer: str, diagrams: list[Diagram]) -> str:

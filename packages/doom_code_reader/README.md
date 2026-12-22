@@ -276,7 +276,7 @@ point is on it, or you pointed at it in the explanation), `a` asks about that li
 instead. The header then says `About line 19 of lines 1–60`. The answer appears under
 that line's entry, in a drawer. `TAB` on the question, or anywhere in its answer, folds
 the answer away, and `TAB` again opens it. The answer is not a heading, because folding a
-heading would hide the lines after it. `d` on the question or its answer deletes it. A full refresh (`g`) keeps the question while its line is
+heading would hide the lines after it. `d` on the question or its answer deletes it. `S` with point on the line replaces all the questions about it with one question and one answer, after a yes or no (see the key list below). A full refresh (`g`) keeps the question while its line is
 unchanged, and a section refresh (`r`) removes it. The question is kept in the cache
 file, so reopening the file shows it again. `a` in the explanation pane moves to
 the box. From the box, press `ESC` and then `C-w k` to
@@ -352,7 +352,7 @@ In the explanation pane: `RET` or click jumps to the source (on a folded detail 
 unfolds a section, `g` refreshes (bypasses the cache; it asks yes or no first, because it replaces the saved file), `r` refreshes only the
 highlighted section (the lines the question box is about) and leaves the rest of
 the explanation as it is, `c` cancels, `p` shows the explanation's cache file and copies its path, `d` deletes the question
-at point after asking yes or no (it is removed from the saved file too), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `m` splits the pane with a shown diagram, `C` collapses every section (only the headings show), `o` exports the project's saved explanations to a zip file and `i` imports one (see [Exporting and importing](#exporting-and-importing)), `t` toggles
+at point after asking yes or no (it is removed from the saved file too), `S` replaces the questions about the highlighted line, or about the section when no line is highlighted, with one question and one answer after a yes or no (the originals are removed, the diagrams they showed are kept, and point moves to the new question), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `m` splits the pane with a shown diagram, `C` collapses every section (only the headings show), `o` exports the project's saved explanations to a zip file and `i` imports one (see [Exporting and importing](#exporting-and-importing)), `t` toggles
 the pane, `q` closes it. A
 section refresh is kept with its section, so it survives later explanations until a
 full refresh (`g`) replaces the whole explanation. It also resets the section: its

@@ -124,6 +124,32 @@ The result is a `result` event with `task: "delete_question"`, carrying `explana
 or the question is no longer in the section, the request fails with `explanation_missing`,
 and nothing is written.
 
+### `explain` with task `summarize_questions`
+
+Replaces several questions about one section, or about one line of it, with one question and one
+answer. The originals are removed from the explanation and its file. Claude is called once, in a
+session of its own, and writes the summary from the questions and answers as they are stored. The
+prompt asks it not to search the code.
+
+- `task`: `"summarize_questions"`. `target` is the section `{start_line, end_line}`.
+- `explanation_key`: required, as for a follow-up.
+- `line`: optional. When it is given, it is a line of the target, and the questions about that line are
+  summarised. When it is absent, the questions about the whole section are.
+- `content`: the file's text, as for a follow-up, because the target is read from it.
+- `view`: use an id of its own, for example `"<file>#summary-<id>"`.
+
+The request fails with `bad_request` when there are fewer than two such questions, or when their text
+is longer than 40000 characters. It fails with `explanation_missing` when the explanation or its section
+is no longer cached, and with `invalid_response` when Claude returns no question or no answer. Nothing is
+written in any of these cases.
+
+The result is a `result` event with `task: "summarize_questions"`, carrying `explanation_key`, `line`,
+`question` (one line, at most 300 characters), `answer` (at most 12000 characters), `created_at`,
+`removed` (the number of questions replaced), `cache_path`, `document` and `sections`. The summary takes
+the place of the first question it replaces. The diagrams that the originals show are kept: the summary's
+answer links them, and the questions asked about those diagrams stay under them. The summary keeps the
+line of its questions, so a full refresh carries it over.
+
 ### `explain` with task `explain_detail`
 
 Adds a line-by-line explanation to every lines group of an explanation.
