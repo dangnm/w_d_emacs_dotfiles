@@ -44,6 +44,21 @@ master."
 (defvar-local code-reader-diff--shown nil
   "Non-nil while the source buffer shows the changes against the main branch.")
 
+(defvar-local code-reader-diff--changes nil
+  "The changes that the marks show, as (ADDED . REMOVED), or nil.
+See `code-reader-diff-parse'.  The explanation's section headings are coloured
+from it.")
+
+(defface code-reader-diff-section-added
+  '((t :inherit success))
+  "Colour of an explanation's section heading that has an added line against main."
+  :group 'code-reader-diff)
+
+(defface code-reader-diff-section-removed
+  '((t :inherit error))
+  "Colour of an explanation's section heading whose only changes are removed lines."
+  :group 'code-reader-diff)
+
 (defconst code-reader-diff--property 'code-reader-diff
   "Overlay property that marks an overlay of the diff view.")
 
@@ -172,11 +187,22 @@ drawn when the theme has no real default colour."
             (overlay-put overlay 'face (list :foreground colour))))
         (setq start-line (1+ line))))))
 
+(defun code-reader-diff-section-kind (start end changes)
+  "Return how the lines START to END differ from main: `added', `removed' or nil.
+CHANGES is (ADDED . REMOVED), as from `code-reader-diff-parse'.  The section is
+`added' when one of its lines was added, and `removed' when lines were only
+removed above one of its lines.  Removed lines belong to the section that holds
+the line below them, so a removal above the first line of the next section
+belongs to that section."
+  (cond ((seq-some (lambda (line) (<= start line end)) (car changes)) 'added)
+        ((seq-some (lambda (hunk) (<= start (car hunk) end)) (cdr changes)) 'removed)))
+
 (defun code-reader-diff-hide (buffer)
   "Remove the diff marks from BUFFER."
   (with-current-buffer buffer
     (remove-overlays (point-min) (point-max) code-reader-diff--property t)
-    (setq-local code-reader-diff--shown nil)))
+    (setq-local code-reader-diff--shown nil
+                code-reader-diff--changes nil)))
 
 (defun code-reader-diff--repo-root (file)
   "Return the top of the git repository that holds FILE, or nil.
@@ -228,7 +254,8 @@ Return non-nil when marks are shown."
                   (code-reader-diff--mark-added line))
                 (dolist (hunk (cdr changes))
                   (code-reader-diff--mark-removed (car hunk) (cdr hunk))))
-              (setq-local code-reader-diff--shown t))
+              (setq-local code-reader-diff--shown t
+                          code-reader-diff--changes changes))
             (message "Code Reader: %d added line(s) and %d removed block(s) against %s"
                      (length (car changes)) (length (cdr changes)) base)
             t))))))))

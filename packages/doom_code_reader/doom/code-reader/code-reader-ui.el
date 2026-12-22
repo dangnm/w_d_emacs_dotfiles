@@ -21,6 +21,7 @@
 (require 'code-reader-transport)
 (require 'code-reader-session)
 (require 'code-reader-highlight)
+(require 'code-reader-diff)
 
 (declare-function code-reader-sync-jump-at-point "code-reader-sync")
 (declare-function code-reader-sync-mouse-jump "code-reader-sync" (event))
@@ -996,7 +997,40 @@ worked out again."
                  (point (if (nth 2 place) (code-reader-ui--anchor-position (nth 2 place)) start)))
             (code-reader-ui--place-window window start point (nth 3 place))
             (code-reader-session-note-explanation view window)))
-        (code-reader-ui--reapply-active-marks view)))))
+        (code-reader-ui--reapply-active-marks view)
+        (code-reader-ui-mark-changed-sections view)))))
+
+(defun code-reader-ui-mark-changed-sections (view)
+  "Colour the section headings of VIEW's explanation by the changes of its source.
+A section with an added line is drawn in `code-reader-diff-section-added', and one
+whose only changes are removed lines in `code-reader-diff-section-removed'; see
+`code-reader-diff-section-kind'.  The colours are shown only while the source
+shows its diff marks, which `, D' in the picture sets.  Called after each redraw
+of the explanation, which erases its text, and when the marks are shown or hidden.
+Nothing happens when VIEW is nil."
+  (when view
+    (let* ((source (code-reader-view-source-buffer view))
+           (explanation (code-reader-view-explanation-buffer view))
+           (changes (and (buffer-live-p source)
+                         (buffer-local-value 'code-reader-diff--shown source)
+                         (buffer-local-value 'code-reader-diff--changes source))))
+      (when (buffer-live-p explanation)
+        (with-current-buffer explanation
+          (remove-overlays (point-min) (point-max) 'code-reader-diff-section t)
+          (when changes
+            (save-excursion
+              (goto-char (point-min))
+              (while (re-search-forward "^\\* Lines \\([0-9]+\\)–\\([0-9]+\\)" nil t)
+                (let* ((start (string-to-number (match-string 1)))
+                       (end (string-to-number (match-string 2)))
+                       (kind (code-reader-diff-section-kind start end changes)))
+                  (when kind
+                    (let ((overlay (make-overlay (match-beginning 0) (line-end-position))))
+                      (overlay-put overlay 'code-reader-diff-section t)
+                      (overlay-put overlay 'face
+                                   (if (eq kind 'added)
+                                       'code-reader-diff-section-added
+                                     'code-reader-diff-section-removed)))))))))))))
 
 (defun code-reader-ui-show-question (view created)
   "Put point on the question or answer written at CREATED, in VIEW's explanation.

@@ -434,8 +434,9 @@ against the main branch. The file is the one of the explanation on screen, if th
 otherwise the one the last jump from this picture opened, by a typed number or a click; otherwise
 the picture's own file. The file's buffer can be in any window, and when no window shows it, `, D`
 shows it in the window a jump would use. The file must be open. The main branch is the one of the file's own git repository. Added lines get the `diff-added` face,
-and removed lines appear as `diff-removed` lines above the line where they were. Unchanged lines are drawn in the theme's default text colour, so the changes stand out; changed lines keep their syntax colours. Press `, D` again
-to remove the marks. The comparison is with the merge point of the main branch and HEAD, and it
+and removed lines appear as `diff-removed` lines above the line where they were. Unchanged lines are drawn in the theme's default text colour, so the changes stand out; changed lines keep their syntax colours. While the marks show, the section headings of the explanation
+are coloured too: green for a section with an added line, red for one whose only change is removed
+lines. Press `, D` again to remove the marks and the colours. The comparison is with the merge point of the main branch and HEAD, and it
 includes uncommitted edits. The main branch is the remote's default branch (`origin/HEAD`, for
 example `staging`), and otherwise a local `main` or `master`. Set `code-reader-diff-base` to name
 it by hand. Save the file first: the marks follow the file on disk, and a buffer with unsaved
