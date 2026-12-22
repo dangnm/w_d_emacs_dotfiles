@@ -132,6 +132,7 @@ class ChangedAnswersDocumentTests(unittest.TestCase):
         prompt = build_user_prompt("changed_question", {
             "project_root": "/work/app", "base": "staging", "changed_files": "- lib/a.el\n- lib/b.el",
             "question": "How do they relate?", "changed_flow": "Flow of the change.", "retry_note": "",
+            "siblings": "",
         })
         self.assertIn("compared with staging", prompt)
         self.assertIn("- lib/b.el", prompt)
@@ -143,10 +144,12 @@ class ChangedAnswersDocumentTests(unittest.TestCase):
             "project_root": "/work/app", "base": "staging", "changed_files": "- lib/a.el",
             "question": "How do they relate?", "changed_flow": flow_rules(),
             "retry_note": "Your last answer broke a rule of the flow diagram: it has no messages.",
+            "siblings": "Other projects sit beside this one, in /work. SIBLING BLOCK\n",
         })
         self.assertIn("The diagram that shows the change is always its flow", prompt)
         self.assertIn("In a sequenceDiagram, write the messages in the order they run", prompt)
         self.assertIn("Your last answer broke a rule of the flow diagram: it has no messages.", prompt)
+        self.assertIn("SIBLING BLOCK", prompt)
         self.assertNotIn("{{", prompt)
 
 

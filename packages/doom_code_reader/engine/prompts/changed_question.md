@@ -7,6 +7,7 @@ Files the branch changed (paths from the project root):
 Question from the reader:
 {{question}}
 {{retry_note}}
+{{siblings}}
 Produce:
 - answer: a direct answer to the question. Start with the answer. Use short paragraphs or a few bullets, under 250 words. Quote identifiers exactly as written.
 - Read the files you need with the read-only tools before answering: the changed files, and any file they use, call or contain that the answer depends on. Name the files that matter to the answer. Do not describe every file.

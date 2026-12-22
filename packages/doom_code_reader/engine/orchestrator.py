@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from engine import archive, carry, changed_store, project_text, protocol
+from engine import archive, carry, changed_store, project_text, protocol, siblings
 from engine.cache import ExplanationCache, make_key, read_text
 from engine.versions import SOURCE_NAME, Versions, blob_id, head_commit, is_blob
 from datetime import datetime, timezone
@@ -742,6 +742,10 @@ class Orchestrator:
         await emit(protocol.progress(req.id, "validating", _elapsed(started), 0))
         return ctx, call
 
+    def _sibling_values(self, req: ExplainRequest) -> dict[str, str]:
+        """Return the prompt value about the projects beside this one, and what they saved about their changes."""
+        return {"siblings": siblings.prompt_block(self._cache, Path(str(req.project_root)))}
+
     def _listed_changed_files(self, root: str) -> frozenset[str]:
         """Return the files of the Changed files list at the project's current commit, or none when it is not listed."""
         head = head_commit(root)
@@ -828,8 +832,8 @@ class Orchestrator:
             return _flow_problem_of(diagrams, listed, False), "; ".join(gap for gap in gaps if gap) or None
 
         ctx, call, diagrams, fatal, minor = await self._ask_flow(
-            ask_req, emit, MODIFY_DIAGRAM_TASK, FOLLOW_UP_SCHEMA, _modify_values(req, old_text, flow=flow),
-            pick, check)
+            ask_req, emit, MODIFY_DIAGRAM_TASK, FOLLOW_UP_SCHEMA,
+            {**_modify_values(req, old_text, flow=flow), **self._sibling_values(req)}, pick, check)
         try:
             answer = normalize_answer(call.structured)
         except InvalidResponse as exc:
@@ -886,7 +890,7 @@ class Orchestrator:
         if section is not None:
             ask_req = replace(req, target=Target(start_line=section.source_start, end_line=section.source_end))
         ctx, call = await self._ask_model(ask_req, emit, DIAGRAM_QUESTION_TASK, FOLLOW_UP_SCHEMA,
-                                          extra=_modify_values(req, old_text))
+                                          extra={**_modify_values(req, old_text), **self._sibling_values(req)})
         try:
             answer = normalize_answer(call.structured)
         except InvalidResponse as exc:
@@ -1460,7 +1464,7 @@ class Orchestrator:
 
         ctx, call, flow, problem, gap = await self._ask_flow(
             req, emit, CHANGED_QUESTION_TASK, FOLLOW_UP_SCHEMA,
-            _changed_question_values(store, req.question or ""), pick, check)
+            {**_changed_question_values(store, req.question or ""), **self._sibling_values(req)}, pick, check)
         try:
             answer = normalize_answer(call.structured)
         except InvalidResponse as exc:
@@ -2182,9 +2186,9 @@ def _reading_folders(project_root: Path) -> tuple[Path, ...]:
     project kept directly in the home folder would otherwise make every file in the home folder readable.
     The folders listed in DOOM_CODE_READER_FOLDERS (separated like PATH) come after it, when they exist.
     """
-    parent = Path(str(project_root)).resolve().parent
     folders: list[Path] = []
-    if parent not in (Path.home().resolve(), Path(parent.anchor)):
+    parent = siblings.sibling_folder(project_root)
+    if parent is not None:
         folders.append(parent)
     for raw in os.environ.get(api_route.FOLDERS_VAR, "").split(os.pathsep):
         if raw.strip():

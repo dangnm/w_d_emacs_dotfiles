@@ -313,6 +313,13 @@ its open paths as they were. `RET` on a file's name or its path shows that file 
 pane, and a jump to a section brings the explained file back. When git cannot compare the branch
 with a main branch, the list is left out and the warnings say why.
 
+A question about the list, or about one of its diagrams, is also given what the other projects in
+the same folder saved about their own changes, when they saved it at their current commit. A box
+in a diagram that is named after one of those projects, such as "Shop Web" for `shop-web`,
+is searched in that project too. Those saved answers are a guide only: the code decides. A project
+gets saved answers when its Changed files list is opened at its current commit, so the list must be
+opened there first.
+
 **Asking about the change.** With point on the list, or under it, `a` opens the question box
 about the whole change, not about one file. The answer goes under the list, in a `Diagrams`
 heading: each diagram the agent draws gets its own heading, and `v` on its link line shows it. The boxes for changed files are numbered, so typing a
