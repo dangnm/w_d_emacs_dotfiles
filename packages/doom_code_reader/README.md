@@ -463,8 +463,10 @@ source pane (the code window beside the explanation, wherever it is) changes to 
 the explanation above the picture switches to that file too. With no source pane, the window to the
 left of the diagram shows it. The file can be any file of the project, so a message that calls into
 another class opens that class.
-The diagram stays open and keeps the focus, so the next click works without a key. Clicking empty
-space does nothing.
+A press or a click on the picture moves the cursor into it, even when the cursor was in the
+explanation, and the explanation's key table goes. The diagram stays open and keeps the focus, so
+the next click works without a key. A click on empty space in the picture's buffer only moves the
+cursor there.
 
 Claude writes the links when it draws the diagram. The engine checks each one before it is saved:
 the file must be inside the project, the element must be in the diagram, and the identifier given

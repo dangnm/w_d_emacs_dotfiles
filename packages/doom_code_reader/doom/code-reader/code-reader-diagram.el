@@ -834,10 +834,25 @@ event and not from the selection.  Nothing happens for any other buffer."
   "Where a press on the picture began, as (WINDOW (X . Y) (HPX . VPX)), or nil.
 A drag from there moves the view; see `code-reader-diagram-drag'.")
 
+(defun code-reader-diagram--select-pressed (event)
+  "Move the cursor to the picture that EVENT was pressed or clicked in.
+The picture's mouse keys do not select its window by themselves, so without this
+a click on the picture left the cursor in the explanation beside it.  The
+explanation's key table goes too, as it does when the picture is drawn."
+  (let ((window (posn-window (event-start event))))
+    (when (and (window-live-p window)
+               (not (eq window (selected-window)))
+               (with-current-buffer (window-buffer window)
+                 (derived-mode-p 'code-reader-diagram-mode)))
+      (select-window window)
+      (code-reader-guide-hide))))
+
 (defun code-reader-diagram-drag-start (event)
   "Remember where a press on the picture began, so that a drag can move the picture.
-A press with no drag is still a click, which opens the code behind the part."
+A press with no drag is still a click, which opens the code behind the part.  The
+press also moves the cursor to the picture."
   (interactive "e")
+  (code-reader-diagram--select-pressed event)
   (code-reader-diagram--on-event
    event
    (lambda (window)
@@ -1278,8 +1293,10 @@ next click works without a key.  The file is remembered for D (see
                (message "Code Reader: no code is linked to this part of the diagram")))))))
 
 (defun code-reader-diagram-click (event)
-  "Open the code behind the part of the picture that was clicked."
+  "Open the code behind the part of the picture that was clicked.
+The cursor moves to the picture first, whether or not the click hit an image."
   (interactive "e")
+  (code-reader-diagram--select-pressed event)
   (let* ((position (event-start event))
          (image (posn-image position))
          (offset (posn-object-x-y position)))

@@ -4116,6 +4116,43 @@ The focus stays on the picture, as it does for zoom and pan."
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
 
+(ert-deftest code-reader-test-a-click-on-the-picture-moves-the-cursor-into-it ()
+  "A press or a click on the picture moves the cursor there, from the explanation beside it.
+The click counts whether or not an image is under the pointer, so a click on the blank
+part of the picture buffer moves the cursor too."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram)
+                       (code-reader-test--diagram-on-screen picture "/nonexistent/flow.mmd")))
+            (unwind-protect
+                (progn
+                  (with-selected-window window
+                    (code-reader-diagram-toggle-split))
+                  (let ((picture-window (code-reader-diagram--window view))
+                        (explanation-window (get-buffer-window explanation)))
+                    (should picture-window)
+                    (should explanation-window)
+                    ;; A blank click: no image under the pointer.
+                    (let ((blank (list picture-window 1 (cons 50 5) 0 nil 1
+                                       (cons 0 0) nil nil (cons 100 50))))
+                      (select-window explanation-window)
+                      (code-reader-diagram-drag-start (list 'down-mouse-1 blank))
+                      (should (eq (selected-window) picture-window))
+                      (select-window explanation-window)
+                      (code-reader-diagram-click (list 'mouse-1 blank))
+                      (should (eq (selected-window) picture-window)))
+                    ;; A click on the image itself.
+                    (let ((on-image (list picture-window 1 (cons 50 5) 0 nil 1
+                                          (cons 0 0) (cons 0 0) (cons 50 5) (cons 100 50))))
+                      (select-window explanation-window)
+                      (code-reader-diagram-click (list 'mouse-1 on-image))
+                      (should (eq (selected-window) picture-window)))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-diagram-moves-in-the-full-view-leave-the-explanation-alone ()
   "In the full diagram view the explanation is not on screen, so a picture move does not move it."
   (let* ((dir (make-temp-file "cr-diagram" t))
