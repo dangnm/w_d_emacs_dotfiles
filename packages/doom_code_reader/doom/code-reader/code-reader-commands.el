@@ -137,7 +137,7 @@ go to the previous defun."
   "Open the two-pane Code Reader view for the current file.
 The first time a file is opened, its whole content is explained.  Later opens
 keep the explanation already on screen, and bring its Changed files list up to
-date with the store; press `g' to regenerate the explanation."
+date with the store; press `, g' to regenerate the explanation."
   (interactive)
   (let ((view (code-reader-commands--view-here)))
     (code-reader-commands--show view)
@@ -169,7 +169,7 @@ explanation beside it, or its own view."
         (code-reader-ui-explanation-window view))))
 
 (defun code-reader-commands--return-from (window)
-  "Return the place that `q' goes back to: the explanation shown in WINDOW, and its point and start."
+  "Return the place that `, q' goes back to: the explanation shown in WINDOW, and its point and start."
   (list (window-buffer window) (window-point window) (window-start window)))
 
 (defun code-reader-commands--reopen (view)
@@ -200,7 +200,7 @@ brought up to date from the store.  A file with no explanation yet is explained.
 
 (defun code-reader-commands--draw-picture (picture window return)
   "Draw PICTURE's diagram again, from its file, in WINDOW, and move the cursor there.
-PICTURE is a diagram buffer.  RETURN is what `q' goes back to; nil keeps the one the
+PICTURE is a diagram buffer.  RETURN is what `, q' goes back to; nil keeps the one the
 picture has, which is where the explanation was before the picture.  The zoom of
 the picture is kept."
   (pcase-let ((`(,view ,title ,source ,kept-return)
@@ -264,7 +264,7 @@ explanation is shown and its first diagram, under the Changed files list, is dra
   "Explain the whole current file with Claude, in the explanation pane.
 The explanation covers every line, so scroll the source to find the part you
 need.  A saved explanation of the file is shown without starting the engine; press
-`g' to explain the file again."
+`, g' to explain the file again."
   (interactive)
   (let ((lines (code-reader-session-whole-file-lines (current-buffer))))
     (code-reader-commands--explain "explain_file" (car lines) (cdr lines) nil)))
@@ -349,7 +349,7 @@ section that has a detail explanation opens that detail again."
 Every lines group gets a \"Detail explanation\" subsection, with one entry per line
 of code, read from the top down.  Claude is asked for a few dozen lines at a time,
 and several calls run together, so this takes several minutes.  The details already
-shown are replaced; the questions and the rest of the explanation are kept.  `c'
+shown are replaced; the questions and the rest of the explanation are kept.  `, c'
 cancels it."
   (interactive)
   (let ((view (code-reader-commands--existing-view)))
@@ -364,7 +364,7 @@ cancels it."
 (defun code-reader-explain-section-detail ()
   "Explain the highlighted section in detail, line by line.
 Only that section's lines are asked about, and the rest of the explanation is kept.
-It starts without a question, because it is only one section's worth of calls.  `c'
+It starts without a question, because it is only one section's worth of calls.  `, c'
 cancels it.  With point on the Changed files list, it works that list out
 again from git, and asks Claude nothing."
   (interactive)
@@ -489,7 +489,7 @@ The answer's diagram file goes with it.  It cannot be undone."
 (defun code-reader-summarize-questions ()
   "Replace the questions about the highlighted line, or about the highlighted section, with one question and one answer.
 The line is the one the question box would ask about, when its detail entry is on
-screen (see `a'); otherwise the section is used.  Claude writes the summary from
+screen (see `, a'); otherwise the section is used.  Claude writes the summary from
 the questions as they are stored.  The questions it replaces are deleted from the
 saved file and cannot be undone, so this asks first.  Two or more are needed."
   (interactive)

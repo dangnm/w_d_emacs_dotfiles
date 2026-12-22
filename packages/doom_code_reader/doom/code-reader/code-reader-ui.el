@@ -28,6 +28,8 @@
 (declare-function code-reader-cancel "code-reader-commands")
 (declare-function code-reader-toggle-panel "code-reader-commands")
 (declare-function code-reader-close "code-reader-commands")
+(declare-function code-reader-export-cache "code-reader-commands")
+(declare-function code-reader-import-cache "code-reader-commands")
 (declare-function evil-set-initial-state "evil-core" (mode state))
 (declare-function evil-define-key* "evil-core"
                   (state keymap key def &rest bindings))
@@ -328,6 +330,31 @@ toggles the list itself."
          (not (eobp))
          (invisible-p (point)))))
 
+(defvar code-reader-explanation-leader-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map "a" #'code-reader-chat-focus)
+    (define-key map "v" #'code-reader-diagram-show-at-point)
+    (define-key map "g" #'code-reader-refresh)
+    (define-key map "r" #'code-reader-refresh-section)
+    (define-key map "c" #'code-reader-cancel)
+    (define-key map "t" #'code-reader-toggle-panel)
+    (define-key map "q" #'code-reader-close)
+    (define-key map "p" #'code-reader-copy-cache-path)
+    (define-key map "d" #'code-reader-delete-question)
+    (define-key map "D" #'code-reader-explain-detail)
+    (define-key map "s" #'code-reader-explain-section-detail)
+    (define-key map "S" #'code-reader-summarize-questions)
+    (define-key map "C" #'code-reader-collapse-all)
+    (define-key map "m" #'code-reader-diagram-toggle-split)
+    (define-key map "o" #'code-reader-export-cache)
+    (define-key map "i" #'code-reader-import-cache)
+    (define-key map "h" #'code-reader-sync-go-to-source)
+    (define-key map "j" #'code-reader-chat-go-to-box)
+    map)
+  "Keys typed after the comma in the explanation pane: `, a' asks, `, v' shows a diagram, and so on.
+The comma shows the key guide (see `code-reader-guide-leader').  The letters are
+not bound directly, so that evil's motion keys keep them.")
+
 (defvar code-reader-explanation-mode-map
   (let ((map (make-sparse-keymap)))
     ;; Everything else (folding with TAB, Org's own motion) is Org's.
@@ -338,37 +365,28 @@ toggles the list itself."
     ;; The Tab key can arrive as the tab event rather than as TAB, so both are bound.
     (define-key map [tab] #'code-reader-explanation-tab)
     (define-key map (kbd "<backtab>") #'org-shifttab)
-    (define-key map "g" #'code-reader-refresh)
-    (define-key map "c" #'code-reader-cancel)
-    (define-key map "t" #'code-reader-toggle-panel)
-    (define-key map "q" #'code-reader-close)
-    (define-key map "a" #'code-reader-chat-focus)
-    (define-key map "r" #'code-reader-refresh-section)
-    (define-key map "p" #'code-reader-copy-cache-path)
-    (define-key map "d" #'code-reader-delete-question)
-    (define-key map "D" #'code-reader-explain-detail)
-    (define-key map "s" #'code-reader-explain-section-detail)
-    (define-key map "S" #'code-reader-summarize-questions)
-    (define-key map "C" #'code-reader-collapse-all)
-    (define-key map (kbd "C-w h") #'code-reader-sync-go-to-source)
+    (define-key map "," #'code-reader-guide-leader)
     map)
-  "Keymap for `code-reader-explanation-mode'.")
+  "Keymap for `code-reader-explanation-mode'.  The other keys are `code-reader-explanation-leader-map'.")
 
 (define-derived-mode code-reader-explanation-mode org-mode "Code-Reader"
   "Major mode for the Code Reader explanation pane: an Org document.
 Each section is a heading.  TAB folds and unfolds it, and the questions asked
 about it are nested under it.  RET or mouse-1 on a section jumps to its source
 lines.  RET on a file of the Changed files list shows that file in the source
-pane.  C-w h goes to the source, wherever its window is.  g refreshes the explanation, r refreshes the highlighted section, D
-explains the whole file in detail (after a yes or no), s explains the
-highlighted section in detail, or works out the Changed files list again when
-point is on it, C collapses every section, a asks about the highlighted line or
-section,
-v or a click on the line shows the diagram that the answer on this line
-links to, q goes back from it,
-c cancels a running request, o exports the project's explanations to a zip file,
-i imports explanations from a zip file (see `code-reader-export-cache'),
-t toggles the panel and q closes the view.
+pane.  The other keys come after a comma, and the comma shows the key guide.
+, h goes to the source, wherever its window is.  , g refreshes the explanation,
+, r refreshes the highlighted section, , D explains the whole file in detail
+(after a yes or no), , s explains the highlighted section in detail, or works
+out the Changed files list again when point is on it, , C collapses every
+section, , a asks about the highlighted line or section, , j goes to the
+question box.  , v, or a click on a diagram link, shows the diagram that the
+answer on this line links to, and , m splits the pane with it.  , c cancels a
+running request, , o exports the project's explanations to a zip file, , i
+imports explanations from a zip file (see `code-reader-export-cache'), , t
+toggles the panel, , q closes the view, , p copies the cache file path, , d
+deletes the question or answer at point, and , S summarises the questions about
+the highlighted line or section.
 Evil users get the same keys in motion state."
   (setq-local truncate-lines nil)
   (setq buffer-read-only t)
@@ -390,19 +408,7 @@ Evil users get the same keys in motion state."
       (kbd "TAB") #'code-reader-explanation-tab
       [tab] #'code-reader-explanation-tab
       (kbd "<backtab>") #'org-shifttab
-      "g" #'code-reader-refresh
-      "c" #'code-reader-cancel
-      "t" #'code-reader-toggle-panel
-      "a" #'code-reader-chat-focus
-      "r" #'code-reader-refresh-section
-      "p" #'code-reader-copy-cache-path
-      "d" #'code-reader-delete-question
-      "D" #'code-reader-explain-detail
-      "s" #'code-reader-explain-section-detail
-      "S" #'code-reader-summarize-questions
-      "C" #'code-reader-collapse-all
-      (kbd "C-w h") #'code-reader-sync-go-to-source
-      "q" #'code-reader-close)))
+      "," #'code-reader-guide-leader)))
 
 ;; evil-snipe binds s and S in normal and motion state, in every buffer, and its keymap
 ;; comes before the pane's own keys, so s would start a snipe instead of the section detail.

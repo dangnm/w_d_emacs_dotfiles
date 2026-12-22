@@ -9,7 +9,8 @@
 ;; explanation pane.  The next command after that clears it, whether or not the
 ;; cursor moves: any key typed in the explanation pane or in the picture of a
 ;; diagram, and any move back to the source.  Selecting the panel (for example with
-;; `C-w j') also clears it, so the question box is ready to type in at once.
+;; `, j') also clears it, so the question box is ready to type in at once.  The comma
+;; shows the table, and the key after it is read from the comma's own keymap.
 ;; Nothing here reads or writes explanation text, and no window is created,
 ;; deleted or resized: only the panel's buffer changes.
 
@@ -28,16 +29,16 @@
   "Column titles of the key guide.")
 
 (defconst code-reader-guide-rows
-  '((("RET / click" . "jump to the source") . ("g" . "refresh the explanation"))
-    (("a" . "ask about the highlighted line or section") . ("r" . "refresh this section"))
-    (("v / click" . "show the diagram on this line") . ("c" . "cancel the running request"))
-    (("C-w h" . "go back to the source") . ("t / q" . "toggle the pane / close the reader"))
-    (("C-w j" . "go to the question box") . ("p" . "copy the cache file path"))
-    (("d" . "delete the question or answer at point") . ("D" . "explain the whole file in detail"))
-    (("C" . "collapse all sections") . ("s" . "explain this section in detail"))
-    (("S" . "summarise the questions about this line or section") . nil)
-    (("o" . "export the explanations to a zip") . ("i" . "import explanations from a zip")))
-  "Rows of the key guide.
+  '((("RET / click" . "jump to the source") . (", g" . "refresh the explanation"))
+    ((", a" . "ask about the highlighted line or section") . (", r" . "refresh this section"))
+    ((", v / click" . "show the diagram on this line") . (", c" . "cancel the running request"))
+    ((", h" . "go back to the source") . (", t / , q" . "toggle the pane / close the reader"))
+    ((", j" . "go to the question box") . (", p" . "copy the cache file path"))
+    ((", d" . "delete the question or answer at point") . (", D" . "explain the whole file in detail"))
+    ((", C" . "collapse all sections") . (", s" . "explain this section in detail"))
+    ((", S" . "summarise the questions about this line or section") . (", m" . "split with the diagram"))
+    ((", o" . "export the explanations to a zip") . (", i" . "import explanations from a zip")))
+  "Rows of the key guide, shown after the comma.
 Each row is (LEFT . RIGHT), and each cell is (KEY . TEXT), or nil for an empty cell.")
 
 (defvar code-reader-guide--shown nil
@@ -121,6 +122,17 @@ Each row is (LEFT . RIGHT), and each cell is (KEY . TEXT), or nil for an empty c
         (setq code-reader-guide--shown t
               code-reader-guide--view view)))))
 
+(defun code-reader-guide-leader ()
+  "Show the key guide, then take the key typed after the comma.
+This is the comma's command in the explanation pane.  The key that follows is read
+from `code-reader-explanation-leader-map', and the command it runs clears the guide
+like any other command."
+  (interactive)
+  (let ((view (code-reader-session-view-of (current-buffer))))
+    (when view
+      (code-reader-guide--show view)))
+  (set-transient-map code-reader-explanation-leader-map))
+
 (defun code-reader-guide--post-command ()
   "Manage the key table after each command, in the explanation pane and in the panel.
 The table appears when the cursor enters the explanation pane from the source.
@@ -142,6 +154,8 @@ shows the question box."
                (view (and code-reader-session--views (code-reader-session-view-of buffer)))
                (in-explanation (and view (eq buffer (code-reader-view-explanation-buffer view)))))
           (cond
+           ;; The comma shows the table itself, so the table stays up for the key after it.
+           ((memq this-command '(code-reader-guide-leader code-reader-diagram-leader)) nil)
            ((and in-explanation
                  (window-live-p previous)
                  (eq (window-buffer previous) (code-reader-view-source-buffer view)))

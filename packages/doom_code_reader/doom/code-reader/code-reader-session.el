@@ -454,7 +454,7 @@ scroll sync then sees nothing to follow."
 ;;; Staleness
 ;;
 ;; An explanation never expires on its own.  Editing the source leaves it in
-;; place, and only `g' (a refresh) replaces it.
+;; place, and only `, g' (a refresh) replaces it.
 
 (defun code-reader-session--on-kill-buffer ()
   "Global `kill-buffer-hook': dispose a view when its source buffer dies."

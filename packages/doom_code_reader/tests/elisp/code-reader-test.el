@@ -664,19 +664,79 @@ Binds `view', `source', `src-win' and `exp-win'."
   (let ((text (mapconcat #'substring-no-properties (code-reader-guide--lines) "\n")))
     (should (string-match-p "Go to.*Actions" text))
     (should (string-match-p "RET / click: jump to the source" text))
-    (should (string-match-p "v / click: show the diagram on this line" text))
-    (should (string-match-p "g: refresh the explanation" text))
-    (should (string-match-p "c: cancel the running request" text))
-    (should (string-match-p "r: refresh this section" text))
-    (should (string-match-p "t / q: toggle the pane / close the reader" text))
-    (should (string-match-p "p: copy the cache file path" text))
-    (should (string-match-p "d: delete the question or answer at point" text))
-    (should (string-match-p "s: explain this section in detail" text))
-    (should (string-match-p "o: export the explanations to a zip" text))
-    (should (string-match-p "i: import explanations from a zip" text))
+    (should (string-match-p ", v / click: show the diagram on this line" text))
+    (should (string-match-p ", g: refresh the explanation" text))
+    (should (string-match-p ", c: cancel the running request" text))
+    (should (string-match-p ", r: refresh this section" text))
+    (should (string-match-p ", t / , q: toggle the pane / close the reader" text))
+    (should (string-match-p ", p: copy the cache file path" text))
+    (should (string-match-p ", d: delete the question or answer at point" text))
+    (should (string-match-p ", s: explain this section in detail" text))
+    (should (string-match-p ", o: export the explanations to a zip" text))
+    (should (string-match-p ", i: import explanations from a zip" text))
     (should (= (length (code-reader-guide--lines)) (+ 2 (length code-reader-guide-rows))))
     ;; The whole table fits in the bottom panel.
     (should (<= (length (code-reader-guide--lines)) code-reader-chat-lines))))
+
+(ert-deftest code-reader-test-comma-is-the-leader-in-both-panes ()
+  "The comma opens the key menu in the explanation pane and in a picture."
+  (should (eq (lookup-key code-reader-explanation-mode-map ",") #'code-reader-guide-leader))
+  (should (eq (lookup-key code-reader-diagram-mode-map ",") #'code-reader-diagram-leader)))
+
+(ert-deftest code-reader-test-explanation-letters-are-under-the-comma ()
+  "Each letter key of the explanation pane is in its leader map, and none is bound on its own,
+so that evil's motion keys keep their letters."
+  (dolist (pair '(("a" . code-reader-chat-focus) ("v" . code-reader-diagram-show-at-point)
+                  ("g" . code-reader-refresh) ("r" . code-reader-refresh-section)
+                  ("c" . code-reader-cancel) ("t" . code-reader-toggle-panel)
+                  ("q" . code-reader-close) ("p" . code-reader-copy-cache-path)
+                  ("d" . code-reader-delete-question) ("D" . code-reader-explain-detail)
+                  ("s" . code-reader-explain-section-detail) ("S" . code-reader-summarize-questions)
+                  ("C" . code-reader-collapse-all) ("m" . code-reader-diagram-toggle-split)
+                  ("o" . code-reader-export-cache) ("i" . code-reader-import-cache)
+                  ("h" . code-reader-sync-go-to-source) ("j" . code-reader-chat-go-to-box)))
+    (should (eq (lookup-key code-reader-explanation-leader-map (car pair)) (cdr pair)))
+    (should-not (eq (lookup-key code-reader-explanation-mode-map (car pair)) (cdr pair)))))
+
+(ert-deftest code-reader-test-picture-letters-are-under-the-comma ()
+  "Each letter key of a picture is in its leader map, and none is bound on its own."
+  (dolist (pair '(("q" . code-reader-diagram-back) ("e" . code-reader-diagram-open-source)
+                  ("a" . code-reader-diagram-ask) ("c" . code-reader-diagram-change)
+                  ("x" . code-reader-diagram-export-github) ("D" . code-reader-diagram-toggle-diff)
+                  ("m" . code-reader-diagram-toggle-split) ("o" . code-reader-export-cache)
+                  ("i" . code-reader-import-cache) ("h" . code-reader-diagram-go-to-source)))
+    (should (eq (lookup-key code-reader-diagram-leader-map (car pair)) (cdr pair)))
+    (should-not (eq (lookup-key code-reader-diagram-mode-map (car pair)) (cdr pair)))))
+
+(ert-deftest code-reader-test-comma-shows-the-explanation-key-guide-and-arms-the-letters ()
+  "The comma in the explanation pane shows the key guide, and the key after it is read from the leader map."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (select-window exp-win)
+    (unwind-protect
+        (progn
+          (code-reader-guide-leader)
+          (should code-reader-guide--shown)
+          (should (eq (lookup-key overriding-terminal-local-map "v")
+                      #'code-reader-diagram-show-at-point)))
+      (setq overriding-terminal-local-map nil))))
+
+(ert-deftest code-reader-test-comma-in-a-picture-shows-its-keys-and-arms-the-letters ()
+  "The comma in a picture shows its key table, and the key after it is read from the leader map."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,_window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  (code-reader-diagram-leader)
+                  (should (window-live-p code-reader-diagram--keys-window))
+                  (should (eq (lookup-key overriding-terminal-local-map "x")
+                              #'code-reader-diagram-export-github)))
+              (setq overriding-terminal-local-map nil)
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
 
 (ert-deftest code-reader-test-copy-cache-path-shows-and-copies-the-path ()
   "The p key shows the explanation's cache file, and copies its path to the kill ring and clipboard."
@@ -844,11 +904,22 @@ question box, and what is typed in the box is not moved by the hook."
       (should (code-reader-ui--point-in-window-p (window-point exp-win) exp-win)))))
 
 (ert-deftest code-reader-test-chat-focus-moves-to-the-question-box ()
-  "The `a' key in the explanation pane moves to the question box."
+  "The `, a' key in the explanation pane moves to the question box."
   (code-reader-test--with-panes 200 code-reader-test--window-sections
     (select-window exp-win)
     (code-reader-chat-focus)
     (should (eq (selected-window) (code-reader-chat--window view)))))
+
+(ert-deftest code-reader-test-chat-go-to-box-keeps-the-subject ()
+  "The comma then j moves to the question box, and keeps the subject the box is set to."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (with-current-buffer (code-reader-chat--ensure-buffer view)
+      (setq code-reader-chat--subject (list :changed-files t)))
+    (select-window exp-win)
+    (code-reader-chat-go-to-box)
+    (should (eq (selected-window) (code-reader-chat--window view)))
+    (with-current-buffer (code-reader-chat--buffer-of view)
+      (should (equal code-reader-chat--subject (list :changed-files t))))))
 
 (ert-deftest code-reader-test-chat-send-sends-the-question-and-clears-the-box ()
   "RET in the question box sends the question about the highlighted section, then clears the box."
@@ -1204,14 +1275,14 @@ A file whose explanation is still being written is left alone."
 ;;; Deleting a question
 
 (ert-deftest code-reader-test-d-deletes-the-question-at-point-after-a-yes-or-no ()
-  "d asks yes or no.  No sends nothing.  Yes asks the engine to delete the question, and the
+  "`, d' asks yes or no.  No sends nothing.  Yes asks the engine to delete the question, and the
 answer leaves the pane once the engine has done it."
   (code-reader-test--with-panes 200 code-reader-test--window-sections
     (let ((answered (code-reader-test--with-followup code-reader-test--window-sections
                                                      "w-s2" "Why?" "Because.")))
       (code-reader-session-apply-result view (code-reader-test--result "pane-1" answered))
       (code-reader-ui-render view))
-    (should (equal (lookup-key code-reader-explanation-mode-map "d") #'code-reader-delete-question))
+    (should (equal (lookup-key code-reader-explanation-leader-map "d") #'code-reader-delete-question))
     (let ((sent nil))
       (with-current-buffer (code-reader-view-explanation-buffer view)
         (goto-char (code-reader-test--text-pos "** Question: Why?"))
@@ -1259,10 +1330,10 @@ answer leaves the pane once the engine has done it."
   "A section with two questions about line 1, which the summary tests replace.")
 
 (ert-deftest code-reader-test-S-is-bound-and-the-key-guide-lists-it ()
-  "S summarises the questions about the highlighted line or section, and the key guide says so."
-  (should (eq (lookup-key code-reader-explanation-mode-map "S") #'code-reader-summarize-questions))
+  "`, S' summarises the questions about the highlighted line or section, and the key guide says so."
+  (should (eq (lookup-key code-reader-explanation-leader-map "S") #'code-reader-summarize-questions))
   (let ((text (mapconcat #'substring-no-properties (code-reader-guide--lines) "\n")))
-    (should (string-match-p "S: summarise the questions about this line or section" text))))
+    (should (string-match-p ", S: summarise the questions about this line or section" text))))
 
 (ert-deftest code-reader-test-S-asks-yes-or-no-and-sends-nothing-on-no ()
   "S asks before it replaces the questions, and a no sends nothing."
@@ -1430,12 +1501,12 @@ answer leaves the pane once the engine has done it."
   "Sections for the detail tests.  The first has a detail explanation; the second has none.")
 
 (ert-deftest code-reader-test-D-and-s-are-bound-and-the-key-guide-lists-them ()
-  "D explains the whole file in detail, s explains the highlighted section in detail, and the key guide says so."
-  (should (eq (lookup-key code-reader-explanation-mode-map "D") #'code-reader-explain-detail))
-  (should (eq (lookup-key code-reader-explanation-mode-map "s") #'code-reader-explain-section-detail))
+  "`, D' explains the whole file in detail, `, s' explains the highlighted section in detail, and the key guide says so."
+  (should (eq (lookup-key code-reader-explanation-leader-map "D") #'code-reader-explain-detail))
+  (should (eq (lookup-key code-reader-explanation-leader-map "s") #'code-reader-explain-section-detail))
   (let ((text (mapconcat #'substring-no-properties (code-reader-guide--lines) "\n")))
-    (should (string-match-p "D: explain the whole file in detail" text))
-    (should (string-match-p "s: explain this section in detail" text))))
+    (should (string-match-p ", D: explain the whole file in detail" text))
+    (should (string-match-p ", s: explain this section in detail" text))))
 
 (ert-deftest code-reader-test-D-asks-yes-or-no-and-sends-nothing-on-no ()
   "D asks before it explains the whole file, and a no starts nothing."
@@ -1569,10 +1640,10 @@ could not be opened."
         (should (= (with-current-buffer source (line-number-at-pos (point) t)) 100))))))
 
 (ert-deftest code-reader-test-C-is-bound-and-the-key-guide-lists-it ()
-  "C collapses every section of the explanation, and the key guide lists it."
-  (should (eq (lookup-key code-reader-explanation-mode-map "C") #'code-reader-collapse-all))
+  "`, C' collapses every section of the explanation, and the key guide lists it."
+  (should (eq (lookup-key code-reader-explanation-leader-map "C") #'code-reader-collapse-all))
   (let ((text (mapconcat #'substring-no-properties (code-reader-guide--lines) "\n")))
-    (should (string-match-p "C: collapse all sections" text))))
+    (should (string-match-p ", C: collapse all sections" text))))
 
 (ert-deftest code-reader-test-C-collapses-every-section-and-its-detail ()
   "C folds every section, with its text, questions and detail explanation, so only the headings show.
@@ -1788,8 +1859,8 @@ The point moves to a heading when the text under it was folded away."
     (should (equal sent '(:type "clear_cache")))))
 
 (ert-deftest code-reader-test-r-refreshes-the-highlighted-section ()
-  "The r key in the explanation pane is bound to the section refresh."
-  (should (eq (lookup-key code-reader-explanation-mode-map "r") #'code-reader-refresh-section)))
+  "The `, r' key in the explanation pane is bound to the section refresh."
+  (should (eq (lookup-key code-reader-explanation-leader-map "r") #'code-reader-refresh-section)))
 
 (ert-deftest code-reader-test-section-refresh-covers-only-the-highlighted-lines ()
   "A section refresh asks for the highlighted section's lines only, on a view of its own."
@@ -3267,15 +3338,15 @@ The engine writes a %%{init} line for the ELK layout above the flowchart line."
       (delete-directory dir t))))
 
 (ert-deftest code-reader-test-diagram-export-github-is-bound-to-x-and-in-the-key-table ()
-  "x copies the diagram for GitHub in the diagram view, and the key table lists it."
-  (should (eq (lookup-key code-reader-diagram-mode-map "x") #'code-reader-diagram-export-github))
+  "`, x' copies the diagram for GitHub in the picture, and the key table lists it."
+  (should (eq (lookup-key code-reader-diagram-leader-map "x") #'code-reader-diagram-export-github))
   (should (cl-some (lambda (row)
-                     (cl-some (lambda (cell) (and cell (equal (car cell) "x")))
+                     (cl-some (lambda (cell) (and cell (equal (car cell) ", x")))
                               (list (car row) (cdr row))))
                    code-reader-diagram-guide-rows)))
 
-(ert-deftest code-reader-test-diagram-export-github-x-works-in-motion-state ()
-  "Under evil, x copies the diagram for GitHub in motion state, the state the diagram view is in."
+(ert-deftest code-reader-test-diagram-export-github-is-after-the-comma-in-motion-state ()
+  "Under evil, the comma opens the picture's keys in motion state, and x is not bound on its own."
   (skip-unless (locate-library "evil"))
   (require 'evil)
   (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
@@ -3284,24 +3355,25 @@ The engine writes a %%{init} line for the ELK layout above the flowchart line."
         (with-current-buffer diagram
           (evil-local-mode 1)
           (evil-motion-state)
-          (should (eq (key-binding "x") #'code-reader-diagram-export-github)))
+          (should (eq (key-binding ",") #'code-reader-diagram-leader))
+          (should-not (eq (key-binding "x") #'code-reader-diagram-export-github)))
       (kill-buffer diagram))))
 
 (ert-deftest code-reader-test-diagram-keys-are-bound ()
-  "v shows a diagram in the explanation; in the diagram view q quits, + and - zoom, hjkl move, e opens the source."
-  (should (eq (lookup-key code-reader-explanation-mode-map "v") #'code-reader-diagram-show-at-point))
-  (should (eq (lookup-key code-reader-diagram-mode-map "q") #'code-reader-diagram-back))
-  (should (eq (lookup-key code-reader-diagram-mode-map "e") #'code-reader-diagram-open-source))
+  "`, v' shows a diagram in the explanation; in the picture `, q' goes back, + and - zoom, h j k l move, `, e' opens the source."
+  (should (eq (lookup-key code-reader-explanation-leader-map "v") #'code-reader-diagram-show-at-point))
+  (should (eq (lookup-key code-reader-diagram-leader-map "q") #'code-reader-diagram-back))
+  (should (eq (lookup-key code-reader-diagram-leader-map "e") #'code-reader-diagram-open-source))
   (should (eq (lookup-key code-reader-diagram-mode-map "+") #'code-reader-diagram-zoom-in))
   (should (eq (lookup-key code-reader-diagram-mode-map "-") #'code-reader-diagram-zoom-out))
   (should (eq (lookup-key code-reader-diagram-mode-map "h") #'code-reader-diagram-pan-left))
   (should (eq (lookup-key code-reader-diagram-mode-map "j") #'code-reader-diagram-pan-down))
   (should (eq (lookup-key code-reader-diagram-mode-map "k") #'code-reader-diagram-pan-up))
   (should (eq (lookup-key code-reader-diagram-mode-map "l") #'code-reader-diagram-pan-right))
-  (should (eq (lookup-key code-reader-explanation-mode-map "q") #'code-reader-close))
-  (should (eq (lookup-key code-reader-diagram-mode-map "m") #'code-reader-diagram-toggle-split))
-  (should (eq (lookup-key code-reader-explanation-mode-map "m") #'code-reader-diagram-toggle-split))
-  (should (string-match-p "m: split with the explanation"
+  (should (eq (lookup-key code-reader-explanation-leader-map "q") #'code-reader-close))
+  (should (eq (lookup-key code-reader-diagram-leader-map "m") #'code-reader-diagram-toggle-split))
+  (should (eq (lookup-key code-reader-explanation-leader-map "m") #'code-reader-diagram-toggle-split))
+  (should (string-match-p ", m: split with the explanation"
                           (mapconcat #'identity (code-reader-diagram--key-lines) "\n"))))
 
 (ert-deftest code-reader-test-diagram-takes-the-key-guide-panel-away ()
@@ -4372,9 +4444,9 @@ or in the picture's.  It opens a new window instead."
         (when (get-file-buffer here) (kill-buffer (get-file-buffer here)))
         (delete-directory dir t)))))
 
-(ert-deftest code-reader-test-C-w-h-in-the-explanation-goes-to-the-source-wherever-it-is ()
-  "C-w h in the explanation selects the source window, even when it is not to the left."
-  (should (eq (lookup-key code-reader-explanation-mode-map (kbd "C-w h"))
+(ert-deftest code-reader-test-comma-h-in-the-explanation-goes-to-the-source-wherever-it-is ()
+  "`, h' in the explanation selects the source window, even when it is not to the left."
+  (should (eq (lookup-key code-reader-explanation-leader-map "h")
               #'code-reader-sync-go-to-source))
   (code-reader-test--with-panes 200 code-reader-test--window-sections
     (let ((explanation (code-reader-view-explanation-buffer view)))
@@ -4385,9 +4457,9 @@ or in the picture's.  It opens a new window instead."
       (with-current-buffer explanation (code-reader-sync-go-to-source))
       (should (eq (window-buffer (selected-window)) source)))))
 
-(ert-deftest code-reader-test-C-w-h-in-the-picture-goes-to-its-source ()
-  "C-w h in the picture selects the window of the picture's source, wherever it is."
-  (should (eq (lookup-key code-reader-diagram-mode-map (kbd "C-w h"))
+(ert-deftest code-reader-test-comma-h-in-the-picture-goes-to-its-source ()
+  "`, h' in the picture selects the window of the picture's source, wherever it is."
+  (should (eq (lookup-key code-reader-diagram-leader-map "h")
               #'code-reader-diagram-go-to-source))
   (let* ((windows (current-window-configuration))
          (source (generate-new-buffer " *cr-source*"))
@@ -4630,14 +4702,14 @@ number starts with waits for the next digit, RET opens what was typed, and DEL t
       (delete-directory dir t))))
 
 (ert-deftest code-reader-test-diagram-c-asks-to-change-the-diagram ()
-  "In the diagram view, c is bound to the ask that changes the diagram."
-  (should (eq (lookup-key code-reader-diagram-mode-map "c") #'code-reader-diagram-change))
-  (should (cl-find "c" code-reader-diagram-guide-rows
+  "In the picture, `, c' is bound to the ask that changes the diagram."
+  (should (eq (lookup-key code-reader-diagram-leader-map "c") #'code-reader-diagram-change))
+  (should (cl-find ", c" code-reader-diagram-guide-rows
                    :key (lambda (row) (car (car row)))
                    :test #'equal)))
 
-(ert-deftest code-reader-test-diagram-c-asks-in-motion-state ()
-  "Under evil, c asks to change the diagram in motion state, the state the diagram view is in."
+(ert-deftest code-reader-test-diagram-c-is-after-the-comma-in-motion-state ()
+  "Under evil, the comma opens the picture's keys in motion state, and c is not bound on its own."
   (skip-unless (locate-library "evil"))
   (require 'evil)
   (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
@@ -4646,7 +4718,8 @@ number starts with waits for the next digit, RET opens what was typed, and DEL t
         (with-current-buffer diagram
           (evil-local-mode 1)
           (evil-motion-state)
-          (should (eq (key-binding "c") #'code-reader-diagram-change)))
+          (should (eq (key-binding ",") #'code-reader-diagram-leader))
+          (should-not (eq (key-binding "c") #'code-reader-diagram-change)))
       (kill-buffer diagram))))
 
 (ert-deftest code-reader-test-chat-header-names-the-diagram-it-changes ()
@@ -4695,17 +4768,17 @@ number starts with waits for the next digit, RET opens what was typed, and DEL t
     (should-not (code-reader-diagram--after-change buffer (list :answer "Done." :diagrams nil)))))
 
 (ert-deftest code-reader-test-diagram-a-asks-about-the-diagram ()
-  "In the diagram view, a is bound to the question about the diagram, and the key table lists it."
-  (should (eq (lookup-key code-reader-diagram-mode-map "a") #'code-reader-diagram-ask))
-  (should (cl-find "a" code-reader-diagram-guide-rows
+  "In the picture, `, a' is bound to the question about the diagram, and the key table lists it."
+  (should (eq (lookup-key code-reader-diagram-leader-map "a") #'code-reader-diagram-ask))
+  (should (cl-find ", a" code-reader-diagram-guide-rows
                    :key (lambda (row) (car (cdr row)))
                    :test #'equal))
-  (should (string-match-p "c: ask to change the diagram +| a: ask about the diagram"
+  (should (string-match-p ", c: ask to change the diagram +| , a: ask about the diagram"
                           (mapconcat #'identity (code-reader-diagram--key-lines) "\n"))))
 
-(ert-deftest code-reader-test-diagram-a-asks-in-motion-state ()
-  "Under evil, a asks about the diagram in motion state, and c still asks to change it.
-a is not bound in visual state, so it does not ask about a selection."
+(ert-deftest code-reader-test-diagram-a-is-after-the-comma-in-motion-state ()
+  "Under evil, the comma opens the picture's keys in motion state, and a is not bound on its own.
+a is not bound in visual state either, so it does not ask about a selection."
   (skip-unless (locate-library "evil"))
   (require 'evil)
   (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
@@ -4714,8 +4787,9 @@ a is not bound in visual state, so it does not ask about a selection."
         (with-current-buffer diagram
           (evil-local-mode 1)
           (evil-motion-state)
-          (should (eq (key-binding "a") #'code-reader-diagram-ask))
-          (should (eq (key-binding "c") #'code-reader-diagram-change))
+          (should (eq (key-binding ",") #'code-reader-diagram-leader))
+          (should-not (eq (key-binding "a") #'code-reader-diagram-ask))
+          (should-not (eq (key-binding "c") #'code-reader-diagram-change))
           (evil-visual-state)
           (should-not (eq (key-binding "a") #'code-reader-diagram-ask)))
       (kill-buffer diagram))))
@@ -5835,10 +5909,10 @@ under their names, as they are when the list is worked out.  The paths stay fold
       (delete-directory dir t))))
 
 (ert-deftest code-reader-test-diff-key-is-bound-to-D-and-in-the-key-table ()
-  "D toggles the diff in the diagram view, and the key table lists it."
-  (should (eq (lookup-key code-reader-diagram-mode-map "D") #'code-reader-diagram-toggle-diff))
+  "`, D' toggles the diff in the picture, and the key table lists it."
+  (should (eq (lookup-key code-reader-diagram-leader-map "D") #'code-reader-diagram-toggle-diff))
   (should (cl-some (lambda (row)
-                     (cl-some (lambda (cell) (and cell (equal (car cell) "D")))
+                     (cl-some (lambda (cell) (and cell (equal (car cell) ", D")))
                               (list (car row) (cdr row))))
                    code-reader-diagram-guide-rows)))
 
@@ -6058,8 +6132,8 @@ The picture's own file, which the explanation no longer shows, gets no marks."
       (kill-buffer picture)
       (kill-buffer scratch))))
 
-(ert-deftest code-reader-test-diff-d-works-in-motion-state ()
-  "Under evil, D toggles the diff in motion state, the state the diagram view is in."
+(ert-deftest code-reader-test-diff-is-after-the-comma-in-motion-state ()
+  "Under evil, the comma opens the picture's keys in motion state, and D is not bound on its own."
   (skip-unless (locate-library "evil"))
   (require 'evil)
   (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
@@ -6068,7 +6142,8 @@ The picture's own file, which the explanation no longer shows, gets no marks."
         (with-current-buffer diagram
           (evil-local-mode 1)
           (evil-motion-state)
-          (should (eq (key-binding "D") #'code-reader-diagram-toggle-diff)))
+          (should (eq (key-binding ",") #'code-reader-diagram-leader))
+          (should-not (eq (key-binding "D") #'code-reader-diagram-toggle-diff)))
       (kill-buffer diagram))))
 
 ;;; Export and import: o and i in the picture, the messages, and the KEY_PARTS header
@@ -6097,12 +6172,12 @@ and the arguments of each read-file-name call, the last one first."
     (list (nreverse sent) prompts)))
 
 (ert-deftest code-reader-test-picture-o-and-i-are-bound-to-export-and-import ()
-  "In the picture, o exports the saved explanations and i imports them."
-  (should (eq (lookup-key code-reader-diagram-mode-map "o") #'code-reader-export-cache))
-  (should (eq (lookup-key code-reader-diagram-mode-map "i") #'code-reader-import-cache)))
+  "In the picture, `, o' exports the saved explanations and `, i' imports them."
+  (should (eq (lookup-key code-reader-diagram-leader-map "o") #'code-reader-export-cache))
+  (should (eq (lookup-key code-reader-diagram-leader-map "i") #'code-reader-import-cache)))
 
-(ert-deftest code-reader-test-picture-o-and-i-work-in-motion-state ()
-  "Under evil, o and i run export and import in motion state, the state the picture is in."
+(ert-deftest code-reader-test-picture-o-and-i-are-after-the-comma-in-motion-state ()
+  "Under evil, the comma opens the picture's keys in motion state, and o and i are not bound on their own."
   (skip-unless (locate-library "evil"))
   (require 'evil)
   (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
@@ -6111,8 +6186,9 @@ and the arguments of each read-file-name call, the last one first."
         (with-current-buffer diagram
           (evil-local-mode 1)
           (evil-motion-state)
-          (should (eq (key-binding "o") #'code-reader-export-cache))
-          (should (eq (key-binding "i") #'code-reader-import-cache)))
+          (should (eq (key-binding ",") #'code-reader-diagram-leader))
+          (should-not (eq (key-binding "o") #'code-reader-export-cache))
+          (should-not (eq (key-binding "i") #'code-reader-import-cache)))
       (kill-buffer diagram))))
 
 (ert-deftest code-reader-test-picture-key-table-lists-export-and-import ()
@@ -6122,20 +6198,21 @@ and the arguments of each read-file-name call, the last one first."
     (should (string-match-p "import explanations" table))))
 
 (ert-deftest code-reader-test-explanation-o-and-i-are-bound-to-export-and-import ()
-  "In the explanation pane, o exports the saved explanations and i imports them."
-  (should (eq (lookup-key code-reader-explanation-mode-map "o") #'code-reader-export-cache))
-  (should (eq (lookup-key code-reader-explanation-mode-map "i") #'code-reader-import-cache)))
+  "In the explanation pane, `, o' exports the saved explanations and `, i' imports them."
+  (should (eq (lookup-key code-reader-explanation-leader-map "o") #'code-reader-export-cache))
+  (should (eq (lookup-key code-reader-explanation-leader-map "i") #'code-reader-import-cache)))
 
-(ert-deftest code-reader-test-explanation-o-and-i-work-in-motion-state ()
-  "Under evil, o and i in the explanation pane run export and import in motion state."
+(ert-deftest code-reader-test-explanation-o-and-i-are-after-the-comma-in-motion-state ()
+  "Under evil, the comma opens the explanation's keys in motion state, and o and i are not bound on their own."
   (skip-unless (locate-library "evil"))
   (require 'evil)
   (code-reader-test--with-panes 200 code-reader-test--window-sections
     (with-current-buffer (code-reader-view-explanation-buffer view)
       (evil-local-mode 1)
       (evil-motion-state)
-      (should (eq (key-binding "o") #'code-reader-export-cache))
-      (should (eq (key-binding "i") #'code-reader-import-cache)))))
+      (should (eq (key-binding ",") #'code-reader-guide-leader))
+      (should-not (eq (key-binding "o") #'code-reader-export-cache))
+      (should-not (eq (key-binding "i") #'code-reader-import-cache)))))
 
 (ert-deftest code-reader-test-explanation-export-uses-the-panes-project ()
   "Export from the explanation pane sends the project of the view that owns the pane."

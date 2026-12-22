@@ -122,15 +122,17 @@ A smaller step than + and - keeps a trackpad's many small turns from zooming too
   "How far, in pixels, a click may be from a diagram element and still hit it.")
 
 (defconst code-reader-diagram-guide-rows
-  '((("q" . "quit the diagram") . ("+ / wheel up" . "zoom in"))
+  '(((", q" . "quit the diagram") . ("+ / wheel up" . "zoom in"))
     (("- / wheel down" . "zoom out") . ("h j k l / drag" . "move the picture"))
-    (("click" . "open the code behind it") . ("e" . "open the Mermaid source"))
+    (("click" . "open the code behind it") . (", e" . "open the Mermaid source"))
     (("0-9" . "type the number of a part") . ("RET" . "open the code of that number"))
-    (("c" . "ask to change the diagram") . ("a" . "ask about the diagram"))
-    (("m" . "split with the explanation") . ("DEL" . "take back a digit"))
-    (("x" . "copy for GitHub") . ("D" . "diff with the main branch"))
-    (("o" . "export saved explanations") . ("i" . "import explanations")))
-  "Rows of the key table under a diagram.  Each cell is (KEY . TEXT), or nil.")
+    ((", c" . "ask to change the diagram") . (", a" . "ask about the diagram"))
+    ((", m" . "split with the explanation") . ("DEL" . "take back a digit"))
+    ((", x" . "copy for GitHub") . (", D" . "diff with the main branch"))
+    ((", o" . "export saved explanations") . (", i" . "import explanations"))
+    ((", h" . "go back to the source") . nil))
+  "Rows of the key table under a diagram.  The letter keys come after the comma.
+Each cell is (KEY . TEXT), or nil.")
 
 (defvar-local code-reader-diagram--view nil
   "The view whose explanation the diagram belongs to.")
@@ -139,7 +141,7 @@ A smaller step than + and - keeps a trackpad's many small turns from zooming too
   "The Mermaid source file that the diagram in this buffer was made from.")
 
 (defvar-local code-reader-diagram--return nil
-  "What `q' restores: the explanation buffer, its point and its window start.")
+  "What `, q' restores: the explanation buffer, its point and its window start.")
 
 (defvar-local code-reader-diagram--title nil
   "The title of the diagram, from the answer's link.")
@@ -1402,7 +1404,7 @@ it goes away.  When the window is too short for the strip, no table is shown."
 (defun code-reader-diagram--show (view title source return window picture error-text
                                        &optional keep-view)
   "Show a diagram in WINDOW, or in the selected window when WINDOW is gone.
-RETURN is what `q' restores.  PICTURE is the rendered file, or nil with
+RETURN is what `, q' restores.  PICTURE is the rendered file, or nil with
 ERROR-TEXT.  KEEP-VIEW, when non-nil, draws again the picture that is already
 shown for SOURCE with the zoom it has.  When that picture is already in WINDOW,
 its place on screen is kept too.  Otherwise the picture starts at the top left
@@ -1499,7 +1501,7 @@ Code Reader means the explanation, its source, the picture and the key table."
 
 (defun code-reader-diagram--render-into (view title source return window &optional keep-view)
   "Draw the diagram SOURCE of VIEW and show it in WINDOW, as `code-reader-diagram--show' does.
-TITLE names it, and RETURN is what `q' restores.  The file is read again when it is
+TITLE names it, and RETURN is what `, q' restores.  The file is read again when it is
 drawn, so the picture shows the source as it is now.  KEEP-VIEW is passed to
 `code-reader-diagram--show'."
   (code-reader-diagram--render
@@ -1760,7 +1762,7 @@ See `code-reader-diff.el'."
 
 (defun code-reader-diagram-go-to-source ()
   "Go to the source of this picture's explanation, wherever its window is.
-C-w h does this in the picture."
+`, h' does this in the picture."
   (interactive)
   (code-reader-sync-go-to-source-of
    (or (code-reader-diagram--explained-view)
@@ -1908,14 +1910,16 @@ The text goes to the kill ring and the clipboard."
   "Major mode for a Mermaid diagram shown in the explanation pane.
 Click a part of the picture to open its code.  + and - zoom the picture, and so
 does the mouse wheel, keeping the point under the pointer.  h, j, k and l move
-the picture, and so does a drag with mouse-1.  q goes back to the explanation,
-e opens the Mermaid source, and m splits the pane with the explanation above the
-picture."
+the picture, and so does a drag with mouse-1.  Digits and RET open a numbered
+part, and DEL takes back a digit.  The other keys come after a comma, which
+shows the key guide: , q goes back to the explanation, , e opens the Mermaid
+source, , m splits the pane with the explanation above the picture, , a asks
+about the diagram, , c asks to change it, , x copies it for GitHub, , D diffs it
+with the main branch, , o and , i export and import the explanations, and , h
+goes to the source."
   (setq-local truncate-lines t)
   (setq-local cursor-type nil))
 
-(define-key code-reader-diagram-mode-map "q" #'code-reader-diagram-back)
-(define-key code-reader-diagram-mode-map "e" #'code-reader-diagram-open-source)
 (define-key code-reader-diagram-mode-map "+" #'code-reader-diagram-zoom-in)
 (define-key code-reader-diagram-mode-map "-" #'code-reader-diagram-zoom-out)
 (define-key code-reader-diagram-mode-map "h" #'code-reader-diagram-pan-left)
@@ -1935,24 +1939,38 @@ picture."
 (define-key code-reader-diagram-mode-map (kbd "DEL") #'code-reader-diagram-delete-digit)
 (declare-function code-reader-export-cache "code-reader-commands" ())
 (declare-function code-reader-import-cache "code-reader-commands" ())
-(define-key code-reader-diagram-mode-map "o" #'code-reader-export-cache)
-(define-key code-reader-diagram-mode-map "i" #'code-reader-import-cache)
-(define-key code-reader-diagram-mode-map "a" #'code-reader-diagram-ask)
-(define-key code-reader-diagram-mode-map "c" #'code-reader-diagram-change)
-(define-key code-reader-diagram-mode-map "x" #'code-reader-diagram-export-github)
-(define-key code-reader-diagram-mode-map "D" #'code-reader-diagram-toggle-diff)
-(define-key code-reader-diagram-mode-map (kbd "C-w h") #'code-reader-diagram-go-to-source)
-(define-key code-reader-diagram-mode-map "m" #'code-reader-diagram-toggle-split)
-(define-key code-reader-explanation-mode-map "v" #'code-reader-diagram-show-at-point)
-(define-key code-reader-explanation-mode-map "m" #'code-reader-diagram-toggle-split)
-(define-key code-reader-explanation-mode-map "o" #'code-reader-export-cache)
-(define-key code-reader-explanation-mode-map "i" #'code-reader-import-cache)
+
+(defvar code-reader-diagram-leader-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map "q" #'code-reader-diagram-back)
+    (define-key map "e" #'code-reader-diagram-open-source)
+    (define-key map "a" #'code-reader-diagram-ask)
+    (define-key map "c" #'code-reader-diagram-change)
+    (define-key map "x" #'code-reader-diagram-export-github)
+    (define-key map "D" #'code-reader-diagram-toggle-diff)
+    (define-key map "m" #'code-reader-diagram-toggle-split)
+    (define-key map "o" #'code-reader-export-cache)
+    (define-key map "i" #'code-reader-import-cache)
+    (define-key map "h" #'code-reader-diagram-go-to-source)
+    map)
+  "Keys typed after the comma in a picture: `, q' goes back, `, a' asks, and so on.
+The letters are not bound directly, so that evil's motion keys keep them.")
+
+(define-key code-reader-diagram-mode-map "," #'code-reader-diagram-leader)
+
+(defun code-reader-diagram-leader ()
+  "Show the picture's key table, then take the key typed after the comma.
+The table is the one drawn under the picture, so it is shown again here.  The key
+that follows runs its command, which clears the table."
+  (interactive)
+  (code-reader-diagram--show-keys (current-buffer) (selected-window))
+  (set-transient-map code-reader-diagram-leader-map))
 
 (defun code-reader-diagram--open-link-at-point ()
   "Show the diagram that the link at point holds, and return t; else return nil.
 This is in `org-open-at-point-functions' in the explanation pane.  Org would
 open the link as a file from its own default folder, where the diagram is not,
-so a click on the link text shows the picture, as v does on the line."
+so a click on the link text shows the picture, as `, v' does on the line."
   (when (code-reader-diagram-link-on-line)
     (code-reader-diagram-show-at-point)
     t))
@@ -1967,15 +1985,8 @@ so a click on the link text shows the picture, as v does on the line."
   (when (fboundp 'evil-set-initial-state)
     (evil-set-initial-state 'code-reader-diagram-mode 'motion))
   (when (fboundp 'evil-define-key*)
-    (evil-define-key* 'motion code-reader-explanation-mode-map
-      "v" #'code-reader-diagram-show-at-point
-      "m" #'code-reader-diagram-toggle-split
-      "o" #'code-reader-export-cache
-      "i" #'code-reader-import-cache)
     (evil-define-key* 'motion code-reader-diagram-mode-map
-      "m" #'code-reader-diagram-toggle-split
-      "q" #'code-reader-diagram-back
-      "e" #'code-reader-diagram-open-source
+      "," #'code-reader-diagram-leader
       "+" #'code-reader-diagram-zoom-in
       "-" #'code-reader-diagram-zoom-out
       "h" #'code-reader-diagram-pan-left
@@ -1993,14 +2004,7 @@ so a click on the link text shows the picture, as v does on the line."
       (evil-define-key* 'motion code-reader-diagram-mode-map digit #'code-reader-diagram-type-digit))
     (evil-define-key* 'motion code-reader-diagram-mode-map
       (kbd "RET") #'code-reader-diagram-open-typed
-      (kbd "DEL") #'code-reader-diagram-delete-digit
-      "a" #'code-reader-diagram-ask
-      "c" #'code-reader-diagram-change
-      "x" #'code-reader-diagram-export-github
-      "D" #'code-reader-diagram-toggle-diff
-      "o" #'code-reader-export-cache
-      "i" #'code-reader-import-cache
-      (kbd "C-w h") #'code-reader-diagram-go-to-source)))
+      (kbd "DEL") #'code-reader-diagram-delete-digit)))
 
 ;;; Remote clients (w_emacs_remote)
 
