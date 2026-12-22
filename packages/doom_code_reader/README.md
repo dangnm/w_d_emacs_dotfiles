@@ -244,7 +244,7 @@ A file that differs is explained again when you ask.
 | Key | Command | What it does |
 |---|---|---|
 | `SPC c r r` | `code-reader-show-explanation` | show the explanation in its own buffer and move the cursor there. It is reloaded from the store, not written again, and its Changed files list is brought up to date. A file with no explanation yet is explained |
-| `SPC c r d` | `code-reader-show-diagram` | show the diagram and move the cursor to it, keeping its zoom. If no diagram is open, the first one under the Changed files list is drawn |
+| `SPC c r d` | `code-reader-show-diagram` | show the diagram and move the cursor to it, keeping its zoom. If no diagram is open, the first one under the Changed files list is drawn. When another file's explanation is shown or loaded, a picture beside it follows to that explanation's first diagram, at the same zoom and place |
 | `SPC c b` | `code-reader-explain-block` | explain the active region |
 | `SPC c F` | `code-reader-explain-function` | explain the function at point |
 

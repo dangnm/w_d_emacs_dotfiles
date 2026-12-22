@@ -1401,27 +1401,52 @@ it goes away.  When the window is too short for the strip, no table is shown."
 
 ;;; Showing a diagram
 
+(defun code-reader-diagram--picture-window-p (window)
+  "Return non-nil when WINDOW is live and shows a picture."
+  (and (window-live-p window)
+       (with-current-buffer (window-buffer window)
+         (derived-mode-p 'code-reader-diagram-mode))))
+
 (defun code-reader-diagram--show (view title source return window picture error-text
                                        &optional keep-view)
   "Show a diagram in WINDOW, or in the selected window when WINDOW is gone.
 RETURN is what `, q' restores.  PICTURE is the rendered file, or nil with
-ERROR-TEXT.  KEEP-VIEW, when non-nil, draws again the picture that is already
-shown for SOURCE with the zoom it has.  When that picture is already in WINDOW,
-its place on screen is kept too.  Otherwise the picture starts at the top left
-at zoom 1.0."
-  (let* ((buffer (code-reader-diagram--buffer view))
+ERROR-TEXT.  KEEP-VIEW says what is kept.  When it is t, the picture that is
+already shown for SOURCE is drawn again with the zoom it has, and when that picture
+is already in WINDOW, its place on screen is kept too.  When it is `carry', the
+picture replaces the other picture in WINDOW (see `code-reader-diagram-follow'): the
+zoom and the place of that picture are kept, and the cursor and the key guide stay
+where they are.  Nothing is drawn for `carry' when WINDOW no longer shows a picture.
+Otherwise the picture starts at the top left at zoom 1.0."
+  (unless (and (eq keep-view 'carry)
+               (not (code-reader-diagram--picture-window-p window)))
+    (code-reader-diagram--draw view title source return window picture error-text keep-view)))
+
+(defun code-reader-diagram--draw (view title source return window picture error-text keep-view)
+  "Draw a diagram in WINDOW, or in the selected window, as `code-reader-diagram--show' asks."
+  (let* ((carry (eq keep-view 'carry))
+         (buffer (code-reader-diagram--buffer view))
          (target (if (window-live-p window) window (selected-window)))
          (measure (and picture (code-reader-diagram--measure picture code-reader-diagram-scale)))
-         (same (and keep-view picture
+         (same (and (eq keep-view t) picture
                     (with-current-buffer buffer
                       (and code-reader-diagram--picture
                            (equal code-reader-diagram--source source)))))
-         (zoom (if same (with-current-buffer buffer code-reader-diagram--zoom) 1.0))
-         (in-place (and same (eq (window-buffer target) buffer))))
+         (zoom (cond (same (with-current-buffer buffer code-reader-diagram--zoom))
+                     (carry (with-current-buffer (window-buffer window)
+                              code-reader-diagram--zoom))
+                     (t 1.0)))
+         (in-place (and same (eq (window-buffer target) buffer)))
+         (place (and carry (cons (window-hscroll window) (window-vscroll window t)))))
     (set-window-buffer target buffer)
-    (select-window target)
-    ;; The picture is the cursor's place now, so the explanation's key guide goes.
-    (code-reader-guide-hide)
+    ;; Showing another buffer can reset the scroll, so the place is put back first.
+    (when place
+      (set-window-hscroll target (car place))
+      (set-window-vscroll target (cdr place) t))
+    (unless carry
+      (select-window target)
+      ;; The picture is the cursor's place now, so the explanation's key guide goes.
+      (code-reader-guide-hide))
     (with-current-buffer buffer
       (setq code-reader-diagram--source source
             code-reader-diagram--return return
@@ -1446,13 +1471,14 @@ at zoom 1.0."
           (goto-char (point-min))))
       ;; A picture that is redrawn in its own window keeps its place; the redraw has
       ;; already kept the view inside it.
-      (unless in-place
+      (unless (or in-place carry)
         (code-reader-diagram--reset-scroll target))
       (code-reader-diagram--update-header)
       ;; The picture comes back at the base scale, so a kept zoom is sharpened again.
-      (when same
+      (when (or same carry)
         (code-reader-diagram--sharpen)))
-    (code-reader-diagram--show-keys buffer target)))
+    (unless carry
+      (code-reader-diagram--show-keys buffer target))))
 
 ;; The key table goes at the next key.  It is cleared before each command, so the
 ;; key that comes next, in the picture, in the explanation or in the table itself,
@@ -1512,6 +1538,40 @@ drawn, so the picture shows the source as it is now.  KEEP-VIEW is passed to
        (code-reader-diagram--show view title source return window picture error-text keep-view)
        (when picture
          (code-reader-diagram--load-map view source))))))
+
+(defun code-reader-diagram--other-picture-window (view)
+  "Return the first window in this frame that shows a picture of an explanation other than VIEW's."
+  (seq-find (lambda (window)
+              (and (code-reader-diagram--picture-window-p window)
+                   (not (eq (buffer-local-value 'code-reader-diagram--view (window-buffer window))
+                            view))))
+            (window-list nil 'no-minibuf)))
+
+(defun code-reader-diagram-follow (view)
+  "Draw VIEW's first diagram in the picture pane, when that pane shows another explanation.
+This runs when VIEW's explanation is loaded or shown.  The diagram is the first link
+under VIEW's Changed files list, and the picture keeps the zoom and the place it has,
+as `code-reader-show-diagram' keeps them for the same file.  The cursor and the key
+guide stay where they are, and `, q' goes back to VIEW's explanation.  Nothing happens
+when VIEW's explanation is not on screen, when its list has no diagram, when its
+diagram file is not saved, or when no picture pane shows another explanation."
+  (let* ((window (code-reader-diagram--other-picture-window view))
+         (explanation-window (and window (code-reader-ui-explanation-window view)))
+         (explanation (and explanation-window (window-buffer explanation-window)))
+         (link (and explanation
+                    (with-current-buffer explanation
+                      (code-reader-diagram--first-changed-link))))
+         (source (and link
+                      (condition-case nil
+                          (code-reader-diagram--source-file view (car link))
+                        (user-error nil)))))
+    (when source
+      (code-reader-diagram--render-into
+       view (nth 1 link) source
+       (list explanation (window-point explanation-window) (window-start explanation-window))
+       window 'carry))))
+
+(add-hook 'code-reader-session-loaded-functions #'code-reader-diagram-follow)
 
 (defun code-reader-diagram--first-changed-link ()
   "Return (FILE TITLE POSITION) for the first diagram link under the Changed files list.
@@ -2005,6 +2065,15 @@ so a click on the link text shows the picture, as `, v' does on the line."
     (evil-define-key* 'motion code-reader-diagram-mode-map
       (kbd "RET") #'code-reader-diagram-open-typed
       (kbd "DEL") #'code-reader-diagram-delete-digit)))
+
+;; evil-snipe binds `,' in motion state (its `, repeats the last snipe backwards), and its
+;; override map comes before the picture's own keys, so `, ran evil-snipe ("Nothing to
+;; repeat") instead of the key table.  evil-snipe skips the modes in
+;; `evil-snipe-disabled-modes' when it turns on in a buffer, as it does for the explanation
+;; pane (see code-reader-ui.el).
+(defvar evil-snipe-disabled-modes)
+(with-eval-after-load 'evil-snipe
+  (add-to-list 'evil-snipe-disabled-modes 'code-reader-diagram-mode))
 
 ;;; Remote clients (w_emacs_remote)
 

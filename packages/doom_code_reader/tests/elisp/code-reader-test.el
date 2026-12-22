@@ -1566,6 +1566,26 @@ Skipped when evil-snipe is not installed."
           (should-not evil-snipe-override-local-mode)))
     (evil-snipe-mode -1)))
 
+(ert-deftest code-reader-test-evil-snipe-leaves-the-comma-to-the-picture ()
+  "evil-snipe takes , in motion state, so the picture turns it off: the comma opens the key table.
+Skipped when evil-snipe is not installed."
+  (skip-unless (locate-library "evil-snipe"))
+  (require 'evil-snipe)
+  (unwind-protect
+      (progn
+        (evil-snipe-mode 1)
+        (let* ((view (code-reader-view--create :file "/nonexistent/sample.el"))
+               (diagram (code-reader-diagram--buffer view)))
+          (unwind-protect
+              (with-current-buffer diagram
+                (turn-on-evil-snipe-override-mode)
+                (should-not evil-snipe-override-local-mode)
+                (evil-local-mode 1)
+                (evil-motion-state)
+                (should (eq (key-binding ",") #'code-reader-diagram-leader)))
+            (kill-buffer diagram))))
+    (evil-snipe-mode -1)))
+
 (ert-deftest code-reader-test-TAB-folds-and-opens-a-detail-item-from-anywhere-on-its-line ()
   "TAB on a detail item folds and opens it wherever point is on the item's line, not only at its start.
 Org's own TAB works only from the start of a list item's line, so a line number with several digits
@@ -2896,6 +2916,206 @@ its zoom.  SPC c r d in the picture keeps the zoom too.  Each draws the same fil
               (setq code-reader-session--views (delq view code-reader-session--views))
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
+
+(defun code-reader-test--follow-layout (dir picture-file with-diagram)
+  "Show a picture of an old explanation in the only window, with a new explanation above it.
+The new explanation's Changed files list links to first-flow.mmd in DIR when WITH-DIAGRAM.
+Return (OLD-EXPLANATION OLD-VIEW PICTURE-WINDOW OLD-DIAGRAM NEW-VIEW NEW-EXPLANATION
+EXPLANATION-WINDOW)."
+  (pcase-let ((`(,old-explanation ,old-view ,picture-window ,old-diagram)
+               (code-reader-test--diagram-on-screen picture-file (expand-file-name "old.mmd" dir))))
+    (let* ((new-explanation (generate-new-buffer " *cr-new-explanation*"))
+           (new-view (code-reader-view--create :file "/nonexistent/new.el"
+                                               :cache-path (expand-file-name "whole-file-English-new.org" dir)
+                                               :explanation-buffer new-explanation))
+           (explanation-window (split-window picture-window nil 'above)))
+      (with-current-buffer new-explanation
+        (org-mode)
+        (insert "* Summary\n")
+        (when with-diagram
+          (code-reader-test--append-changed-files new-explanation)))
+      (set-window-buffer explanation-window new-explanation)
+      (list old-explanation old-view picture-window old-diagram
+            new-view new-explanation explanation-window))))
+
+(ert-deftest code-reader-test-follow-draws-the-new-explanations-first-diagram-keeping-zoom-and-place ()
+  "A picture of another explanation is drawn again from the first Changed files diagram of the
+explanation shown beside it.  It keeps the zoom and the place it had.  The cursor stays in the
+explanation, and `, q' goes back to that explanation."
+  (let* ((dir (make-temp-file "cr-follow" t))
+         (picture-file (expand-file-name "picture.png" dir))
+         (renders nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture-file)
+          (with-temp-file (expand-file-name "first-flow.mmd" dir)
+            (insert "sequenceDiagram\n    A->>B: hi\n"))
+          ;; A wide picture, so that the view can be moved across it.  Vertical scroll is
+          ;; not set in batch, where there is no display, so only the horizontal place is checked.
+          (cl-letf (((symbol-function 'code-reader-diagram--measure)
+                     (lambda (_picture _scale) (cons (cons 4000 3000) 1.0)))
+                    ((symbol-function 'code-reader-diagram--render)
+                     (lambda (source _scale callback)
+                       (push source renders)
+                       (funcall callback picture-file nil))))
+            (pcase-let ((`(,old-explanation ,old-view ,picture-window ,old-diagram
+                           ,new-view ,new-explanation ,explanation-window)
+                         (code-reader-test--follow-layout dir picture-file t)))
+              (unwind-protect
+                  (progn
+                    (with-current-buffer old-diagram
+                      (setq code-reader-diagram--zoom 2.0))
+                    (code-reader-diagram--redraw old-diagram picture-window)
+                    (set-window-hscroll picture-window 3)
+                    (should (buffer-local-value 'code-reader-diagram--size old-diagram))
+                    (should (= (window-hscroll picture-window) 3))
+                    (select-window explanation-window)
+                    (code-reader-diagram-follow new-view)
+                    (let ((new-diagram (code-reader-diagram--buffer new-view)))
+                      (should (eq (window-buffer picture-window) new-diagram))
+                      (should (member (expand-file-name "first-flow.mmd" dir) renders))
+                      (should (eq (buffer-local-value 'code-reader-diagram--view new-diagram) new-view))
+                      (should (= (buffer-local-value 'code-reader-diagram--zoom new-diagram) 2.0))
+                      (should (= (window-hscroll picture-window) 3))
+                      (should (eq (selected-window) explanation-window))
+                      (should (eq (car (buffer-local-value 'code-reader-diagram--return new-diagram))
+                                  new-explanation))))
+                (when (get-buffer (code-reader-diagram--buffer-name new-view))
+                  (kill-buffer (code-reader-diagram--buffer-name new-view)))
+                (code-reader-test--cleanup-diagram-on-screen old-explanation old-view)
+                (when (buffer-live-p new-explanation) (kill-buffer new-explanation))))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-follow-leaves-the-picture-alone-when-the-explanation-has-no-diagram ()
+  "An explanation whose Changed files list has no diagram does not replace the picture beside it."
+  (let* ((dir (make-temp-file "cr-follow" t))
+         (picture-file (expand-file-name "picture.png" dir))
+         (renders nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture-file)
+          (cl-letf (((symbol-function 'code-reader-diagram--render)
+                     (lambda (source _scale callback)
+                       (push source renders)
+                       (funcall callback picture-file nil))))
+            (pcase-let ((`(,old-explanation ,old-view ,picture-window ,old-diagram
+                           ,new-view ,new-explanation ,_explanation-window)
+                         (code-reader-test--follow-layout dir picture-file nil)))
+              (unwind-protect
+                  (progn
+                    (code-reader-diagram-follow new-view)
+                    (should (eq (window-buffer picture-window) old-diagram))
+                    (should-not renders))
+                (code-reader-test--cleanup-diagram-on-screen old-explanation old-view)
+                (when (buffer-live-p new-explanation) (kill-buffer new-explanation))))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-follow-does-nothing-for-its-own-picture-or-a-hidden-explanation ()
+  "A picture is not replaced by the explanation it already shows, nor by an explanation that
+is not on screen."
+  (let* ((dir (make-temp-file "cr-follow" t))
+         (picture-file (expand-file-name "picture.png" dir))
+         (renders nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture-file)
+          (with-temp-file (expand-file-name "first-flow.mmd" dir)
+            (insert "sequenceDiagram\n    A->>B: hi\n"))
+          (cl-letf (((symbol-function 'code-reader-diagram--render)
+                     (lambda (source _scale callback)
+                       (push source renders)
+                       (funcall callback picture-file nil))))
+            (pcase-let ((`(,old-explanation ,old-view ,picture-window ,old-diagram
+                           ,new-view ,new-explanation ,explanation-window)
+                         (code-reader-test--follow-layout dir picture-file t)))
+              (unwind-protect
+                  (progn
+                    (code-reader-diagram-follow old-view)
+                    (should (eq (window-buffer picture-window) old-diagram))
+                    (delete-window explanation-window)
+                    (code-reader-diagram-follow new-view)
+                    (should (eq (window-buffer picture-window) old-diagram))
+                    (should-not renders))
+                (code-reader-test--cleanup-diagram-on-screen old-explanation old-view)
+                (when (buffer-live-p new-explanation) (kill-buffer new-explanation))))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-carried-picture-is-not-drawn-over-an-explanation ()
+  "A late picture that replaces another picture does nothing once its window shows an explanation."
+  (let* ((explanation (generate-new-buffer " *cr-carry-guard*"))
+         (view (code-reader-view--create :file "/nonexistent/guard.el"
+                                         :explanation-buffer explanation))
+         (window (progn (delete-other-windows) (selected-window)))
+         (picture-file (make-temp-file "cr-carry" nil ".png")))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture-file)
+          (set-window-buffer window explanation)
+          (code-reader-diagram--show view "Guard" "/nonexistent/guard.mmd" (list explanation 1 1)
+                                     window picture-file nil 'carry)
+          (should (eq (window-buffer window) explanation))
+          (should-not (get-buffer (code-reader-diagram--buffer-name view))))
+      (when (get-buffer (code-reader-diagram--buffer-name view))
+        (kill-buffer (code-reader-diagram--buffer-name view)))
+      (kill-buffer explanation)
+      (delete-file picture-file))))
+
+(ert-deftest code-reader-test-showing-another-explanation-moves-the-picture-to-its-first-diagram ()
+  "Showing a file's explanation (as SPC c r r does) moves a picture of another explanation to
+that file's first Changed files diagram, at the zoom the picture had."
+  (require 'code-reader-commands)
+  (let* ((dir (make-temp-file "cr-follow-show" t))
+         (picture-file (expand-file-name "picture.png" dir))
+         (renders nil)
+         (old-explanation nil)
+         (old-diagram nil))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture-file)
+          (with-temp-file (expand-file-name "first-flow.mmd" dir) (insert "sequenceDiagram\n"))
+          (cl-letf (((symbol-function 'code-reader-diagram--measure)
+                     (lambda (_picture _scale) (cons (cons 4000 3000) 1.0)))
+                    ((symbol-function 'code-reader-diagram--render)
+                     (lambda (source _scale callback)
+                       (push source renders)
+                       (funcall callback picture-file nil))))
+            (code-reader-test--with-panes 200 code-reader-test--window-sections
+              (setf (code-reader-view-cache-path view)
+                    (expand-file-name "whole-file-English-abc.org" dir))
+              (with-current-buffer (code-reader-view-explanation-buffer view)
+                (code-reader-test--append-changed-files (current-buffer)))
+              (setq old-explanation (generate-new-buffer " *cr-old-explanation*"))
+              (let* ((old-view (code-reader-view--create :file "/nonexistent/old.el"
+                                                         :explanation-buffer old-explanation))
+                     (picture-window (split-window exp-win nil 'below)))
+                (code-reader-diagram--show old-view "Old" "/nonexistent/old.mmd"
+                                           (list old-explanation 1 1) picture-window picture-file nil)
+                (setq old-diagram (code-reader-diagram--buffer old-view))
+                (with-current-buffer old-diagram
+                  (setq code-reader-diagram--zoom 2.0))
+                (select-window exp-win)
+                (code-reader-commands--show view)
+                (should (eq (window-buffer picture-window) (code-reader-diagram--buffer view)))
+                (should (= (buffer-local-value 'code-reader-diagram--zoom
+                                               (code-reader-diagram--buffer view))
+                           2.0))
+                (should (member (expand-file-name "first-flow.mmd" dir) renders))
+                (should (eq (selected-window) exp-win)))))
+          (when (buffer-live-p old-diagram) (kill-buffer old-diagram)))
+      (when (buffer-live-p old-explanation) (kill-buffer old-explanation))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-explanation-load-runs-the-loaded-functions-for-an-explanation-only ()
+  "The loaded functions run when a whole-file explanation arrives, and not for an answer to a question."
+  (let ((loaded nil))
+    (let ((code-reader-session-loaded-functions (list (lambda (view) (push view loaded)))))
+      (code-reader-test--with-panes 200 code-reader-test--window-sections
+        (should (equal loaded (list view)))
+        (setf (code-reader-view-pending-id view) "ask-1"
+              (code-reader-view-status view) 'queued)
+        (code-reader-session-handle-event
+         (code-reader-test--result "ask-1" code-reader-test--window-sections :task "follow_up"))
+        (should (equal loaded (list view)))))))
 
 (ert-deftest code-reader-test-diagram-source-must-exist-beside-the-explanation ()
   "A diagram is looked up in the folder of the saved explanation, and only when it exists."

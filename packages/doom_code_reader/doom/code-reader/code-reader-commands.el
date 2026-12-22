@@ -31,10 +31,12 @@
 ;;; Helpers
 
 (defun code-reader-commands--show (view)
-  "Make sure VIEW's two panes are visible and the scroll sync is installed."
+  "Make sure VIEW's two panes are visible and the scroll sync is installed.
+A picture pane that shows another explanation then shows VIEW's first diagram."
   (code-reader-sync-setup)
   (code-reader-ui-open view)
-  (code-reader-commands--install-pane-hooks view))
+  (code-reader-commands--install-pane-hooks view)
+  (code-reader-diagram-follow view))
 
 (defun code-reader-commands--install-pane-hooks (view)
   "Run the cursor sync and the key guide after each command, in VIEW's two panes.

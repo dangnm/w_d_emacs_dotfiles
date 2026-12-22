@@ -378,6 +378,12 @@ The sections give the line ranges that sync and jump use."
           (code-reader-view-explanation-key view)
           (or (plist-get event :explanation_key) (code-reader-view-explanation-key view)))))
 
+(defvar code-reader-session-loaded-functions nil
+  "Functions called with VIEW after its whole-file explanation is loaded.
+The explanation is loaded when a saved one is shown, or when the engine's new one
+arrives.  A question's answer does not call them, and nor does a redraw of a
+section, so a picture is not moved by those.")
+
 (defun code-reader-session-show-cached (view event)
   "Show the saved explanation in EVENT for VIEW, without asking the engine.
 The explanation covers the whole file, so the view targets the whole file, as an
@@ -398,6 +404,7 @@ explain_file request would.  No request is pending, so nothing is waiting for it
           (code-reader-view-claude-session view) "cached")
     (code-reader-session-apply-result view event)
     (code-reader-ui-render view)
+    (run-hook-with-args 'code-reader-session-loaded-functions view)
     (when (fboundp 'code-reader-sync-place-view)
       (code-reader-sync-place-view view))))
 
@@ -521,6 +528,9 @@ Claude session.  It is null on cache hits, which is checked first."
             (code-reader-view-claude-session view)
             (code-reader-session--claude-label event))
       (code-reader-ui-render view)
+      ;; Only a new whole-file explanation counts as loaded; an answer to a question does not.
+      (when (equal (plist-get event :task) "explain_file")
+        (run-hook-with-args 'code-reader-session-loaded-functions view))
       (when (fboundp 'code-reader-sync-place-view)
         (code-reader-sync-place-view view)))))
 
