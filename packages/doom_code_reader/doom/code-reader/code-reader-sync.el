@@ -18,7 +18,7 @@
 ;;      if it is already on screen.  A scroll that the cursor caused is left to C.
 ;;   D. Explanation RET or mouse-1: the source point moves to the section, the
 ;;      source pane recentres, and the source range is highlighted.  A mouse-1
-;;      on a line with a diagram link shows the diagram instead, as v does.
+;;      on a line with a diagram link shows the diagram instead, as `, v' does.
 ;;   E. Explanation point moved onto a detail line: after idle, that line is
 ;;      highlighted in the explanation, and the one source line it explains is
 ;;      marked and shown in the middle of the source pane.
@@ -435,7 +435,7 @@ does.  Signal a user error when there is no source pane to show it in."
     (select-window window)))
 
 (defun code-reader-sync-go-to-source ()
-  "Go to the source of this explanation, wherever its window is.  C-w h does this."
+  "Go to the source of this explanation, wherever its window is.  `, h' does this."
   (interactive)
   (code-reader-sync-go-to-source-of
    (or (code-reader-session-view-of (current-buffer))
@@ -521,7 +521,7 @@ Changed files list, show that file in the source pane."
 
 (defun code-reader-sync-mouse-jump (event)
   "Mouse-1 handler: move point to the click, then jump to its section.
-On a line that holds a diagram link, show the diagram instead, as v does."
+On a line that holds a diagram link, show the diagram instead, as `, v' does."
   (interactive "e")
   (mouse-set-point event)
   (if (code-reader-diagram-link-on-line)

@@ -34,8 +34,8 @@ Status: **Phase 1 (MVP)**. See [Roadmap](#roadmap).
   of the file, so the same content on any branch or commit has the same explanation.
   An edit is a new version: when it has no explanation yet, the unchanged sections of the
   nearest earlier version are carried over, and only the changed sections are explained
-  again. `g` explains the whole file again. A change to a prompt applies when you next
-  press `g`. See [Where explanations are stored](#where-explanations-are-stored).
+  again. `, g` explains the whole file again. A change to a prompt applies when you next
+  press `, g`. See [Where explanations are stored](#where-explanations-are-stored).
 
 ## Requirements
 
@@ -203,16 +203,16 @@ the answer that asked for it links to it. A flowchart's file starts with a line 
 the ELK layout, which keeps arrow labels from overlapping; the engine writes it, not Claude.
 Rendered pictures of diagrams are kept apart, in `render/` under the state directory, so the
 explanation folders hold only what the engine wrote.
-Press `p` in the explanation pane to show the file's path and copy it to the clipboard.
+Press `, p` in the explanation pane to show the file's path and copy it to the clipboard.
 Opening a file reads its saved explanation directly, then asks the engine to bring its Changed
 files list up to date from the store. That makes no model call, but it starts the engine. Claude is
-started only when it is needed: for a new explanation (`g`), a
-question, a section refresh, or a detail explanation (`D`). `code-reader-clear-cache` removes every explanation and diagram file, in every project, after asking
+started only when it is needed: for a new explanation (`, g`), a
+question, a section refresh, or a detail explanation (`, D`). `code-reader-clear-cache` removes every explanation and diagram file, in every project, after asking
 yes or no.
 
 ### Exporting and importing
 
-To take a project's saved explanations to another computer, press `o` in the picture or in the explanation pane, or run
+To take a project's saved explanations to another computer, press `, o` in the picture or in the explanation pane, or run
 `M-x code-reader-export-cache`. It asks for a file name, which defaults to
 `~/<project name>_explanations.zip`, and writes one zip file. If you choose a folder instead, the
 file gets that default name inside the folder. An existing file is replaced only after you say yes. Nothing is written when the project has no saved explanations.
@@ -223,7 +223,7 @@ each explanation was made from. It also holds a small `manifest.json`. It does n
 rendered pictures in `render/`, or Claude's chat sessions, which belong to one computer. So the
 first question on the other computer starts a new Claude session.
 
-On the other computer, open the same project and press `i` in the picture or in the explanation pane, or run
+On the other computer, open the same project and press `, i` in the picture or in the explanation pane, or run
 `M-x code-reader-import-cache`. Choose the zip file and say yes. Each explanation goes into the
 folder for this computer's path to the project, and its header is changed to that path. Absolute
 paths in the text, which explanations often quote, are changed to this computer's path too. Diagrams
@@ -243,14 +243,15 @@ A file that differs is explained again when you ask.
 
 | Key | Command | What it does |
 |---|---|---|
-| `SPC c r` | `code-reader-open` | open the two-pane view. If the file has a saved explanation, it is shown, and its Changed files list is brought up to date from the store; otherwise the whole file is explained |
+| `SPC c r r` | `code-reader-show-explanation` | show the explanation in its own buffer and move the cursor there. It is reloaded from the store, not written again, and its Changed files list is brought up to date. A file with no explanation yet is explained |
+| `SPC c r d` | `code-reader-show-diagram` | show the diagram and move the cursor to it, keeping its zoom. If no diagram is open, the first one under the Changed files list is drawn. When another file's explanation is shown or loaded, a picture beside it follows to that explanation's first diagram, at the same zoom and place |
 | `SPC c b` | `code-reader-explain-block` | explain the active region |
 | `SPC c F` | `code-reader-explain-function` | explain the function at point |
 
 Opening a file sends its whole content to Claude once. The explanation has a
 section for each top-level definition, in file order, so you scroll the source
 to the part you need and the explanation follows. The result is cached, so
-reopening is instant. Press `g` to regenerate after the file changes. Files over
+reopening is instant. Press `, g` to regenerate after the file changes. Files over
 300 000 characters are rejected with a message. Explain a region or function
 instead.
 
@@ -272,18 +273,18 @@ says "Beginning of buffer"; the second closes the box. The same works for the bo
 view.
 
 **Asking about a line.** When the highlighted line has a detail entry (the source
-point is on it, or you pointed at it in the explanation), `a` asks about that line
+point is on it, or you pointed at it in the explanation), `, a` asks about that line
 instead. The header then says `About line 19 of lines 1–60`. The answer appears under
 that line's entry, in a drawer. `TAB` on the question, or anywhere in its answer, folds
 the answer away, and `TAB` again opens it. The answer is not a heading, because folding a
-heading would hide the lines after it. `d` on the question or its answer deletes it. `S` with point on the line replaces all the questions about it with one question and one answer, after a yes or no (see the key list below). A full refresh (`g`) keeps the question while its line is
-unchanged, and a section refresh (`r`) removes it. The question is kept in the cache
-file, so reopening the file shows it again. `a` in the explanation pane moves to
+heading would hide the lines after it. `, d` on the question or its answer deletes it. `, S` with point on the line replaces all the questions about it with one question and one answer, after a yes or no (see the key list below). A full refresh (`, g`) keeps the question while its line is
+unchanged, and a section refresh (`, r`) removes it. The question is kept in the cache
+file, so reopening the file shows it again. `, a` in the explanation pane moves to
 the box. From the box, press `ESC` and then `C-w k` to
 go back. A question sends the file text and the section's lines, and Claude can
 read other files in the project to answer.
 
-**Line-by-line detail.** `D` in the explanation pane explains the whole file in detail.
+**Line-by-line detail.** `, D` in the explanation pane explains the whole file in detail.
 It asks yes or no first, because it takes several minutes. It adds a `** Detail explanation`
 subsection to every section: each line of code in the section, top to bottom, with the
 line number underneath. Each explanation is two sentences: the decision behind the line
@@ -291,15 +292,15 @@ line number underneath. Each explanation is two sentences: the decision behind t
 The model reads the section's explanation, and it searches the project for the names a
 line uses, so the reason can come from other files that use the same code. The code itself is not
 repeated, because the source pane shows it, and each explanation maps to its line there. The subsection
-starts folded; `TAB` opens it, and after `D` the details are open. A section is cut into
+starts folded; `TAB` opens it, and after `, D` the details are open. A section is cut into
 pieces of about forty lines, and the pieces are explained a few at a time, so a long file
 takes a few minutes. The top of the explanation pane shows the status:
 `Detail explanation running: 2 of 9 pieces done · 41s`, or `failed` with the reason until
-you try again. `c` cancels. The details are kept in the cache file with the rest.
-Pressing `D` again replaces them. A full refresh (`g`) keeps a section's detail while
+you try again. `, c` cancels. The details are kept in the cache file with the rest.
+Pressing `, D` again replaces them. A full refresh (`, g`) keeps a section's detail while
 none of its lines changed, and drops it when one did.
 
-`s` explains only the highlighted section in detail. It starts without a question,
+`, s` explains only the highlighted section in detail. It starts without a question,
 because it is one section's worth of calls, and it replaces only that section's detail.
 
 **Changed files.** Between `Data flow` and `Notes`, the explanation can list the files that
@@ -307,8 +308,8 @@ the current branch changed, compared with the repository's main branch. The main
 remote's default (`origin/HEAD`), or a local `main` or `master`. The list is only the committed
 changes, as a pull request shows them, and deleted files are left out. Git makes the list, not
 Claude. Each file shows its name, with its full path folded under it: `TAB` opens the path, and `TAB` on the list's heading opens or folds the whole list; its files fold again when it opens.
-`D` adds the list when the explanation has none yet, and the list is shown. `s` with point on
-the list works it out again and folds every path again. A full refresh (`g`) keeps the list and
+`, D` adds the list when the explanation has none yet, and the list is shown. `, s` with point on
+the list works it out again and folds every path again. A full refresh (`, g`) keeps the list and
 its open paths as they were. `RET` on a file's name or its path shows that file in the source
 pane, and a jump to a section brings the explained file back. When git cannot compare the branch
 with a main branch, the list is left out and the warnings say why.
@@ -320,9 +321,9 @@ is searched in that project too. Those saved answers are a guide only: the code 
 gets saved answers when its Changed files list is opened at its current commit, so the list must be
 opened there first.
 
-**Asking about the change.** With point on the list, or under it, `a` opens the question box
+**Asking about the change.** With point on the list, or under it, `, a` opens the question box
 about the whole change, not about one file. The answer goes under the list, in a `Diagrams`
-heading: each diagram the agent draws gets its own heading, and `v` on its link line shows it. The boxes for changed files are numbered, so typing a
+heading: each diagram the agent draws gets its own heading, and `, v` on its link line shows it. The boxes for changed files are numbered, so typing a
 number opens that file, and each box shows only its file name.
 
 The first diagram is always the flow of the change, whatever the question asks. It shows the callers
@@ -330,7 +331,7 @@ of the changed code on the left, the changed files in the middle, and the extern
 calls on the right. Its steps are numbered in the order they run, so the first and last step are clear.
 A sequence diagram numbers its messages itself; a flowchart puts the step number at the start of each
 arrow's label, such as `-->|"1. Starts the run"|`. The agent is asked once more if the flow breaks these
-rules. If it still does, no diagram is kept and the answer says why. A change (`c`) to a flow is held to
+rules. If it still does, no diagram is kept and the answer says why. A change (`, c`) to a flow is held to
 the same rules, and the diagram stays as it was when a change breaks them. A box that keeps its label
 and gets no new link keeps the link it had, with its number. A box that names a file but has no link is
 asked for once more; if the answer still has none, the answer names the boxes and the diagram is kept.
@@ -341,31 +342,31 @@ reader sees. It gives the button in quotes, and the dialog or page it is in, suc
 quoted text is in the project. A label with no quoted text, or with text the project does not have, is asked
 for once more. An arrow with no control can say `(page load)` or `(no button)`.
 
-Adding a diagram folds every file of the list again, so the diagrams are in view. `d` on an answer, or on a diagram's heading, deletes it after a yes or no, with its diagram file. `d` on a question under a diagram's node deletes that question after a yes or no, and the diagram file stays.
+Adding a diagram folds every file of the list again, so the diagrams are in view. `, d` on an answer, or on a diagram's heading, deletes it after a yes or no, with its diagram file. `, d` on a question under a diagram's node deletes that question after a yes or no, and the diagram file stays.
 
 **Shared across the explanations of a commit.** The list and its answers describe a commit, so
 they are kept in that commit's store, `commits/<sha>/changed_files.org`, which is the single source of
 truth. Every change goes into the store first, and then into the explanation that made it: a
-question, a diagram change (`c`), a question about a diagram (`a`), `D`, `s`, and `d`. A new
+question, a diagram change (`, c`), a question about a diagram (`, a`), `, D`, `, s`, and `, d`. A new
 explanation takes the list from the store, and git is asked only when the store has no list. Opening
 a saved explanation, or a file from the picture, brings its list up to date from the store, so every
-explanation of the commit shows the same list and answers. `d` removes the answer from the store and
+explanation of the commit shows the same list and answers. `, d` removes the answer from the store and
 from every explanation, so that it does not come back.
 
 `M-x code-reader-explain-file` runs the same whole-file explanation without
 opening the layout.
 
 In the explanation pane: `RET` or click jumps to the source (on a folded detail item, `RET` opens it instead; on a file of Changed files, it shows that file in the source pane), `TAB` folds or
-unfolds a section, `g` refreshes (bypasses the cache; it asks yes or no first, because it replaces the saved file), `r` refreshes only the
+unfolds a section, `, g` refreshes (bypasses the cache; it asks yes or no first, because it replaces the saved file), `, r` refreshes only the
 highlighted section (the lines the question box is about) and leaves the rest of
-the explanation as it is, `c` cancels, `p` shows the explanation's cache file and copies its path, `d` deletes the question
-at point after asking yes or no (it is removed from the saved file too), `S` replaces the questions about the highlighted line, or about the section when no line is highlighted, with one question and one answer after a yes or no (the originals are removed, the diagrams they showed are kept, and point moves to the new question), `D` explains the whole file in detail after a yes or no (see below), `s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `m` splits the pane with a shown diagram, `C` collapses every section (only the headings show), `o` exports the project's saved explanations to a zip file and `i` imports one (see [Exporting and importing](#exporting-and-importing)), `t` toggles
-the pane, `q` closes it. A
+the explanation as it is, `, c` cancels, `, p` shows the explanation's cache file and copies its path, `, d` deletes the question
+at point after asking yes or no (it is removed from the saved file too), `, S` replaces the questions about the highlighted line, or about the section when no line is highlighted, with one question and one answer after a yes or no (the originals are removed, the diagrams they showed are kept, and point moves to the new question), `, D` explains the whole file in detail after a yes or no (see below), `, s` explains the highlighted section in detail (on the Changed files list, it works that list out again), `, v` shows the diagram that the answer on this line links to (see [Diagrams](#diagrams)), `, m` splits the pane with a shown diagram, `, C` collapses every section (only the headings show), `, o` exports the project's saved explanations to a zip file and `, i` imports one (see [Exporting and importing](#exporting-and-importing)), `, t` toggles
+the pane, `, q` closes it. A
 section refresh is kept with its section, so it survives later explanations until a
-full refresh (`g`) replaces the whole explanation. It also resets the section: its
+full refresh (`, g`) replaces the whole explanation. It also resets the section: its
 questions are removed from the explanation.
 Moving the cursor from the source into the explanation pane (`C-w l`, or a click)
-shows a small table of the pane's keys in a bottom panel under it. The panel also holds the question box: selecting the panel (`C-w j`, or `a`) clears the table and shows the box, ready to type. The panel is on screen only while the cursor is in it, or while the key table is up; otherwise the explanation takes the whole column. The table goes away when the
+shows a small table of the pane's keys in a bottom panel under it. A comma shows it too, and the key after the comma runs its command. The panel also holds the question box: selecting the panel (`, j`, or `, a`) clears the table and shows the box, ready to type. The panel is on screen only while the cursor is in it, or while the key table is up; otherwise the explanation takes the whole column. The table goes away when the
 cursor moves inside the pane, or when you move back to the source.
 
 Other commands (run with `M-x`): `code-reader-cancel`,
@@ -390,7 +391,7 @@ picture and an SVG beside it. No Node.js or Chromium is needed. This is the defa
 Elsewhere the Mermaid CLI draws the diagram, as described below.
 
 The answer keeps its text. Each diagram it shows gets its own node under the answer, with the
-diagram's Org link in the node's heading. Questions asked about the diagram (`a`, below) are
+diagram's Org link in the node's heading. Questions asked about the diagram (`, a`, below) are
 nested under that node:
 
 ```
@@ -399,23 +400,23 @@ nested under that node:
 
 The diagram is not written into the explanation. It is a separate file,
 `checkout-url.mmd`, in the same folder, so the explanation stays readable. A second
-diagram with the same name gets `checkout-url-2.mmd`. Deleting the question (`d`),
-refreshing its section (`r`), or regenerating the explanation (`g`) removes the diagram
+diagram with the same name gets `checkout-url-2.mmd`. Deleting the question (`, d`),
+refreshing its section (`, r`), or regenerating the explanation (`, g`) removes the diagram
 files that the explanation no longer links to.
 
-Move to the line with the link and press `v`. The Mermaid CLI draws the diagram into a
-picture, and the picture replaces the explanation in the right pane. Press `q` to go back.
-The explanation is not redrawn, so its folds and cursor are where you left them. Press `e`
+Move to the line with the link and press `, v`. The Mermaid CLI draws the diagram into a
+picture, and the picture replaces the explanation in the right pane. Press `, q` to go back.
+The explanation is not redrawn, so its folds and cursor are where you left them. Press `, e`
 in the picture to open the Mermaid source. A picture is named after its source, so it is
-drawn once, and a second `v` is instant.
+drawn once, and a second `, v` is instant.
 
-Press `m` to see the picture beside the explanation. The explanation goes on top and the picture
-below, each half of the pane, with the key table under the picture. Press `v` on another diagram's
-link line to draw that diagram in the lower half. `m` in the picture half shows the picture alone,
-and `m` in the explanation half shows the explanation alone and closes the picture. `q` in the
-picture half also closes it. In the full explanation, `m` does nothing.
+Press `, m` to see the picture beside the explanation. The explanation goes on top and the picture
+below, each half of the pane, with the key table under the picture. Press `, v` on another diagram's
+link line to draw that diagram in the lower half. `, m` in the picture half shows the picture alone,
+and `, m` in the explanation half shows the explanation alone and closes the picture. `, q` in the
+picture half also closes it. In the full explanation, `, m` does nothing.
 
-**Copying for GitHub.** Press `x` in the picture to copy the diagram to the clipboard as a Mermaid
+**Copying for GitHub.** Press `, x` in the picture to copy the diagram to the clipboard as a Mermaid
 code block, ready to paste into a comment or a pull request description. Each element
 with a code link gets a click link to its file's diff in a pull request. The commit is the one
 the diagram belongs to: for a diagram of the Changed files list, the commit of its folder, and
@@ -424,16 +425,16 @@ commit, preferring an open one. If the commit is in no pull request, Code Reader
 number. Elements without a code link stay plain. Mermaid draws click links only in a flowchart,
 so a sequence diagram is copied without them. The program is `code-reader-diagram-gh-program`.
 
-**Export and import.** Press `o` in the picture to save the project's explanations to a zip file,
-and `i` to add the explanations from a zip file to this project (see
+**Export and import.** Press `, o` in the picture to save the project's explanations to a zip file,
+and `, i` to add the explanations from a zip file to this project (see
 [Exporting and importing](#exporting-and-importing)).
 
-**Diff with the main branch.** Press `D` in the picture to mark the changes of the file it picks,
+**Diff with the main branch.** Press `, D` in the picture to mark the changes of the file it picks,
 against the main branch. The file is the one of the explanation on screen, if there is one;
 otherwise the one the last jump from this picture opened, by a typed number or a click; otherwise
-the picture's own file. The file's buffer can be in any window, and when no window shows it, `D`
+the picture's own file. The file's buffer can be in any window, and when no window shows it, `, D`
 shows it in the window a jump would use. The file must be open. The main branch is the one of the file's own git repository. Added lines get the `diff-added` face,
-and removed lines appear as `diff-removed` lines above the line where they were. Unchanged lines are drawn in the theme's default text colour, so the changes stand out; changed lines keep their syntax colours. Press `D` again
+and removed lines appear as `diff-removed` lines above the line where they were. Unchanged lines are drawn in the theme's default text colour, so the changes stand out; changed lines keep their syntax colours. Press `, D` again
 to remove the marks. The comparison is with the merge point of the main branch and HEAD, and it
 includes uncommitted edits. The main branch is the remote's default branch (`origin/HEAD`, for
 example `staging`), and otherwise a local `main` or `master`. Set `code-reader-diff-base` to name
@@ -442,7 +443,7 @@ edits is refused. A buffer whose file changed on disk is refused too, because it
 match the marks; revert it first.
 
 A key table under the picture lists its keys. It goes at the next key you type, in the picture or
-in the explanation, and it comes back with the picture, when `v` or `m` shows one. `+` and `-` zoom the picture in and out, by
+in the explanation, and it comes back with the picture, when `, v` or `, m` shows one. `+` and `-` zoom the picture in and out, by
 25% a step, from 20% to 800%. Zooming in draws the diagram again at a higher resolution, in
 the background, and the sharper picture replaces the old one when it is ready. The old one
 stays on screen until then, so the first zoom-in can look soft for a few seconds. A diagram
@@ -462,8 +463,10 @@ source pane (the code window beside the explanation, wherever it is) changes to 
 the explanation above the picture switches to that file too. With no source pane, the window to the
 left of the diagram shows it. The file can be any file of the project, so a message that calls into
 another class opens that class.
-The diagram stays open and keeps the focus, so the next click works without a key. Clicking empty
-space does nothing.
+A press or a click on the picture moves the cursor into it, even when the cursor was in the
+explanation, and the explanation's key table goes. The diagram stays open and keeps the focus, so
+the next click works without a key. A click on empty space in the picture's buffer only moves the
+cursor there.
 
 Claude writes the links when it draws the diagram. The engine checks each one before it is saved:
 the file must be inside the project, the element must be in the diagram, and the identifier given
@@ -482,19 +485,19 @@ type the number and press RET. When no longer number starts with what you have t
 opens at once, so `3` opens straight away when there is no 30 to 39. `DEL` takes back a digit. The
 numbers work before the picture has been measured, so they do not wait for the SVG.
 
-The first click needs the diagram's SVG, which Emacs renders in the background when you press `v`,
+The first click needs the diagram's SVG, which Emacs renders in the background when you press `, v`,
 once for each diagram. A click made in the first seconds can report that the links are not ready.
 
-**Changing a diagram by asking.** In the diagram view, press `c`. The question box replaces the key
+**Changing a diagram by asking.** In the diagram view, press `, c`. The question box replaces the key
 table, so you can type what to change, for example "add a retry from Caller to Service" or "make
 the return arrow dashed", and press RET. The agent answers with the changed diagram, which is drawn
 again in the same view. The question and its answer are added to the explanation, under the
 section that holds the diagram. The diagram file is rewritten under the same name, and the version
 before it is kept beside it as `<name>.previous.mmd`, so you can copy it back by hand. A change that
 gives no valid diagram leaves the picture as it was, and the answer still appears in the
-explanation. Press `c` again to change the diagram once more, or `q` to go back.
+explanation. Press `, c` again to change the diagram once more, or `, q` to go back.
 
-**Asking about a diagram.** In the diagram view, press `a`. The question box is the same as for `c`,
+**Asking about a diagram.** In the diagram view, press `, a`. The question box is the same as for `, c`,
 but the agent answers in text and the diagram is not changed. The answer is added under the
 diagram's node in the explanation, and it stays there when the file is reopened. A diagram under the
 Changed files list keeps its questions with its answer there, and the other explanations of the same
@@ -511,8 +514,8 @@ Chromium on install, about 500 MB. If `mmdc` is not on `exec-path`, set
 `code-reader-mermaid-command` to its full path.
 
 The engine checks only that each diagram starts with a known Mermaid type, such as
-`sequenceDiagram` or `flowchart`. Syntax errors show up when you press `v`: the pane shows
-the CLI's message. Press `e`, fix the `.mmd` file, and press `v` again.
+`sequenceDiagram` or `flowchart`. Syntax errors show up when you press `, v`: the pane shows
+the CLI's message. Press `, e`, fix the `.mmd` file, and press `, v` again.
 
 ### Scrolling and highlights
 
@@ -536,7 +539,7 @@ the CLI's message. Press `e`, fix the `.mmd` file, and press `v` again.
   without moving point does not open anything.
 - Each explanation belongs to the version of the file it was made from, and its line numbers
   refer to that version. An edit is a new version, explained from the nearest earlier one, so
-  press `g` to explain the whole file again.
+  press `, g` to explain the whole file again.
 
 ## Security model
 
@@ -632,20 +635,20 @@ PROTOCOL.md        wire contract between Emacs and the engine
 - **"Credit balance is too low"**: the API key in your environment is out of
   credit. Keep `code-reader-claude-env-remove` at its default, or fix the key.
 - **Line numbers in an explanation look wrong**: the file changed since the
-  explanation was made. Press `g` to regenerate it.
+  explanation was made. Press `, g` to regenerate it.
 - **Engine problems**: check `code-reader-state-directory/engine.log`, and the
   `*code-reader-engine*` buffer for stderr.
 - **Sessions behave oddly**: `code-reader-reset-session` forgets the Claude
   session for the current project.
 - **Explanations from before the Org format**: they were JSON, or sat in hash-named
   folders. The engine ignores them. Questions asked before the change are not carried over. Run
-  `code-reader-clear-cache` to delete the old files, then press `g` to explain again.
+  `code-reader-clear-cache` to delete the old files, then press `, g` to explain again.
 - **"explanation is no longer cached"**: the cache was cleared after the explanation
-  was shown. Press `g` to explain the file again.
+  was shown. Press `, g` to explain the file again.
 - **"could not find mmdc" or "was not found"**: install the Mermaid CLI (see
   [Diagrams](#diagrams)), or set `code-reader-mermaid-command` to its full path.
 - **The pane shows "Could not render ... with mmdc"**: the diagram has a syntax error.
-  Press `e`, fix the `.mmd` file, and press `v` again. The picture is drawn again, because
+  Press `, e`, fix the `.mmd` file, and press `, v` again. The picture is drawn again, because
   its name depends on the source.
 - **The numbers do not show on the picture**: Claude did not number the parts, or the number is
   not on the line of its part, and the engine dropped that link. Ask the question again. If the

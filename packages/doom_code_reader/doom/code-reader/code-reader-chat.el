@@ -9,7 +9,7 @@
 ;; answer is kept with the section (or under the line's entry), so the engine keeps it
 ;; for later explanations.
 ;;
-;; In the box, RET sends the question.  In the explanation pane, `a' moves to
+;; In the box, RET sends the question.  In the explanation pane, `, a' moves to
 ;; the box.  Each question gets a view id of its own, so it never cancels the
 ;; explanation that is still running.
 
@@ -190,26 +190,38 @@ takes the whole column the rest of the time.  The question box's text is kept."
       (when code-reader-chat--panel-view
         (code-reader-session-settle-explanation code-reader-chat--panel-view)))))
 
+(defun code-reader-chat--go-to-box (view)
+  "Select VIEW's question box under the explanation pane, ready to type.
+The box is shown first when the panel is not on screen."
+  (code-reader-chat-show view (code-reader-ui-explanation-window view))
+  (let ((window (code-reader-chat-panel-window)))
+    (unless window
+      (user-error "Code Reader: the question box could not be shown"))
+    (code-reader-chat-panel-return-to-box)
+    (select-window window)
+    (goto-char (point-max))
+    (when (fboundp 'evil-insert-state)
+      (evil-insert-state))))
+
 (defun code-reader-chat-focus ()
-  "Move to the question box under the explanation pane, ready to type."
+  "Ask about the highlighted section, in the question box under the explanation pane.
+On the Changed files list, or under it, the question is about the change as a whole."
   (interactive)
   (let* ((view (or (code-reader-session-view-of (current-buffer))
                    (user-error "Code Reader: no explanation here")))
-         (explanation (code-reader-ui-explanation-window view))
-         ;; On the Changed files list, or under it, the question is about the change as a whole.
          (subject (and (code-reader-ui-in-changed-section-p) (list :changed-files t))))
     ;; Any other question from the explanation asks about the section again, not about a diagram.
     (with-current-buffer (code-reader-chat--ensure-buffer view)
       (setq code-reader-chat--subject subject))
-    (code-reader-chat-show view explanation)
-    (let ((window (code-reader-chat-panel-window)))
-      (unless window
-        (user-error "Code Reader: the question box could not be shown"))
-      (code-reader-chat-panel-return-to-box)
-      (select-window window)
-      (goto-char (point-max))
-      (when (fboundp 'evil-insert-state)
-        (evil-insert-state)))))
+    (code-reader-chat--go-to-box view)))
+
+(defun code-reader-chat-go-to-box ()
+  "Move to the question box under the explanation pane, ready to type (`, j').
+Unlike `code-reader-chat-focus', it keeps what the box is already set to ask about."
+  (interactive)
+  (code-reader-chat--go-to-box
+   (or (code-reader-session-view-of (current-buffer))
+       (user-error "Code Reader: no explanation here"))))
 
 (defun code-reader-chat-ask-diagram (view window subject)
   "Show VIEW's question box in WINDOW, to ask about the diagram in SUBJECT.

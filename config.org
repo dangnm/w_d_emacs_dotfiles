@@ -923,15 +923,18 @@ Make sure ~ANTHROPIC_API_KEY~ is exported in your shell and run ~doom env~.
 #+END_SRC
 ** Code reader config
 Two-pane code reader: source on the left, AI explanations (Vietnamese) on the right. The engine lives in ~packages/doom_code_reader~ and calls the Claude Code CLI in read-only mode. See that folder's README for setup.
-- ~SPC c r~ open the reader and explain the whole file (scroll the source to find the part you need)
+- ~SPC c r r~ show this file's explanation again, in its own buffer, and move the cursor there. It is reloaded, not written again, and its Changed files list is brought up to date. A file with no explanation yet is explained (scroll the source to find the part you need)
+- ~SPC c r d~ show the diagram and move the cursor to it. The picture is drawn again from its file, and keeps its zoom. In the picture itself it is drawn again in place. Elsewhere, the picture of the explanation is shown; if there is none, the first diagram under the Changed files list is drawn. When the explanation of another file is shown or loaded, a picture of another explanation beside it is drawn again from that explanation's first diagram, at the same zoom and place
 - ~SPC c b~ explain the selected region, ~SPC c F~ explain the current function
-- In the explanation pane: ~RET~ jump to the source, ~g~ refresh, ~c~ cancel, ~t~ toggle pane, ~q~ close
+- In the explanation pane, ~RET~ jumps to the source. A comma shows the key guide, and the letter after it runs the command: ~, a~ asks about the line or section, ~, v~ shows its diagram, ~, g~ refreshes, ~, c~ cancels, ~, t~ toggles the pane, ~, q~ closes, ~, h~ goes to the source, ~, j~ goes to the question box. The letters are behind the comma so that evil's motion keys keep theirs
+- In a picture, ~+~ and ~-~ zoom, ~h j k l~ move, and a comma leads to the letters: ~, q~ goes back, ~, e~ opens the Mermaid source, ~, a~ asks about the diagram
 
 ~SPC c e~ and ~SPC c f~ keep Doom's bindings (evaluate buffer, format), so the reader uses the keys above.
 #+BEGIN_SRC emacs-lisp
 (setq code-reader-path (format "%s/packages/doom_code_reader/doom/code-reader" w-dotfiles-folder-path))
 (add-to-list 'load-path code-reader-path)
-(dolist (command '(code-reader-open code-reader-explain-file code-reader-explain-block
+(dolist (command '(code-reader-open code-reader-show-explanation code-reader-show-diagram
+                   code-reader-explain-file code-reader-explain-block
                    code-reader-explain-function code-reader-cancel code-reader-refresh
                    code-reader-toggle-panel code-reader-close code-reader-clear-cache
                    code-reader-reset-session code-reader-show-status code-reader-set-language
@@ -939,7 +942,8 @@ Two-pane code reader: source on the left, AI explanations (Vietnamese) on the ri
   (autoload command "code-reader" nil t))
 ;; Remote clients get Code Reader diagrams only if the hooks exist before they connect.
 (require 'code-reader-remote nil t)
-(map! :leader :desc "Code reader" "c r" #'code-reader-open)
+(map! :leader :desc "Show explanation" "c r r" #'code-reader-show-explanation)
+(map! :leader :desc "Show diagram" "c r d" #'code-reader-show-diagram)
 (map! :leader :desc "Explain block" "c b" #'code-reader-explain-block)
 (map! :leader :desc "Explain function" "c F" #'code-reader-explain-function)
 #+END_SRC

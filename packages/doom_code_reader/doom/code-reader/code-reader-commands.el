@@ -16,6 +16,7 @@
 (require 'code-reader-chat)
 (require 'code-reader-sync)
 (require 'code-reader-cache)
+(require 'code-reader-diagram)
 
 ;; Customization variables are defined in code-reader.el.
 (defvar code-reader-python-command)
@@ -30,10 +31,12 @@
 ;;; Helpers
 
 (defun code-reader-commands--show (view)
-  "Make sure VIEW's two panes are visible and the scroll sync is installed."
+  "Make sure VIEW's two panes are visible and the scroll sync is installed.
+A picture pane that shows another explanation then shows VIEW's first diagram."
   (code-reader-sync-setup)
   (code-reader-ui-open view)
-  (code-reader-commands--install-pane-hooks view))
+  (code-reader-commands--install-pane-hooks view)
+  (code-reader-diagram-follow view))
 
 (defun code-reader-commands--install-pane-hooks (view)
   "Run the cursor sync and the key guide after each command, in VIEW's two panes.
@@ -136,7 +139,7 @@ go to the previous defun."
   "Open the two-pane Code Reader view for the current file.
 The first time a file is opened, its whole content is explained.  Later opens
 keep the explanation already on screen, and bring its Changed files list up to
-date with the store; press `g' to regenerate the explanation."
+date with the store; press `, g' to regenerate the explanation."
   (interactive)
   (let ((view (code-reader-commands--view-here)))
     (code-reader-commands--show view)
@@ -144,12 +147,126 @@ date with the store; press `g' to regenerate the explanation."
           ((code-reader-view-task view) (code-reader-session-sync-changed view))
           (t (code-reader-explain-file)))))
 
+;;; Showing the explanation and its diagram again (SPC c r r, SPC c r d)
+
+(defun code-reader-commands--current-view ()
+  "Return the view of the reader buffer that is current, or nil.
+A source or explanation buffer has its own view.  A picture has the view of the
+explanation beside it, or its own view."
+  (or (code-reader-session-view-of (current-buffer))
+      (and (derived-mode-p 'code-reader-diagram-mode)
+           (code-reader-diagram--explained-view))))
+
+(defun code-reader-commands--newest-view ()
+  "Return the newest view whose explanation buffer is live, or nil."
+  (cl-find-if (lambda (view)
+                (buffer-live-p (code-reader-view-explanation-buffer view)))
+              code-reader-session--views))
+
+(defun code-reader-commands--explanation-window (view)
+  "Return VIEW's explanation window, opening the two panes first when it is hidden."
+  (or (code-reader-ui-explanation-window view)
+      (progn
+        (code-reader-commands--show view)
+        (code-reader-ui-explanation-window view))))
+
+(defun code-reader-commands--return-from (window)
+  "Return the place that `, q' goes back to: the explanation shown in WINDOW, and its point and start."
+  (list (window-buffer window) (window-point window) (window-start window)))
+
+(defun code-reader-commands--reopen (view)
+  "Show VIEW's explanation again, in its own buffer, and move the cursor into it.
+Claude is not asked again.  The Changed files list is brought up to date from the
+store, as `code-reader-open' does for an explanation on screen.  A file with no
+explanation yet is explained, as `code-reader-open' does."
+  (let ((source (code-reader-view-source-buffer view)))
+    (if (buffer-live-p source)
+        (with-current-buffer source (code-reader-open))
+      (code-reader-commands--show view)
+      (when (code-reader-view-task view)
+        (code-reader-session-sync-changed view))))
+  (select-window (code-reader-commands--explanation-window view)))
+
+;;;###autoload
+(defun code-reader-show-explanation ()
+  "Show the explanation again in its own buffer, and move the cursor there (SPC c r r).
+Works from the source file, the explanation, or a picture.  The explanation is
+reloaded, not written again: Claude is not asked, and its Changed files list is
+brought up to date from the store.  A file with no explanation yet is explained."
+  (interactive)
+  (let ((view (or (code-reader-commands--current-view)
+                  (and buffer-file-name (code-reader-session-view-for (current-buffer)))
+                  (code-reader-commands--newest-view)
+                  (user-error "Code Reader: there is no explanation yet; open a source file first"))))
+    (code-reader-commands--reopen view)))
+
+(defun code-reader-commands--draw-picture (picture window return)
+  "Draw PICTURE's diagram again, from its file, in WINDOW, and move the cursor there.
+PICTURE is a diagram buffer.  RETURN is what `, q' goes back to; nil keeps the one the
+picture has, which is where the explanation was before the picture.  The zoom of
+the picture is kept."
+  (pcase-let ((`(,view ,title ,source ,kept-return)
+               (with-current-buffer picture
+                 (list code-reader-diagram--view code-reader-diagram--title
+                       code-reader-diagram--source code-reader-diagram--return))))
+    (unless (and view source)
+      (user-error "Code Reader: that picture has no diagram to draw"))
+    (message "Code Reader: rendering %s..." (file-name-nondirectory source))
+    (code-reader-diagram--render-into view title source (or return kept-return) window t)))
+
+(defun code-reader-commands--show-first-diagram (view)
+  "Go to VIEW's explanation, and draw the first diagram of its Changed files list.
+The cursor goes to the link in the explanation, and then to the picture."
+  (let* ((explanation (code-reader-view-explanation-buffer view))
+         (link (and (buffer-live-p explanation)
+                    (with-current-buffer explanation
+                      (code-reader-diagram--first-changed-link)))))
+    (unless link
+      (user-error (if (buffer-live-p explanation)
+                      "Code Reader: the Changed files list has no diagram"
+                    "Code Reader: there is no explanation yet")))
+    (pcase-let ((`(,file ,title ,position) link))
+      (let* ((source (code-reader-diagram--source-file view file))
+             (window (code-reader-commands--explanation-window view)))
+        (with-current-buffer explanation
+          (goto-char position)
+          (org-reveal))
+        (set-window-point window position)
+        (message "Code Reader: rendering %s..." file)
+        (code-reader-diagram--render-into view title source
+                                          (code-reader-commands--return-from window)
+                                          (or (code-reader-diagram--window view) window))))))
+
+;;;###autoload
+(defun code-reader-show-diagram ()
+  "Show the diagram of this explanation, and move the cursor to it (SPC c r d).
+In a picture, the same diagram is drawn again from its file.  Elsewhere, the
+picture of the explanation is drawn again when one exists.  When none exists, the
+explanation is shown and its first diagram, under the Changed files list, is drawn."
+  (interactive)
+  (if (derived-mode-p 'code-reader-diagram-mode)
+      (code-reader-commands--draw-picture (current-buffer) (selected-window) nil)
+    (let* ((view (or (code-reader-commands--current-view)
+                     (and (not buffer-file-name) (code-reader-commands--newest-view))
+                     (user-error (if buffer-file-name
+                                     "Code Reader: this file has no explanation yet; press SPC c r r"
+                                   "Code Reader: there is no explanation yet"))))
+           (picture (code-reader-diagram--existing-buffer view)))
+      (cond ((not (and picture (buffer-local-value 'code-reader-diagram--source picture)))
+             (code-reader-commands--show-first-diagram view))
+            ((code-reader-diagram--window view)
+             (code-reader-commands--draw-picture picture (code-reader-diagram--window view) nil))
+            (t
+             (let ((window (code-reader-commands--explanation-window view)))
+               (code-reader-commands--draw-picture
+                picture window (code-reader-commands--return-from window))))))))
+
 ;;;###autoload
 (defun code-reader-explain-file ()
   "Explain the whole current file with Claude, in the explanation pane.
 The explanation covers every line, so scroll the source to find the part you
 need.  A saved explanation of the file is shown without starting the engine; press
-`g' to explain the file again."
+`, g' to explain the file again."
   (interactive)
   (let ((lines (code-reader-session-whole-file-lines (current-buffer))))
     (code-reader-commands--explain "explain_file" (car lines) (cdr lines) nil)))
@@ -234,7 +351,7 @@ section that has a detail explanation opens that detail again."
 Every lines group gets a \"Detail explanation\" subsection, with one entry per line
 of code, read from the top down.  Claude is asked for a few dozen lines at a time,
 and several calls run together, so this takes several minutes.  The details already
-shown are replaced; the questions and the rest of the explanation are kept.  `c'
+shown are replaced; the questions and the rest of the explanation are kept.  `, c'
 cancels it."
   (interactive)
   (let ((view (code-reader-commands--existing-view)))
@@ -249,7 +366,7 @@ cancels it."
 (defun code-reader-explain-section-detail ()
   "Explain the highlighted section in detail, line by line.
 Only that section's lines are asked about, and the rest of the explanation is kept.
-It starts without a question, because it is only one section's worth of calls.  `c'
+It starts without a question, because it is only one section's worth of calls.  `, c'
 cancels it.  With point on the Changed files list, it works that list out
 again from git, and asks Claude nothing."
   (interactive)
@@ -374,7 +491,7 @@ The answer's diagram file goes with it.  It cannot be undone."
 (defun code-reader-summarize-questions ()
   "Replace the questions about the highlighted line, or about the highlighted section, with one question and one answer.
 The line is the one the question box would ask about, when its detail entry is on
-screen (see `a'); otherwise the section is used.  Claude writes the summary from
+screen (see `, a'); otherwise the section is used.  Claude writes the summary from
 the questions as they are stored.  The questions it replaces are deleted from the
 saved file and cannot be undone, so this asks first.  Two or more are needed."
   (interactive)
