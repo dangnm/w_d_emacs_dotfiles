@@ -234,7 +234,7 @@ Error codes: `bad_request`, `claude_not_found`, `claude_timeout`, `claude_failed
 
 ## 8. Key flows
 
-**8.1 Open a file (`SPC c r`)**
+**8.1 Open a file (`M-x code-reader-open`; `SPC c r r` in §8.18)**
 1. `code-reader-open` calls `code-reader-explain-file`, then `commands--explain`.
 2. Emacs looks for a saved whole-file explanation (`code-reader-cache-find`).
 3. If one is found, `code-reader-session-show-cached` sets the view to `explain_file` with status `cached`, then renders and places it. `code-reader-session-sync-changed` then asks the engine for `sync_changed`, which brings the list up to date from the store. No model is called, but the engine starts.
@@ -336,6 +336,14 @@ Under evil, the diagram opens in motion state, where `a` is bound to the ask. In
 3. `git diff -U0 <merge point> -- <file>` gives the changed hunks of the file on disk. `code-reader-diff-parse` returns the new line numbers that were added, and the removed lines above each new line.
 4. Each added line gets an overlay with the `diff-added` face. Each group of removed lines gets an empty overlay whose `before-string` is in `diff-removed`. Each run of unchanged lines between them gets an overlay whose face is the theme's default text colour (`code-reader-diff--mark-unchanged`), so the changed lines keep their syntax colours. Nothing is drawn when the theme gives no real colour, as in batch Emacs. The buffer text does not change, so line numbers and jump links stay the same.
 5. A second press removes the overlays. A file that git does not track, or a file with no change, gets a message and no marks.
+
+**8.18 Show the explanation again (`SPC c r r`) and show the diagram (`SPC c r d`)**
+1. `code-reader-commands--current-view` takes the view of the current buffer: a source or explanation buffer has its own, and a picture has the view of the explanation beside it. From a source file with no view, `SPC c r r` makes one and explains the file, while `SPC c r d` says the file has no explanation yet. From any other buffer, both use `code-reader-commands--newest-view`, the newest view whose explanation buffer is live.
+2. `SPC c r r` (`code-reader-show-explanation`) calls `code-reader-open` from the source buffer when it is live, which shows the saved explanation and syncs its Changed files list, or explains the file when it has none. Otherwise it shows the view's panes and syncs. The cursor then moves into the explanation. No model is called for a shown explanation.
+3. `SPC c r d` (`code-reader-show-diagram`) in a picture draws the same diagram again from its file, in that window, and keeps the return place of `q`.
+4. Elsewhere, when the picture buffer exists and has a diagram, it is drawn again from its file. It goes in the window that shows it, else in the explanation's window, with a fresh return place there. The cursor moves to the picture.
+   In both cases the zoom is kept: `code-reader-commands--draw-picture` passes `keep-view` to `code-reader-diagram--show`, which keeps `code-reader-diagram--zoom` for the same source and sharpens the picture again when the zoom needs it. A picture already in its window keeps its pan too. `v` does not pass `keep-view`, so it still starts at zoom 1.0.
+5. Otherwise `code-reader-diagram--first-changed-link` finds the first `[[file:NAME.mmd]]` link under the Changed files heading, searching the explanation buffer. A missing list or a list with no diagram gives a message and changes nothing. The explanation is shown, its point is moved to the link (`org-reveal` opens the answer that holds it), and the diagram is drawn there (`code-reader-diagram--render-into`, the same routine as `v`).
 
 ## 9. Scroll and cursor sync
 

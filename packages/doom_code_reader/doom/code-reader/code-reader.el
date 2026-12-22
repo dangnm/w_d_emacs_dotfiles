@@ -38,6 +38,10 @@
 ;;;###autoload
 (autoload 'code-reader-open "code-reader" nil t)
 ;;;###autoload
+(autoload 'code-reader-show-explanation "code-reader" nil t)
+;;;###autoload
+(autoload 'code-reader-show-diagram "code-reader" nil t)
+;;;###autoload
 (autoload 'code-reader-explain-file "code-reader" nil t)
 ;;;###autoload
 (autoload 'code-reader-explain-block "code-reader" nil t)

@@ -2658,6 +2658,174 @@ exit 1"
     (forward-line 1)
     (should (equal (code-reader-diagram-link-on-line) '("plain.mmd" . "plain.mmd")))))
 
+;;; Showing the explanation and its diagram again (SPC c r r, SPC c r d)
+
+(defconst code-reader-test--changed-diagram-text
+  "* Changed files
+:PROPERTIES:
+:KIND: changed_files
+:END:
+  - sample.el
+    - lisp/sample.el
+** Diagrams
+*** Flow
+:PROPERTIES:
+:KIND: changed_answer
+:CREATED: 2026-12-22T10:00:00
+:DIAGRAM: first-flow.mmd
+:END:
+Diagram: [[file:first-flow.mmd][First flow]]
+*** Later
+:PROPERTIES:
+:KIND: changed_answer
+:CREATED: 2026-12-22T11:00:00
+:DIAGRAM: later.mmd
+:END:
+Diagram: [[file:later.mmd][Later flow]]
+"
+  "A Changed files list with two diagram answers.  The first diagram is first-flow.mmd.")
+
+(defun code-reader-test--append-changed-files (explanation)
+  "Add the Changed files list used by the diagram tests to the end of EXPLANATION."
+  (with-current-buffer explanation
+    (let ((inhibit-read-only t))
+      (save-excursion
+        (goto-char (point-max))
+        (insert "\n" code-reader-test--changed-diagram-text)))))
+
+(ert-deftest code-reader-test-first-changed-diagram-is-the-first-link-under-changed-files ()
+  "The first diagram link under the Changed files list is returned with its title and line.
+A diagram link above the list does not count, and a list with no diagram gives nothing."
+  (with-temp-buffer
+    (org-mode)
+    (insert "* Summary\n[[file:above.mmd][Above]]\n" code-reader-test--changed-diagram-text)
+    (goto-char (point-min))
+    (let ((link (code-reader-diagram--first-changed-link)))
+      (should (equal (car link) "first-flow.mmd"))
+      (should (equal (nth 1 link) "First flow"))
+      (goto-char (nth 2 link))
+      (should (looking-at "Diagram: \\[\\[file:first-flow\\.mmd"))))
+  (with-temp-buffer
+    (org-mode)
+    (insert "* Changed files\n:PROPERTIES:\n:KIND: changed_files\n:END:\n  - a.el\n    - x/a.el\n")
+    (goto-char (point-min))
+    (should-not (code-reader-diagram--first-changed-link)))
+  (with-temp-buffer
+    (org-mode)
+    (insert "* Summary\n[[file:above.mmd][Above]]\n")
+    (goto-char (point-min))
+    (should-not (code-reader-diagram--first-changed-link))))
+
+(ert-deftest code-reader-test-show-explanation-moves-the-cursor-into-the-explanation ()
+  "SPC c r r from the source shows the explanation in its own window and moves the cursor
+there.  Claude is not asked, and a view with no saved explanation sends nothing either."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (setf (code-reader-view-task view) "explain_file")
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'code-reader-transport-connect)
+                 (lambda (callback) (funcall callback nil)))
+                ((symbol-function 'code-reader--send)
+                 (lambda (request) (push request sent))))
+        (select-window src-win)
+        (code-reader-show-explanation))
+      (should (eq (selected-window) exp-win))
+      (should (eq (window-buffer exp-win) (code-reader-view-explanation-buffer view)))
+      (should-not sent))))
+
+(ert-deftest code-reader-test-show-diagram-opens-the-first-changed-diagram-when-none-is-open ()
+  "SPC c r d from the explanation, with no picture open, draws the first diagram under the
+Changed files list, in the explanation's window, and the cursor goes to the picture.
+The picture's return place is the explanation."
+  (let* ((dir (make-temp-file "cr-show-diagram" t))
+         (rendered nil)
+         (picture nil))
+    (unwind-protect
+        (code-reader-test--with-panes 200 code-reader-test--window-sections
+          (setf (code-reader-view-task view) "explain_file"
+                (code-reader-view-cache-path view)
+                (expand-file-name "whole-file-English-abc.org" dir))
+          (with-temp-file (expand-file-name "first-flow.mmd" dir) (insert "sequenceDiagram\n"))
+          (code-reader-test--append-changed-files (code-reader-view-explanation-buffer view))
+          (cl-letf (((symbol-function 'code-reader-diagram--render)
+                     (lambda (source _scale callback)
+                       (setq rendered source)
+                       (funcall callback nil "stub"))))
+            (select-window exp-win)
+            (code-reader-show-diagram))
+          (setq picture (code-reader-diagram--existing-buffer view))
+          (should picture)
+          (should (equal rendered (expand-file-name "first-flow.mmd" dir)))
+          (should (eq (window-buffer (selected-window)) picture))
+          (should (equal (buffer-local-value 'code-reader-diagram--title picture) "First flow"))
+          (should (eq (car (buffer-local-value 'code-reader-diagram--return picture))
+                      (code-reader-view-explanation-buffer view))))
+      (when (buffer-live-p picture) (kill-buffer picture))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-show-diagram-in-a-picture-draws-the-same-file-again ()
+  "SPC c r d in the picture draws the same diagram again from its file, and the cursor
+stays in the picture."
+  (let* ((dir (make-temp-file "cr-show-diagram" t))
+         (renders nil)
+         (picture nil))
+    (unwind-protect
+        (code-reader-test--with-panes 200 code-reader-test--window-sections
+          (setf (code-reader-view-task view) "explain_file"
+                (code-reader-view-cache-path view)
+                (expand-file-name "whole-file-English-abc.org" dir))
+          (with-temp-file (expand-file-name "first-flow.mmd" dir) (insert "sequenceDiagram\n"))
+          (code-reader-test--append-changed-files (code-reader-view-explanation-buffer view))
+          (cl-letf (((symbol-function 'code-reader-diagram--render)
+                     (lambda (source _scale callback)
+                       (push source renders)
+                       (funcall callback nil "stub"))))
+            (select-window exp-win)
+            (code-reader-show-diagram)
+            (setq picture (code-reader-diagram--existing-buffer view))
+            (code-reader-show-diagram))
+          (should (equal renders (list (expand-file-name "first-flow.mmd" dir)
+                                       (expand-file-name "first-flow.mmd" dir))))
+          (should (eq (current-buffer) picture))
+          (should (eq (window-buffer (selected-window)) picture)))
+      (when (buffer-live-p picture) (kill-buffer picture))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-show-diagram-keeps-the-zoom-of-the-open-picture ()
+  "SPC c r d from the explanation moves the cursor to the picture that is open, and keeps
+its zoom.  SPC c r d in the picture keeps the zoom too.  Each draws the same file again."
+  (let* ((dir (make-temp-file "cr-show-diagram" t))
+         (picture-file (expand-file-name "picture.png" dir))
+         (source (expand-file-name "first-flow.mmd" dir))
+         (renders 0))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture-file)
+          (with-temp-file source (insert "sequenceDiagram\n    A->>B: hi\n"))
+          (pcase-let ((`(,explanation ,view ,window ,diagram)
+                       (code-reader-test--diagram-on-screen picture-file source)))
+            (unwind-protect
+                (let ((explanation-window (split-window window nil 'left)))
+                  (set-window-buffer explanation-window explanation)
+                  (push view code-reader-session--views)
+                  (with-current-buffer diagram
+                    (setq code-reader-diagram--zoom 2.0))
+                  (cl-letf (((symbol-function 'code-reader-diagram--render)
+                             (lambda (_source _scale callback)
+                               (cl-incf renders)
+                               (funcall callback picture-file nil))))
+                    (select-window explanation-window)
+                    (code-reader-show-diagram)
+                    (should (eq (selected-window) window))
+                    (should (eq (window-buffer window) diagram))
+                    (should (= (buffer-local-value 'code-reader-diagram--zoom diagram) 2.0))
+                    (code-reader-show-diagram)
+                    (should (eq (selected-window) window))
+                    (should (= (buffer-local-value 'code-reader-diagram--zoom diagram) 2.0))
+                    (should (= renders 2))))
+              (setq code-reader-session--views (delq view code-reader-session--views))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-diagram-source-must-exist-beside-the-explanation ()
   "A diagram is looked up in the folder of the saved explanation, and only when it exists."
   (let* ((dir (make-temp-file "cr-diagram" t))

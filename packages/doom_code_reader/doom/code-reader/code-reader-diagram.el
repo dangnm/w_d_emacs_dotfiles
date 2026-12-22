@@ -444,11 +444,17 @@ is `code-reader-diagram--mermaid-input' of SOURCE."
         (code-reader-diagram--app-render input code-reader-diagram-scale ".svg" callback)
       (code-reader-diagram--run input (code-reader-diagram--svg-file input) nil callback))))
 
+(defun code-reader-diagram--buffer-name (view)
+  "Return the name of VIEW's diagram buffer."
+  (format "*code-reader diagram: %s*" (file-name-nondirectory (code-reader-view-file view))))
+
+(defun code-reader-diagram--existing-buffer (view)
+  "Return VIEW's diagram buffer when it exists, else nil.  Creates nothing."
+  (get-buffer (code-reader-diagram--buffer-name view)))
+
 (defun code-reader-diagram--buffer (view)
   "Return VIEW's diagram buffer, made in `code-reader-diagram-mode' when needed."
-  (let ((buffer (get-buffer-create
-                 (format "*code-reader diagram: %s*"
-                         (file-name-nondirectory (code-reader-view-file view))))))
+  (let ((buffer (get-buffer-create (code-reader-diagram--buffer-name view))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'code-reader-diagram-mode)
         (code-reader-diagram-mode))
@@ -1393,13 +1399,23 @@ it goes away.  When the window is too short for the strip, no table is shown."
 
 ;;; Showing a diagram
 
-(defun code-reader-diagram--show (view title source return window picture error-text)
+(defun code-reader-diagram--show (view title source return window picture error-text
+                                       &optional keep-view)
   "Show a diagram in WINDOW, or in the selected window when WINDOW is gone.
 RETURN is what `q' restores.  PICTURE is the rendered file, or nil with
-ERROR-TEXT."
+ERROR-TEXT.  KEEP-VIEW, when non-nil, draws again the picture that is already
+shown for SOURCE with the zoom it has.  When that picture is already in WINDOW,
+its place on screen is kept too.  Otherwise the picture starts at the top left
+at zoom 1.0."
   (let* ((buffer (code-reader-diagram--buffer view))
          (target (if (window-live-p window) window (selected-window)))
-         (measure (and picture (code-reader-diagram--measure picture code-reader-diagram-scale))))
+         (measure (and picture (code-reader-diagram--measure picture code-reader-diagram-scale)))
+         (same (and keep-view picture
+                    (with-current-buffer buffer
+                      (and code-reader-diagram--picture
+                           (equal code-reader-diagram--source source)))))
+         (zoom (if same (with-current-buffer buffer code-reader-diagram--zoom) 1.0))
+         (in-place (and same (eq (window-buffer target) buffer))))
     (set-window-buffer target buffer)
     (select-window target)
     ;; The picture is the cursor's place now, so the explanation's key guide goes.
@@ -1412,7 +1428,7 @@ ERROR-TEXT."
             code-reader-diagram--scale (and picture (if measure (cdr measure) code-reader-diagram-scale))
             code-reader-diagram--logical (car measure)
             code-reader-diagram--pending nil
-            code-reader-diagram--zoom 1.0
+            code-reader-diagram--zoom zoom
             code-reader-diagram--size nil
             code-reader-diagram--map nil
             code-reader-diagram--map-error nil
@@ -1426,8 +1442,14 @@ ERROR-TEXT."
                           (file-name-nondirectory source) (code-reader-diagram--renderer-name) error-text)
                   "Press e to open the Mermaid source, or q to go back.\n")
           (goto-char (point-min))))
-      (code-reader-diagram--reset-scroll target)
-      (code-reader-diagram--update-header))
+      ;; A picture that is redrawn in its own window keeps its place; the redraw has
+      ;; already kept the view inside it.
+      (unless in-place
+        (code-reader-diagram--reset-scroll target))
+      (code-reader-diagram--update-header)
+      ;; The picture comes back at the base scale, so a kept zoom is sharpened again.
+      (when same
+        (code-reader-diagram--sharpen)))
     (code-reader-diagram--show-keys buffer target)))
 
 ;; The key table goes at the next key.  It is cleared before each command, so the
@@ -1473,14 +1495,40 @@ Code Reader means the explanation, its source, the picture and the key table."
          ;; In a split the picture takes the pane below the explanation, which stays.
          (target (or (code-reader-diagram--window view) window)))
     (message "Code Reader: rendering %s..." file)
-    (code-reader-diagram--render
-     source
-     code-reader-diagram-scale
-     (lambda (picture error-text)
-       (when (buffer-live-p (code-reader-view-explanation-buffer view))
-         (code-reader-diagram--show view title source return target picture error-text)
-         (when picture
-           (code-reader-diagram--load-map view source)))))))
+    (code-reader-diagram--render-into view title source return target)))
+
+(defun code-reader-diagram--render-into (view title source return window &optional keep-view)
+  "Draw the diagram SOURCE of VIEW and show it in WINDOW, as `code-reader-diagram--show' does.
+TITLE names it, and RETURN is what `q' restores.  The file is read again when it is
+drawn, so the picture shows the source as it is now.  KEEP-VIEW is passed to
+`code-reader-diagram--show'."
+  (code-reader-diagram--render
+   source
+   code-reader-diagram-scale
+   (lambda (picture error-text)
+     (when (buffer-live-p (code-reader-view-explanation-buffer view))
+       (code-reader-diagram--show view title source return window picture error-text keep-view)
+       (when picture
+         (code-reader-diagram--load-map view source))))))
+
+(defun code-reader-diagram--first-changed-link ()
+  "Return (FILE TITLE POSITION) for the first diagram link under the Changed files list.
+This buffer must be an explanation.  POSITION is the start of the link's line, and
+TITLE is the link's description, or FILE when it has none.  Return nil when the
+list has no diagram."
+  (let ((heading (code-reader-ui--changed-files-heading)))
+    (when heading
+      (save-excursion
+        (goto-char heading)
+        (let ((end (save-excursion (org-end-of-subtree t t) (point)))
+              found)
+          (while (and (not found)
+                      (re-search-forward code-reader-diagram--link-regexp end t))
+            (let ((file (match-string-no-properties 1))
+                  (title (match-string-no-properties 2)))
+              (when (string-match-p code-reader-diagram--file-regexp file)
+                (setq found (list file (or title file) (line-beginning-position))))))
+          found)))))
 
 (defun code-reader-diagram--restore-explanation (window)
   "Show the explanation in WINDOW, where it was before the diagram.
