@@ -4,22 +4,53 @@
 
 ## 1. Overview
 
-```
-  SPC p p ──────► w-workspace-switch ─────────────┐
-                                                  ▼
-  SPC l hydra ──► w-workspace-live-items ──► w-workspace-project
-                                                  │  folder identity, candidates, labels
-                                                  ▼
-                                          w-workspace-session
-                                          │  switch, save, restore, save filter, hooks
-                                          │
-                 persp-mode  ◄────────────┤     w-workspace-store
-                 (live perspectives,      └───► projects/<name>-<hash>.eld
-                  window configs)
+```mermaid
+flowchart LR
+  subgraph cfg["config.org (Doom)"]
+    keys["SPC p p and the SPC l hydra"]
+    load["use-package w-workspace<br/>then w-workspace-mode 1"]
+  end
+  subgraph pkg["packages/w_workspace"]
+    main["w-workspace.el<br/>commands, live list, timer, mode"]
+    session["w-workspace-session.el<br/>switch, save, restore, show"]
+    merge["w-workspace-merge.el<br/>duplicate perspectives"]
+    panes["w-workspace-panes.el<br/>code-reader panes"]
+    store["w-workspace-store.el<br/>layout paths, atomic write, read"]
+    project["w-workspace-project.el<br/>folder identity and labels"]
+  end
+  subgraph ext["Packages it uses"]
+    persp["persp-mode<br/>perspectives, savelists, hooks"]
+    pf["projectile<br/>known projects, project root"]
+    cr["code-reader, optional at runtime<br/>saved explanations, panes"]
+  end
+  disk[("layout and pane files<br/>on disk")]
 
-  w-workspace-merge ──► project + session   (duplicates; asks before moving any buffer)
-  w-workspace-mode  ──► installs the hooks and the timer, sets persp-auto-save-opt (D3)
+  keys --> main
+  load --> main
+  main --> session
+  main --> merge
+  main --> store
+  main --> project
+  merge --> session
+  merge --> project
+  session --> panes
+  session --> store
+  session --> project
+  panes --> store
+  panes --> project
+  store --> project
+  main --> persp
+  session --> persp
+  store --> persp
+  project --> pf
+  session --> pf
+  panes -.-> cr
+  store --> disk
 ```
+
+Solid arrows are a `require` or a call between modules. Dashed arrows are used only when code-reader is loaded.
+
+Hooks, timers and the disk layout are in sections 4 and 5.2. The flows are in section 3.7.
 
 Principle: the package adds identity and persistence on top of persp-mode and projectile. It does not replace either.
 
@@ -38,13 +69,7 @@ packages/w_workspace/
   tests/elisp/w-workspace-test.el   ERT tests (30)
 ```
 
-Dependencies, with no cycles:
-
-```
-w-workspace.el ──► merge ──► session ──► store ──► project
-                              ├──────► panes ──► store
-                              └────────────────────► project
-```
+The arrows in section 1 are the `require` edges and the calls between modules. There are no cycles. For example, `w-workspace-session` does not require `w-workspace-merge` or `w-workspace`.
 
 Public prefix: `w-workspace-` (feature `w-workspace`). Internal helpers use `w-workspace--`.
 
@@ -90,7 +115,7 @@ Covers FR-6 to FR-14.
 
 1. If a live perspective for the folder is already current, do nothing. A switch would run the save hook on that perspective, which can rename it, and the old name would then be gone. This was a bug found by the tests.
 2. If a live perspective exists, switch to it (FR-6).
-3. Otherwise, if a layout file keeps at least one file of the folder, restore it into a perspective named `KEY`, then switch (FR-7). See section 5.3. A layout file that keeps nothing is not loaded.
+3. Otherwise, if a layout file keeps at least one file or dired buffer of the folder, restore it into a perspective named `KEY`, then switch (FR-7). See section 5.3. A layout file that keeps nothing is not loaded.
 4. Otherwise, create an empty perspective named `KEY` and switch to it.
 5. Then `w-workspace-session--present KEY` runs. It replaces each window that shows a file or dired buffer from another folder with the perspective's own buffer for `KEY`, or `*scratch*` if it has none (FR-26). Foreign buffers are hidden, not killed or removed from the perspective. If the perspective still holds no file or dired buffer of `KEY`, `projectile-find-file` runs in the folder (FR-8).
 
@@ -134,6 +159,114 @@ Used by identity, merge and FR-21:
 - `w-workspace-save-all`: saves every perspective that has a folder.
 - `w-workspace-mode` (global minor mode): on, it runs `persp-mode`, sets `persp-auto-save-opt` to 0 (D3, the old value is kept), adds the before-switch hook, the save filter and the exit hook, and starts the timer (D4, `w-workspace-save-interval`). Off, it removes all of these and restores the old `persp-auto-save-opt`.
 
+### 3.7 Flows
+
+These diagrams follow the code. Each one names the functions described in sections 3.3 to 5.4.
+
+#### SPC p p
+
+`w-workspace-switch`, then `w-workspace-session-activate`. The present step runs in every branch.
+
+```mermaid
+flowchart TD
+  start(["SPC p p runs w-workspace-switch"]) --> pick["Labels from projectile known projects and the current root, then completing-read"]
+  pick --> live{"A live perspective exists for this folder?"}
+  live -- "yes, already current" --> present["Show the layout: replace windows that show another folder's files"]
+  live -- "yes, another one" --> sw["persp-switch to it"]
+  sw --> present
+  live -- "no" --> keep{"Layout file keeps a file or dired buffer of this folder?"}
+  keep -- yes --> load["Load the layout into a perspective named by the folder key, then persp-switch"]
+  load --> panes["Reopen the code-reader pane, if its explanation is cached"]
+  panes --> present
+  keep -- no --> empty["persp-switch creates an empty perspective"]
+  empty --> present
+  present --> own{"Holds a file or dired buffer of this folder?"}
+  own -- no --> find["projectile-find-file in this folder, the prompt a new project gets"]
+  own -- yes --> shown(["Layout shown"])
+  find --> shown
+```
+
+#### Save
+
+Triggers: leaving a perspective (the before-switch hook saves that one), Emacs exit, the timer, `SPC l s`, and `SPC l d`. `SPC l d` saves all layouts before it closes one. Save-all runs the guarded save for every perspective. Merge also saves the kept perspective at the end.
+
+```mermaid
+sequenceDiagram
+  participant Trig as Trigger
+  participant Sess as w-workspace-session
+  participant Persp as persp-mode
+  participant Store as w-workspace-store
+  participant Panes as w-workspace-panes
+
+  Note over Trig: leaving a perspective, Emacs exit, timer, SPC l s, SPC l d
+  Trig->>Sess: guarded save of NAME (save-all runs this for every perspective)
+  Sess->>Persp: find perspective NAME and its folder ROOT
+  alt NAME belongs to no folder
+    Note over Sess: nothing is saved
+  else NAME is ROOT, or ROOT is a free name
+    opt NAME is not ROOT
+      Sess->>Persp: rename NAME to ROOT (adopt)
+    end
+    alt holds a live file or dired buffer inside ROOT
+      Sess->>Persp: persp-save-state (capture the window layout)
+      Sess->>Store: write layout file to a temp file, then rename it
+      Store->>Persp: persp-save-to-file-by-names (save filter skips buffers outside ROOT)
+      Sess->>Panes: write panes file from the window state
+    else nothing to keep
+      Note over Sess: previous layout file is kept
+    end
+  else ROOT is taken by another perspective
+    Note over Sess: duplicate, left for merge
+  end
+```
+
+#### Restore
+
+Used by `SPC p p` for a folder that is not live. `SPC l` only switches to a live perspective and then runs the present step, so it never restores.
+
+```mermaid
+sequenceDiagram
+  participant User as SPC p p
+  participant Sess as w-workspace-session
+  participant Store as w-workspace-store
+  participant Persp as persp-mode
+  participant Panes as w-workspace-panes
+  participant CR as code-reader
+
+  User->>Sess: activate KEY
+  Sess->>Persp: is there a live perspective for KEY
+  alt live and already current
+    Note over Sess: nothing to switch
+  else live, not current
+    Sess->>Persp: persp-switch to it
+  else not live
+    Sess->>Store: read the layout file for KEY
+    Store-->>Sess: savelist, or nothing (a bad file is renamed to .bad)
+    Sess->>Sess: keep files and dired buffers inside KEY, rewrite window layout, count missing files
+    alt at least one buffer was kept
+      Sess->>Persp: persp-load-from-file-by-names into a perspective named KEY
+      Sess->>Persp: persp-switch to KEY
+      Sess->>Panes: reopen KEY
+      Panes->>Panes: read the panes file
+      Panes->>CR: code-reader-cache-find (saved explanation only, no Claude call)
+      opt explanation is cached
+        Panes->>CR: code-reader-open in the file buffer
+        opt pane had a diagram
+          Panes->>CR: code-reader-show-diagram
+          Note over Panes: then poll every 0.2 s, up to 60 s
+          Panes->>CR: code-reader-diagram-toggle-split, once the picture is drawn
+        end
+      end
+    else nothing kept
+      Sess->>Persp: persp-switch to KEY, which creates an empty perspective
+    end
+  end
+  Sess->>Sess: present step replaces windows showing another folder's files
+  opt holds no file or dired buffer of KEY
+    Sess->>Sess: projectile-find-file in KEY
+  end
+```
+
 ## 4. Hooks and timers
 
 | When | Hook or API | Action | Requirement |
@@ -154,9 +287,16 @@ Consequence: if the bare-named perspective is still open and a second perspectiv
 
 ### 5.2 Layout file
 
+```mermaid
+flowchart LR
+  base[("persp-save-dir<br/>Doom data folder for workspaces")] --> dir["projects/"]
+  dir --> layout["BASENAME-HASH.eld<br/>layout: one persp-mode savelist per folder"]
+  dir --> panes["BASENAME-HASH-panes.eld<br/>code-reader panes: plists of file and diagram flag"]
+  dir --> tmp["BASENAME-HASH.eld.tmp-PID<br/>exists only while a write is in progress"]
+  dir --> bad["BASENAME-HASH.eld.bad<br/>an unreadable layout, kept for inspection"]
 ```
-<persp-save-dir>/projects/keypay-dev-1a2b3c4d5e.eld
-```
+
+`BASENAME` is the folder name with unsafe characters replaced, and `HASH` is the first ten characters of the SHA-1 of the folder identity. The panes file is described in section 5.4.
 
 Contents: the persp-mode savelist for one perspective. Its name inside the file is the folder key. The file name comes from the folder (section 3.2), so no index is needed.
 
@@ -190,7 +330,7 @@ A code-reader explanation and its diagram are not files, so the layout file does
 Stopping at step 2 leaves the window on `*scratch*`, as section 5.3 provides (option 2 in the decision).
 
 Limits, to check in the GUI test:
-- `code-reader-open` builds code-reader's own layout, so other windows of the same layout may be replaced. Shells and magit buffers are not restored in any case (section 4).
+- `code-reader-open` builds code-reader's own layout, so other windows of the same layout may be replaced. Shells and magit buffers are not restored in any case (REQUIREMENTS.md, out of v1).
 - The diagram reopened is the explanation's first diagram, as `code-reader-show-diagram` picks it. A different picked diagram is not restored.
 - The position and scroll of the explanation are not restored.
 - A diagram shown without its explanation is not recorded, because the explanation is the anchor.
@@ -210,6 +350,7 @@ Limits, to check in the GUI test:
 | Project folder was deleted | Hidden from the lists (FR-5). Calling `w-workspace-session-activate` on it directly is not guarded yet |
 | Emacs crashes mid-session | Layout is as of the last save. The timer (D4) limits the loss |
 | Crash while writing a layout | Temporary file plus rename: the old file survives (FR-15) |
+| Crash between the layout write and the panes write of one save | The two files can disagree until the next save. A stale pane is reopened only if its explanation is still cached. Nothing is lost |
 | Two Emacs instances on one machine | Last save wins. Not handled in v1 |
 | Two files with the same name in one layout | persp-mode renames the second on restore. Not specially handled in v1 |
 | Two folders differing only by case, on a case-sensitive macOS volume | Treated as one folder. Rare, accepted (NFR-5) |
@@ -242,12 +383,12 @@ Each test builds its own temporary folders and layout directory. It rebinds `per
 - **code-reader pane reopened:** with a saved explanation, `code-reader-open` runs once, and the diagram is drawn only when it was in the layout. Nothing else is called.
 - **No saved explanation:** nothing is reopened, and the window shows `*scratch*`.
 - **Diagram split:** the split is made once the picture is drawn, and only then.
-
-A check in a throwaway daemon ran the real code-reader on a real saved explanation and diagram. The layout that was on screen before the save came back, with the explanation above the diagram. The only request sent to the engine was `sync_changed`. No find-file prompt appeared. The source file was unchanged. The layout store was redirected to a scratch folder.
 - **Legacy perspective:** matched by its buffers and renamed on leaving.
 - **Live items:** one item per folder, and the duplicate message.
 - **Merge:** nothing moves on no, buffers move on yes, the kept perspective stays current.
 - **Mode:** installs and removes its hooks, sets and restores `persp-auto-save-opt`.
+
+A check in a throwaway daemon ran the real code-reader on a real saved explanation and diagram. The layout that was on screen before the save came back, with the explanation above the diagram. The only request sent to the engine was `sync_changed`. No find-file prompt appeared. The source file was unchanged. The layout store was redirected to a scratch folder.
 
 A separate check ran two Emacs processes: one saved on exit, the other restored into a fresh session with no find-file prompt. This covers the real restart case that the single-process tests simulate.
 
