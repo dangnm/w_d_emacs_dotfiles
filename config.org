@@ -422,6 +422,7 @@ iTerm2 -> Preferences -> Selection -> [check] Applications in terminal may acces
 ** Layouts
 #+BEGIN_SRC emacs-lisp
 (map! :leader :desc "Persp select" "l" #'w/persp-hydra/body)
+(map! :leader :desc "Switch project" "p p" #'w-workspace-switch)
 #+END_SRC
 
 ** Clipboard bindings
@@ -711,42 +712,9 @@ The compatibility of system clipboard
                         (lambda (command) (append '("bundle" "exec") command)))))
 #+END_SRC
 ** Workspace (PERSP MODE) config
-save/recover sessions
+One saved layout per project folder. =SPC p p= switches to a project and restores its layout. The package is in =packages/w_workspace= (see its REQUIREMENTS.md and ARCHITECTURE.md).
 #+BEGIN_SRC emacs-lisp
-     (defun w/ivy-persp-switch-project (arg)
-       (interactive "P")
-       (persp-mode)
-       (helm-projectile-configs-load)
-       (ivy-mode)
-       (define-key ivy-minibuffer-map (kbd "C-j") 'ivy-next-line)
-       (define-key ivy-minibuffer-map (kbd "C-k") 'ivy-previous-line)
-       (ivy-read "Switch to Project Perspective: "
-                 (if (projectile-project-p)
-                     (cons (abbreviate-file-name (projectile-project-root))
-                           (projectile-relevant-known-projects))
-                   projectile-known-projects)
-                 :action (lambda (project)
-                           (let* ((persp-reset-windows-on-nil-window-conf t)
-                                  (exists (persp-with-name-exists-p project)))
-                             (persp-switch project)
-                             (unless exists
-                               (progn
-                                 (let ((projectile-completion-system 'ivy))
-                                   (projectile-switch-project-by-name project))))))))
-
      ;; perspectives for emacs
-     (defun w/persp-load-state-from-file ()
-       (interactive)
-       (persp-mode 1)
-       (call-interactively 'persp-load-state-from-file)
-       )
-
-     (defun w/persp-save-state-to-file ()
-       (interactive)
-       (persp-mode 1)
-       (call-interactively 'persp-save-state-to-file)
-       )
-
      (use-package persp-mode
        :commands (persp-mode)
        :init
@@ -757,20 +725,58 @@ save/recover sessions
              persp-save-dir (expand-file-name "layouts/" doom-cache-dir))
        )
 
+     (setq w-workspace-path (format "%s/packages/w_workspace" w-dotfiles-folder-path))
+     (use-package w-workspace
+       :demand t
+       :load-path w-workspace-path
+       :config
+       (w-workspace-mode 1))
+
      (defun w/persp-layout ()
-       "Switch to perspective of position POS."
+       "Title of the layout hydra: one entry per folder.  The open one is marked with *."
+       (let ((items (w-workspace-live-items))
+             (current (safe-persp-name (get-current-persp))))
+         (if (null items)
+             "no open layouts"
+           (string-join
+            (seq-map-indexed
+             (lambda (item idx)
+               (format (if (equal (cdr item) current) "%d *%s*" "%d %s")
+                       (1+ idx) (car item)))
+             items)
+            " | "))))
+
+     (defun w/persp-switch-to-number (number)
+       "Switch to item NUMBER in the layout list.  The list has one item per folder."
+       (let ((item (nth (1- number) (w-workspace-live-items))))
+         (if item
+             (w-workspace-switch-live (cdr item))
+           (user-error "No open layout %d" number))))
+
+     (defun w/persp-pick-layout (prompt items)
+       "Ask for one of ITEMS by its label.  Return its perspective name."
+       (unless items
+         (user-error "No open layouts"))
+       (cdr (assoc (completing-read prompt (mapcar #'car items) nil t) items)))
+
+     (defun w/persp-switch-layout ()
+       "Pick an open layout by its label and switch to it."
        (interactive)
-       (let* ((persp-current-name (safe-persp-name (get-current-persp)))
-              (highlight-persps (lambda (elt idx)
-                                  (format (if (string= elt persp-current-name) "%d *%s*" "%d %s")
-                                          (+ idx 1)
-                                          (if (string= elt "none") elt (file-name-base (directory-file-name elt)))))))
-         (string-join (seq-map-indexed highlight-persps (persp-names-current-frame-fast-ordered)) " | ")))
+       (w-workspace-switch-live
+        (w/persp-pick-layout "Switch layout: " (w-workspace-live-items))))
 
-
-     (defun w/persp-switch-to-number(number)
-       (persp-switch (nth (1+ (- number 2)) (persp-names-current-frame-fast-ordered)))
-       )
+     (defun w/persp-close-layout ()
+       "Save and close one open layout.  Its layout file stays on disk."
+       (interactive)
+       (let* ((items (w-workspace-live-items))
+              (name (w/persp-pick-layout "Close layout: " items)))
+         (when (equal name (safe-persp-name (get-current-persp)))
+           (let ((other (seq-find (lambda (item) (not (equal (cdr item) name))) items)))
+             (unless other
+               (user-error "Open another layout before closing this one"))
+             (w-workspace-switch-live (cdr other))))
+         (w-workspace-save-all)
+         (persp-kill name)))
 
      (use-package hydra
        :defer t
@@ -781,7 +787,7 @@ save/recover sessions
        "Layout: %s(w/persp-layout)"
        ("n" persp-next "Next Layout" :column "Go to")
        ("p" persp-prev "Prev Layout")
-       ("l" persp-switch "Switch Layout")
+       ("l" w/persp-switch-layout "Switch Layout")
        ("1" (w/persp-switch-to-number 1))
        ("2" (w/persp-switch-to-number 2))
        ("3" (w/persp-switch-to-number 3))
@@ -792,10 +798,9 @@ save/recover sessions
        ("8" (w/persp-switch-to-number 8))
        ("9" (w/persp-switch-to-number 9))
 
-       ("d" persp-kill :column "Actions")
+       ("d" w/persp-close-layout :column "Actions")
        ("r" persp-rename)
-       ("s" w/persp-save-state-to-file "Save Layout")
-       ("L" w/persp-load-state-from-file "Load Layout")
+       ("s" w-workspace-save-all "Save Layouts")
        ("q" nil "cancel" :color blue :column nil))
 
    #+END_SRC

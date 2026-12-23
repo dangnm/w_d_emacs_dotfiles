@@ -30,7 +30,8 @@ Choosing a project returns the user to where they left it, including after Emacs
 - A merge command for duplicate perspectives, run only after confirmation.
 
 **Out of v1. Do not touch.**
-- Shell buffers (`shell`, `eshell`, `vterm`), magit buffers and code-reader panes are not saved, not restored and not recreated. The package does not change how they behave.
+- Shell buffers (`shell`, `eshell`, `vterm`) and magit buffers are not saved, not restored and not recreated. The package does not change how they behave.
+- code-reader explanation and diagram panes are reopened on restore, from code-reader's saved explanation (FR-27). Nothing else in code-reader changes.
 - Running processes are never saved.
 - Recreating fresh shell or magit buffers on restore is a possible later version.
 
@@ -49,9 +50,9 @@ Choosing a project returns the user to where they left it, including after Emacs
 
 ### Switching
 
-- **FR-6** Choosing a project that already has a live perspective switches to it. No prompt. No find-file.
-- **FR-7** Choosing a project with no live perspective but with a saved layout creates the perspective and restores the layout. No prompt. No find-file.
-- **FR-8** Choosing a project with neither runs `projectile-find-file` in that folder, as today.
+- **FR-6** Choosing a project that already has a live perspective switches to it. No prompt, provided the layout holds a file or dired buffer of that folder (FR-26).
+- **FR-7** Choosing a project with no live perspective but with a saved layout creates the perspective and restores the layout, provided the saved layout keeps a file of that folder. No prompt in that case.
+- **FR-8** Choosing a project whose layout holds no file or dired buffer of its folder runs `projectile-find-file` in that folder, as a new project does. This covers a new project, a live layout with only another folder's files, and a saved layout whose files are gone.
 - **FR-9** Restore is lazy. Nothing is loaded at Emacs startup.
 
 ### Saving and restoring
@@ -73,7 +74,7 @@ Choosing a project returns the user to where they left it, including after Emacs
 - **FR-18** `w-workspace-merge-duplicates` lists each duplicate group. For each group it shows which perspective is kept, which is removed, how many buffers will move, and which window layout will be dropped. It acts only after a yes.
 - **FR-19** A merge moves buffers into the kept perspective and then removes the other one. It never closes a buffer.
 - **FR-20** When duplicates exist, the package shows a one-line message that suggests the merge command. It never merges by itself.
-- **FR-21** A perspective with no stored folder (for example the existing `keypay-dev`) is matched to a folder through its file buffers, not through its name. A perspective with no file buffers is left alone.
+- **FR-21** A perspective with no folder in its name (for example the existing `keypay-dev`) is matched to a folder through its file buffers, not through its name. The folder must hold more than half of its file buffers. A perspective with no such folder is left alone.
 
 ### Integration
 
@@ -81,6 +82,8 @@ Choosing a project returns the user to where they left it, including after Emacs
 - **FR-23** The package adds no keys under `SPC w`. Doom owns `SPC w r`.
 - **FR-24** Project roots and the project list come from projectile (`projectile-project-root`, `projectile-known-projects`). The fallback for a new project is `projectile-find-file`.
 - **FR-25** Layouts are stored under persp-mode's `persp-save-dir` (`cache/layouts/`), in a `projects/` subfolder. Each file name is built from the folder name plus a short hash of the folder identity.
+- **FR-26** When a project's layout is shown, no window shows a file or dired buffer from another folder. Such a window is given the project's own buffer, or `*scratch*` if it has none. The foreign buffer is hidden, not killed or removed. Applies to `SPC p p` and to the `SPC l` list alike.
+- **FR-27** A code-reader explanation and diagram that were on screen when a layout was saved are reopened on restore, from code-reader's saved explanation. Nothing is generated and Claude is not asked. A pane with no saved explanation is not reopened; its window shows `*scratch*`.
 
 ## 6. Non-functional requirements
 
@@ -101,13 +104,15 @@ Choosing a project returns the user to where they left it, including after Emacs
 | D4 | Timer save for crash safety: how often? | Every 10 minutes |
 | D5 | Labels: add parent folders only when names collide, or always? | Only on collision |
 | D6 | Merge: which duplicate is kept? | The one with more file buffers |
-| D7 | A window whose buffer was skipped shows what? | The project's most recent file buffer, else `*scratch*` |
+| D7 | A window whose buffer was skipped shows what? | A file buffer from the same layout, else a dired buffer from it, else `*scratch*` |
 
 Already confirmed: a project with no saved layout keeps find-file (FR-8). Separate folders for the same repo are separate items (FR-3).
 
 ## 8. Acceptance checks (manual)
 
-- **A1** `SPC p p` on a project that is already open switches to it. No find-file prompt.
+- **A1** `SPC p p` on a project that is already open switches to it. No find-file prompt, provided the project already has a file open.
+- **A10** In a project with a saved explanation, open the explanation and its diagram (the diagram above or below it). Quit Emacs, start it, press `SPC p p` on that project. The explanation and the diagram are back, above one another, and no Claude request is made.
+- **A9** Open a file from project B while in project A (for example through dired). Switch to B and back to A. A's window shows no file from B. If A has no file of its own, the find-file prompt for A appears.
 - **A2** Make two window splits in a project, switch away, switch back. The same splits are there.
 - **A3** Restart Emacs, then `SPC p p` on that project. The layout is restored. No find-file prompt.
 - **A4** `~/projects/x`, `~/projects/x/` and a symlink to it show as one item.

@@ -1,23 +1,24 @@
 # w-workspace: Architecture
 
-**Status:** Draft for confirmation. Matches `REQUIREMENTS.md`. Requirement IDs (FR-x, NFR-x, D-x) refer to that file.
+**Status:** Implemented in `w-workspace-*.el` with ERT tests. Wired into `config.org` (section 9). This document matches the code. Requirement IDs (FR-x, NFR-x, D-x) refer to `REQUIREMENTS.md`. Where the implementation differs from the first draft, the text says so.
 
 ## 1. Overview
 
 ```
   SPC p p ──────► w-workspace-switch ─────────────┐
                                                   ▼
-  SPC l hydra ──► live items (same labels) ──► w-workspace-project
+  SPC l hydra ──► w-workspace-live-items ──► w-workspace-project
                                                   │  folder identity, candidates, labels
                                                   ▼
                                           w-workspace-session
-                                          │  switch, save, lazy restore, save filter, timer
+                                          │  switch, save, restore, save filter, hooks
                                           │
                  persp-mode  ◄────────────┤     w-workspace-store
-                 (live perspectives,      └───► layouts/projects/<name>-<hash>.eld
+                 (live perspectives,      └───► projects/<name>-<hash>.eld
                   window configs)
 
   w-workspace-merge ──► project + session   (duplicates; asks before moving any buffer)
+  w-workspace-mode  ──► installs the hooks and the timer, sets persp-auto-save-opt (D3)
 ```
 
 Principle: the package adds identity and persistence on top of persp-mode and projectile. It does not replace either.
@@ -28,18 +29,20 @@ Principle: the package adds identity and persistence on top of persp-mode and pr
 packages/w_workspace/
   REQUIREMENTS.md
   ARCHITECTURE.md
-  w-workspace.el            entry point: requires the parts, defines the commands
+  w-workspace.el            entry point: the mode, the commands, the list for SPC l
   w-workspace-project.el    pure logic: folder identity, candidates, labels
   w-workspace-store.el      file I/O: layout paths, atomic write, safe read
-  w-workspace-session.el    persp-mode glue: switch, save, restore, save filter, timer
+  w-workspace-session.el    persp-mode glue: switch, save, restore, save filter, hooks
+  w-workspace-panes.el      code-reader panes: record on save, reopen on restore
   w-workspace-merge.el      duplicate groups, plan, confirmation, merge
-  tests/elisp/w-workspace-test.el
+  tests/elisp/w-workspace-test.el   ERT tests (30)
 ```
 
 Dependencies, with no cycles:
 
 ```
 w-workspace.el ──► merge ──► session ──► store ──► project
+                              ├──────► panes ──► store
                               └────────────────────► project
 ```
 
@@ -49,107 +52,105 @@ Public prefix: `w-workspace-` (feature `w-workspace`). Internal helpers use `w-w
 
 ### 3.1 `w-workspace-project.el` (pure)
 
-Covers FR-1 to FR-5. Depends on nothing else in the package.
+Covers FR-1 to FR-5. Depends on projectile only for the candidate list.
 
-- `(w-workspace-key PATH)` returns the folder identity. Steps: `expand-file-name`, then `file-truename` (resolves symlinks), then `directory-file-name` (drops the trailing slash). The result keeps the original case, for display.
-- `(w-workspace-same-folder-p A B)` compares two keys. On macOS and Windows it compares case-insensitively. Everywhere else it compares exactly.
-- `(w-workspace-candidates)` returns the project list. It is projectile's known-projects list, plus the current project root if there is one. Each entry is turned into a key, folders that no longer exist are dropped (FR-5), and duplicates are removed with `w-workspace-same-folder-p`. The first occurrence wins.
-- `(w-workspace-labels KEYS)` returns an alist of `(key . label)`. Algorithm:
-  1. Start with every label as the last component of the path (`keypay-dev`).
-  2. For every label that is shared by more than one key, add one more parent component to those keys only.
-  3. Repeat until all labels are unique. If the path runs out of components, use the full path.
+- `(w-workspace-key PATH)` returns the folder identity: `expand-file-name`, then `file-truename` (resolves symlinks), then the trailing slash removed. The result keeps its case, for display.
+- `(w-workspace-compare-form KEY)` returns the form used for comparison: lower case on macOS and Windows, unchanged elsewhere.
+- `(w-workspace-same-folder-p A B)`, `(w-workspace-inside-p PATH ROOT)` and `(w-workspace-dedupe PATHS)` use the comparison form.
+- `(w-workspace-candidates)` returns the list `SPC p p` offers today: `projectile-relevant-known-projects` (checked in the source: this is what `projectile-switch-project` uses), plus the current project if there is one. Folders that no longer exist are dropped (FR-5), and duplicates are removed (FR-1, FR-2).
+- `(w-workspace-labels KEYS)` returns an alist `(KEY . LABEL)`. A label starts as the folder name. Labels shared by two or more items each gain one more parent component, and this repeats until every label is unique. A label stops growing at the full path.
 
-  Worked example:
-
-  | Key | Round 1 | Round 2 (final) |
+  | Key | Round 1 | Final |
   |---|---|---|
   | `~/projects/keypay-dev` | `keypay-dev` | `keypay-dev` |
   | `~/projects/employment-hero` | `employment-hero` (shared) | `projects/employment-hero` |
   | `~/workspace/employment-hero` | `employment-hero` (shared) | `workspace/employment-hero` |
 
-  Labels depend on which items are in the list at that moment. This is decision D5.
+  Labels depend on which items are in the list at the time (decision D5).
 
 ### 3.2 `w-workspace-store.el` (file I/O)
 
 Covers FR-15, FR-16, FR-25.
 
-- `(w-workspace-store-file KEY)` returns the layout path: `<persp-save-dir>/projects/<basename>-<hash>.eld`.
-  - `<basename>` is the folder name with any character outside `[A-Za-z0-9._-]` replaced by `_`.
-  - `<hash>` is the first 10 characters of `(secure-hash 'sha1 COMPARE-KEY)`. The compare key is the lowercased key on macOS and Windows, and the key itself elsewhere, so the same folder always maps to the same file.
-  - There is no index file. The file name is computed from the folder, so nothing can get out of sync.
-- `(w-workspace-store-write FILE PERSP-NAME)` writes to `FILE.tmp-<pid>` first and then calls `rename-file` with `OK-IF-EXISTS` set to `t`. The `.tmp` file is deleted if the write fails.
-- `(w-workspace-store-read FILE)` is wrapped in `condition-case`. On a parse error it renames the file to `FILE.bad`, returns `nil`, and shows a warning (FR-16).
+- `(w-workspace-store-file KEY)` returns `<persp-save-dir>/projects/<basename>-<hash>.eld`. It normalises its argument with `w-workspace-key`. `<basename>` is the folder name with characters outside `[A-Za-z0-9._-]` replaced by `_`. `<hash>` is the first 10 characters of the SHA-1 of the comparison form. The same folder always maps to the same file. There is no index file.
+- `(w-workspace-store-write FILE WRITER)` calls `WRITER` with a temporary name `FILE.tmp-<pid>`, then renames it over `FILE`. If `WRITER` fails, the temporary file is deleted and `FILE` is untouched.
+- `(w-workspace-store-read FILE)` returns the savelist, or `nil` when the file does not exist. A file that cannot be read, or that is not a non-empty list of `def-persp` forms, is renamed to `FILE.bad`, a message is shown, and `nil` is returned (FR-16).
 
-Layout file format: the persp-mode save list for the one perspective, produced by `persp-save-to-file-by-names`. Written by this package, read by persp-mode's own loader after the savelist has been filtered (section 5.3).
+The layout file is the persp-mode savelist for one perspective, written with `persp-save-to-file-by-names`.
 
 ### 3.3 `w-workspace-session.el` (persp-mode glue)
 
-Covers FR-6 to FR-14, FR-10.
+Covers FR-6 to FR-14.
 
-**Perspective identity.** Each perspective created by this package gets the persp parameter `w-workspace-root` (set with `set-persp-parameter`). The value is the folder key. A perspective without that parameter is a legacy one. For those, the folder is derived from its file buffers (section 3.5).
+**Identity.** A perspective that a folder owns is named by the folder's key. The name is the identity, so no persp parameter is needed. Its name is also saved inside the layout file, so the identity survives a restart. A perspective whose name is not a folder (for example a bare `keypay-dev` made before this package) is matched by the folder that most of its file buffers belong to (section 3.5). The `none` perspective never belongs to a folder.
 
-- `(w-workspace-session-find KEY)` returns the live perspective for a folder: the one whose root parameter, or derived root, matches the key.
+**Live lookup.** `w-workspace-session-live-folders` returns `(KEY . NAME)` for each live perspective that belongs to a folder. `w-workspace-session-find` returns the name for one folder.
 
-**Switching.** `w-workspace-session-activate KEY` runs when the user picks a project:
+**Switching.** `w-workspace-session-activate KEY`:
 
-1. If `find` returns a perspective, switch to it (FR-6). Stop.
-2. Otherwise, if the layout file exists, read it, filter it (section 5.3), and load it with `persp-load-from-file-by-names`. Set the root parameter. Then switch (FR-7). Show the skipped-file count if any were skipped (FR-13).
-3. Otherwise, create an empty perspective, set the root parameter, and run `projectile-find-file` in the folder (FR-8).
+1. If a live perspective for the folder is already current, do nothing. A switch would run the save hook on that perspective, which can rename it, and the old name would then be gone. This was a bug found by the tests.
+2. If a live perspective exists, switch to it (FR-6).
+3. Otherwise, if a layout file keeps at least one file of the folder, restore it into a perspective named `KEY`, then switch (FR-7). See section 5.3. A layout file that keeps nothing is not loaded.
+4. Otherwise, create an empty perspective named `KEY` and switch to it.
+5. Then `w-workspace-session--present KEY` runs. It replaces each window that shows a file or dired buffer from another folder with the perspective's own buffer for `KEY`, or `*scratch*` if it has none (FR-26). Foreign buffers are hidden, not killed or removed from the perspective. If the perspective still holds no file or dired buffer of `KEY`, `projectile-find-file` runs in the folder (FR-8).
 
-**Save filter.** The package adds one function at the front of `persp-save-buffer-functions`. It returns `'skip` for any buffer that is not a file buffer inside the project folder and not a dired buffer inside it. Otherwise it returns `nil`, which lets persp-mode's own functions handle the buffer as before. The filter reads the folder from a dynamic variable, `w-workspace-session--current-root`, bound while a layout is being saved. It never returns a `def-buffer` form, so persp-mode's logic is not replaced.
+`w-workspace-switch-live` (the `SPC l` list) uses step 5 for the perspective it makes current, so both entry points follow the same rule.
 
-**Window restore fallback (FR-14, D7).** A window whose buffer was skipped is given the fallback buffer from D7 after the layout is loaded.
+**Save.** `w-workspace-session-save NAME`:
+
+- `persp-save-state` runs first. It captures the live window layout into the perspective. Without it, the saved window configuration is empty (spike S8).
+- A perspective whose name is not the folder key is renamed to the key when that name is free (adoption). If the key is already taken by another perspective, this one is a duplicate and is not saved. Merge handles it.
+- The file is written by `w-workspace-store-write`, with `persp-save-to-file-by-names`.
+
+**Save filter.** `w-workspace-session--save-filter` is added at the front of `persp-save-buffer-functions`. It acts only while `w-workspace--save-root` is bound, which is only during the package's own saves. During a save it returns `'skip` for any buffer that is not a file inside the folder and not a dired buffer inside it (FR-11, FR-12, D1, D2). Otherwise it returns `nil`, so persp-mode's own functions handle the buffer. persp-mode's own save commands are not affected.
+
+**Hooks.** The before-switch hook saves the perspective being left (FR-10, see S1). The exit hook and the timer call `w-workspace-save-all`.
 
 ### 3.4 `w-workspace-merge.el` (duplicates)
 
 Covers FR-17 to FR-21.
 
-- `(w-workspace-merge-groups)` gets every perspective's folder (root parameter, or derived root). It groups them with `w-workspace-same-folder-p` and returns only the groups with two or more members.
-- For each group, the plan is:
-  - kept: the perspective with the most file buffers (D6);
-  - removed: all others;
-  - moves: the removed perspectives' buffers that the kept one does not already have;
-  - dropped: the removed perspectives' window layouts.
-- `w-workspace-merge-duplicates` shows the plans, asks once per group, and runs only on yes. Execution:
-  1. `persp-add-buffer` for each move.
-  2. Set the root parameter on the kept perspective.
-  3. `persp-kill` each removed perspective with `DONT-KILL-BUFFERS` set to `t`. No buffer is closed (FR-19).
-  4. Save the kept perspective's layout.
-- FR-20: `w-workspace-session` shows a one-line message when `merge-groups` is not empty. The check runs when the `SPC l` list is shown. It reads live perspectives only, so it does not load any layout file, and it never merges.
+- `(w-workspace-merge-groups)` groups the live perspectives by folder and returns the groups with two or more names.
+- `(w-workspace-merge-plan NAMES)` returns a plist. `:kept` is the perspective with the most live file buffers (D6). On a tie, the first one wins. `:removed` is the others. `:moves` counts the buffers that will move.
+- `(w-workspace-merge-duplicates)` asks `y-or-n-p` once per group. The question names the perspectives, how many buffers move, and which window layout is dropped (FR-18). On yes, `w-workspace-merge--apply` runs:
+  1. move each buffer of a removed perspective that the kept one does not have, with `persp-add-buffer`;
+  2. if the current perspective is being removed, switch to the kept one first. persp-mode leaves no current perspective after killing the current one (spike S4);
+  3. kill each removed perspective with `persp-kill` and `DONT-KILL-BUFFERS` set to `t`. No buffer is closed (FR-19);
+  4. save the kept perspective (which also adopts the folder name).
+- `w-workspace-live-items` (in `w-workspace.el`) shows a message that suggests the merge command when duplicates exist (FR-20). It never merges.
 
-### 3.5 Deriving a folder for a legacy perspective
+### 3.5 Folder of a perspective without a folder name
 
-Used by `find`, merge and FR-21:
+Used by identity, merge and FR-21:
 
-1. Collect the file buffers of the perspective.
-2. For each, take `projectile-project-root` of its directory. Resolve with `w-workspace-key`.
-3. Pick the folder that most buffers fall under. On a tie, pick the shortest path.
-4. If there are no file buffers, return `nil`. The perspective is then left alone.
+1. Collect the live file buffers of the perspective, and the project root of each one (`projectile-project-root`, resolved with `w-workspace-key`).
+2. Count the buffers per root.
+3. The folder is the root that holds **more than half** of the file buffers. With no such root, the perspective has no folder and is left alone. The majority rule keeps a mixed perspective from being taken for a project.
 
 ### 3.6 `w-workspace.el` (entry point)
 
-- `w-workspace-switch`: picks a label with `completing-read`, maps the label back to its key through the alist from `w-workspace-labels`, then runs `w-workspace-session-activate`. The label-to-key map must be built from the same list that is displayed, so every label maps to one key.
-- `w-workspace-live-items`: returns `(label . key)` for live perspectives, deduplicated. The hydra uses this.
-- `w-workspace-merge-duplicates`: entry point for `w-workspace-merge.el`.
-- `w-workspace-save-all`: saves every perspective that has a folder. Used by the timer and by `kill-emacs-hook`.
+- `w-workspace-switch` (`SPC p p`): `completing-read` over the labels from `w-workspace-labels`. The chosen label is mapped back to its key with `rassoc`, then `w-workspace-session-activate` runs.
+- `w-workspace-live-items`: one `(LABEL . PERSP-NAME)` per folder with a live perspective. Used by the `SPC l` hydra.
+- `w-workspace-save-all`: saves every perspective that has a folder.
+- `w-workspace-mode` (global minor mode): on, it runs `persp-mode`, sets `persp-auto-save-opt` to 0 (D3, the old value is kept), adds the before-switch hook, the save filter and the exit hook, and starts the timer (D4, `w-workspace-save-interval`). Off, it removes all of these and restores the old `persp-auto-save-opt`.
 
 ## 4. Hooks and timers
 
 | When | Hook or API | Action | Requirement |
 |---|---|---|---|
-| Leaving a perspective | `persp-before-switch-functions` | Save the current perspective, before the switch | FR-10 |
+| Leaving a perspective | `persp-before-switch-functions` | Save the perspective being left (it is still current, S1) | FR-10 |
 | Emacs exit | `kill-emacs-hook` | `w-workspace-save-all` | FR-10 |
-| Every N minutes | `run-with-timer` (N from D4) | `w-workspace-save-all` | FR-10 |
-| Any save | `persp-save-buffer-functions` (prepended) | Return `'skip` for buffers outside the layout | FR-11, FR-12 |
+| Every N seconds (default 600) | `run-with-timer` | `w-workspace-save-all` | FR-10, D4 |
+| Any save made by this package | `persp-save-buffer-functions` (first) | `'skip` for buffers outside the layout | FR-11, FR-12 |
 | Choosing a project | `w-workspace-switch` | Activate by folder key | FR-6 to FR-8 |
-
-Apart from leaving a perspective, the timer and the exit save are the only writes that happen without the user taking an action.
 
 ## 5. Data and persistence
 
 ### 5.1 Perspective name
 
-Perspectives created by this package are named by the folder key (the full real path). The name is only used as a lookup key internally. The UI shows the label from section 3.1, so the existing bare-name perspectives (like `keypay-dev`) keep working until they are merged or adopted.
+A perspective that a folder owns is named by the folder key (the full real path). Bare names such as `keypay-dev` keep working until a save adopts them and renames them to the key.
+
+Consequence: if the bare-named perspective is still open and a second perspective is later created with the key name, leaving the bare-named one does not rename it (the name is taken). Both survive as duplicates, and the merge command resolves them. The tests use this order.
 
 ### 5.2 Layout file
 
@@ -157,73 +158,136 @@ Perspectives created by this package are named by the folder key (the full real 
 <persp-save-dir>/projects/keypay-dev-1a2b3c4d5e.eld
 ```
 
-Contents: the persp-mode savelist for one perspective. The perspective's name inside the file is the folder key (section 5.1). The file name is derived from the folder (section 3.2), so no index file is needed.
+Contents: the persp-mode savelist for one perspective. Its name inside the file is the folder key. The file name comes from the folder (section 3.2), so no index is needed.
 
-### 5.3 Filtering a savelist on restore
+### 5.3 Restore: filtering the savelist
 
-Restore does not rely only on the save filter. Files written before this package existed can contain shell and magit placeholders. So on restore the savelist is filtered before it is loaded:
+Restore does not rely on the save filter alone, because files written by older code or by hand may hold placeholders. `w-workspace--restore` does this before loading:
 
-1. Read the savelist with `persp-savelist-from-savefile`.
-2. Walk the tree. Keep a `def-buffer` entry only if it is a file inside the folder, or a dired buffer inside the folder.
-3. Drop the rest. Count the file entries whose file no longer exists, and report the count (FR-13).
-4. Load the filtered savelist with `persp-load-from-file-by-names`.
+1. Read the savelist (section 3.2).
+2. Keep a `def-buffer` only if it is a file that exists inside the folder, or a dired buffer inside the folder. Count the file buffers whose file no longer exists.
+3. Rewrite each window configuration (`def-wconf`). Any `(buffer NAME ...)` leaf whose buffer was not kept is changed to show the fallback buffer: the first kept file buffer, else the first kept buffer, else `*scratch*` (D7). Entries for dropped buffers are removed from each window's `prev-buffers`.
+4. Load the filtered savelist with `persp-load-from-file-by-names`, passing `nil` as the file name and the savelist directly.
+5. Show a message with the missing-file count when it is not zero (FR-13).
 
-Reason: `persp-buffer-from-savelist` creates an empty buffer for any entry without a file, and for any file that is missing. Filtering first prevents that (FR-13).
+Step 3 is needed because window restore reopens a dropped file from disk, or creates an empty buffer for a missing one (spikes S3 and S7). Rewriting the window configuration is what keeps restore deterministic.
+
+A `(buffer NAME ...)` leaf whose name starts with `*code-reader` gets `*scratch*`, not the fallback file. A source file there would show the same file twice. Section 5.4 reopens the pane when it can, and the window keeps `*scratch*` when it cannot.
+
+### 5.4 code-reader panes (`w-workspace-panes.el`)
+
+A code-reader explanation and its diagram are not files, so the layout file does not hold them. They are kept in a second file beside the layout: `<persp-save-dir>/projects/<basename>-<hash>-panes.eld`, a list of plists `(:file FILE :diagram BOOL)`.
+
+**Record (save).** After `persp-save-state`, the perspective's window state (`persp-window-conf`) is read for `(buffer NAME ...)` leaves. A name that is a code-reader explanation buffer, whose file is inside the folder, becomes one pane. `:diagram` is true when the diagram buffer `*code-reader diagram: <basename>*` is in the same window state. Only the first pane is kept, because code-reader shows one explanation at a time. The file is written with `w-workspace-store-write`, together with the layout file.
+
+**Reopen (restore).** After the layout is loaded and switched to, `w-workspace-panes-reopen` runs:
+
+1. Read the first pane. Stop if the file is not open.
+2. Stop unless `code-reader-cache-find` finds a saved explanation for the file. Nothing is generated. This is the rule that keeps Claude out of restore.
+3. Call `code-reader-open` in the file's buffer. This builds code-reader's two panes. It reads the saved explanation, and sends one `sync_changed` request to the local engine. The engine's handler for that request calls no model and does not read the source (`engine/orchestrator.py`, `_run_sync_changed`).
+4. If the pane had a diagram, call `code-reader-show-diagram`. That replaces the explanation in its window. Then, once the picture is drawn, call `code-reader-diagram-toggle-split` (code-reader's `m` key) to put the explanation back above it. The wait is a timer that polls every 0.2 s for up to 60 s, so Emacs is never blocked.
+
+Stopping at step 2 leaves the window on `*scratch*`, as section 5.3 provides (option 2 in the decision).
+
+Limits, to check in the GUI test:
+- `code-reader-open` builds code-reader's own layout, so other windows of the same layout may be replaced. Shells and magit buffers are not restored in any case (section 4).
+- The diagram reopened is the explanation's first diagram, as `code-reader-show-diagram` picks it. A different picked diagram is not restored.
+- The position and scroll of the explanation are not restored.
+- A diagram shown without its explanation is not recorded, because the explanation is the anchor.
+- Layouts saved before this change have no `-panes.eld` file. Their code-reader windows fall back to `*scratch*`. Open the pane again and save once to record it.
 
 ## 6. Failure modes
 
 | Failure | Behaviour |
 |---|---|
-| Layout file is corrupt | Rename to `.bad`, warn, open the project empty (FR-16) |
-| Layout file names a deleted file | Skip it, count it, report the count (FR-13) |
-| Project folder was deleted | Hidden from the list (FR-5). If called directly, show a message and do nothing |
-| Emacs crashes mid-session | The layout is as of the last save. The timer (D4) limits the loss |
-| Crash while writing a layout | Temp file plus rename: the old file survives (FR-15) |
+| Layout file is unreadable | Renamed to `.bad`, message shown, project opens empty (FR-16) |
+| Layout file names a file that has since been deleted | Left out, counted, and the count is reported (FR-13) |
+| Window configuration names a left-out buffer | Redirected to the fallback buffer (section 5.3, D7). A code-reader pane gets `*scratch*` instead (section 5.4) |
+| code-reader pane has no saved explanation, or code-reader is not loaded | Not reopened. Its window keeps `*scratch*`. Nothing is generated (section 5.4, FR-27) |
+| Pane file is unreadable | Ignored. The layout still loads, with no pane reopened (section 5.4) |
+| A window of a loaded layout shows another folder's file | Replaced with the project's own buffer, or `*scratch*`. The foreign buffer is hidden, not killed (FR-26) |
+| A layout holds no file of its folder when loaded | `projectile-find-file` runs in the folder, as for a new project (FR-8) |
+| Project folder was deleted | Hidden from the lists (FR-5). Calling `w-workspace-session-activate` on it directly is not guarded yet |
+| Emacs crashes mid-session | Layout is as of the last save. The timer (D4) limits the loss |
+| Crash while writing a layout | Temporary file plus rename: the old file survives (FR-15) |
 | Two Emacs instances on one machine | Last save wins. Not handled in v1 |
-| Two folders differing only by case, on a case-sensitive macOS volume | Treated as one folder. Rare; accepted trade-off for NFR-5 |
-| Perspective with no file buffers and no root parameter | Left alone (FR-21) |
+| Two files with the same name in one layout | persp-mode renames the second on restore. Not specially handled in v1 |
+| Two folders differing only by case, on a case-sensitive macOS volume | Treated as one folder. Rare, accepted (NFR-5) |
+| Perspective with no folder | Not saved (section 3.5) |
+| Duplicate perspectives | Listed once per folder. The merge command resolves them (FR-17 to FR-20) |
 
 ## 7. Testing
 
-**Unit tests (ERT, no UI, `tests/elisp/w-workspace-test.el`)**
+`tests/elisp/w-workspace-test.el`, 30 ERT tests. Run from `packages/w_workspace`:
 
-- Folder identity: trailing slash, symlink (create a temp dir and a link to it), case rule per platform.
-- Labels: the three examples in the requirements, a list with no collisions, a collision that runs out of components.
-- Duplicate grouping: a legacy perspective and a path-named perspective for one folder are one group.
-- Save filter: file inside, file outside, dired inside, shell, magit, `*` buffer.
-- Layout file name: same folder gives the same name; odd characters are replaced.
-- Savelist filter: placeholders removed, missing files counted.
+```
+emacs -Q --batch -L <persp-mode.el> -L <projectile> -L . -L tests/elisp \
+  -l tests/elisp/w-workspace-test.el -f ert-run-tests-batch-and-exit
+```
 
-**Integration tests (ERT with persp-mode loaded in batch)**
+Each test builds its own temporary folders and layout directory. It rebinds `persp-save-dir` and `projectile-known-projects`, so the real caches are not touched.
 
-- Create perspectives, save, kill them, load them again: the same file buffers and window count come back.
-- Corrupt file: warning, `.bad` file, empty project.
-- Merge: nothing moves when the answer is no. When the answer is yes, the kept perspective has the moved buffers and no buffer is killed.
+- **Identity and labels:** trailing slash, symlink, same name in two places stays separate, unique name keeps the plain label, labels grow until unique.
+- **Candidates:** one item per folder, folders that no longer exist are dropped.
+- **Layout file:** same name for the same folder, unsafe characters replaced.
+- **Save filter:** file inside, file outside, `*fake-shell*`, dired inside, and no effect outside a save.
+- **Folder of a perspective:** a perspective outside any project is not saved, and a mixed perspective has no folder.
+- **Round trip:** save on leaving, kill, activate again. Buffers and windows come back. The outside file and the shell do not.
+- **Missing file:** skipped with a message. No empty placeholder.
+- **Corrupt file:** renamed to `.bad`, project opens empty.
+- **Live switch:** no prompt when the layout holds a file of its folder, and no rename when the target is already current.
+- **Foreign file:** a layout with only another folder's file asks for a file of its own. A window showing another folder's file is replaced, in both `SPC p p` and the `SPC l` list. The foreign buffer is still alive afterwards. A mixed layout keeps its own files and drops the foreign window.
+- **Empty restore:** a saved layout whose files are all gone asks for a file, as a new project does.
+- **code-reader pane recorded:** an explanation on screen is saved as a pane for its file. The stubs stand in for code-reader, so no engine runs.
+- **code-reader pane reopened:** with a saved explanation, `code-reader-open` runs once, and the diagram is drawn only when it was in the layout. Nothing else is called.
+- **No saved explanation:** nothing is reopened, and the window shows `*scratch*`.
+- **Diagram split:** the split is made once the picture is drawn, and only then.
 
-**Manual**
+A check in a throwaway daemon ran the real code-reader on a real saved explanation and diagram. The layout that was on screen before the save came back, with the explanation above the diagram. The only request sent to the engine was `sync_changed`. No find-file prompt appeared. The source file was unchanged. The layout store was redirected to a scratch folder.
+- **Legacy perspective:** matched by its buffers and renamed on leaving.
+- **Live items:** one item per folder, and the duplicate message.
+- **Merge:** nothing moves on no, buffers move on yes, the kept perspective stays current.
+- **Mode:** installs and removes its hooks, sets and restores `persp-auto-save-opt`.
 
-- Acceptance checks A1 to A8 in `REQUIREMENTS.md` section 8.
+A separate check ran two Emacs processes: one saved on exit, the other restored into a fresh session with no find-file prompt. This covers the real restart case that the single-process tests simulate.
 
-## 8. Open technical checks (spike before coding)
+## 8. Spike results (persp-mode 3.0.9, Emacs 31.1)
 
-These come from reading the persp-mode 3.0.9 source, and each one needs a quick test in a clean Emacs (`emacs -Q`) before the code depends on it.
+The spike ran in a throwaway directory, not in the user config. Results are from running the code, not only from reading it.
 
-| ID | Question | Why it matters |
-|---|---|---|
-| S1 | Does `persp-before-switch-functions` run before the switch, so `get-current-persp` is still the perspective being left? | Save-on-leave (FR-10). The source suggests yes |
-| S2 | Does `persp-load-from-file-by-names` create the perspective, switch to it, or clash with an existing one? | Order of load and switch in 3.3 |
-| S3 | What does a saved window configuration hold when its buffer was skipped by the filter? | Fallback in FR-14 and D7 |
-| S4 | When the current perspective is killed with `persp-kill`, which one becomes current? | Merge step 3 |
-| S5 | Does a `'skip` from `persp-save-buffer-functions` also drop the buffer from the saved window configuration? | Affects S3 |
-| S6 | Which list does today's `SPC p p` use for its candidates? | `w-workspace-candidates` must match what the user sees now |
+| ID | Question | Result | Effect on the design |
+|---|---|---|---|
+| S1 | Is the perspective being left still current when `persp-before-switch-functions` runs? | Yes. Target `S1-B` while current is `S1-A` | Save-on-leave works as designed |
+| S2 | What does `persp-load-from-file-by-names` do? | Creates the perspective, does not switch, and reloading the same name does not add a second one. A `nil` hash table argument is an error | Load first, then switch. Pass `*persp-hash*` explicitly |
+| S3 | What happens to a window whose file buffer was left out? | Window restore reopened the file from disk | Window configurations are rewritten before loading (5.3) |
+| S4 | After killing the current perspective, which is current? | None (nil) | Merge switches to the kept perspective first |
+| S5 | Does a save-time skip remove the buffer from the saved window configuration? | No. The window state still names the skipped buffer | Rewrite on restore, not only on save |
+| S6 | Which list does `SPC p p` use? | `projectile-relevant-known-projects` | Candidates use the same list |
+| S7 | What does a missing file in the layout restore as? | An empty buffer with the same name, plus a warning | Missing files are filtered on restore and counted |
+| S8 | Is the window layout captured without `persp-save-state`? | No. The saved `def-wconf` is `nil` | Save calls `persp-save-state` first |
+| S9 | Does `persp-kill` leave buffers alive? | Yes, unless killed explicitly | Tests kill buffers explicitly before restore |
+| S10 | Why does `persp-mode` fail in batch Emacs? | It needs `bytecomp` loaded first, and an explicit `persp-switch` to get a current perspective | Environment only. The package and tests load `bytecomp` first. Doom already does this |
 
-## 9. Integration with `config.org` (later step, not part of this design)
+Findings found while implementing, beyond the spike:
 
-Listed here so the boundary is clear. Nothing in this list is done yet.
+- Saving adopts a bare name to the folder key when the key is free. So a duplicate has to be created in a specific order (5.1).
+- Stubbing `message` in a test makes Emacs native-compile a trampoline. This fails here, so the tests read `*Messages*` instead.
 
-1. Load the package from `packages/w_workspace/`, the same way hydra is loaded (`config.org` around line 625).
-2. Bind `SPC p p` to `w-workspace-switch`.
-3. Set `persp-auto-save-opt` to `0` (D3). Keep `persp-auto-resume-time` at `-1`.
-4. Make the `SPC l` hydra build its list from `w-workspace-live-items`. Keys `n` and `p` stay. The number keys switch by key, not by list position.
-5. Remove the unused `w/ivy-persp-switch-project` helper (`config.org` around line 716). It is defined but not bound, and ivy is disabled.
-6. The hydra file stays where it is.
+## 9. Integration with `config.org` (done, untested in the GUI)
+
+The "Workspace (PERSP MODE) config" section of `config.org` does this:
+
+1. Loads the package with `use-package w-workspace`, `:load-path` set from `w-dotfiles-folder-path`, the same way fzf is loaded, and enables `(w-workspace-mode 1)`. The mode sets `persp-auto-save-opt` to 0 (D3). `persp-auto-resume-time` stays at `-1`.
+2. `SPC p p` is bound to `w-workspace-switch`, in the "Layouts" section next to `SPC l`.
+3. The `SPC l` hydra title and the number keys use `w-workspace-live-items`. The number keys switch by the item's key, through `w-workspace-switch-live`, not by list position. `n` and `p` are unchanged.
+4. `l` picks a layout by its label. `d` saves and closes one layout picked by label; the layout file stays on disk. It refuses to close the only open layout, because that would leave no current perspective. `s` saves every layout. `r` is unchanged.
+5. The unused `w/ivy-persp-switch-project` helper is removed, along with the single-file save and load helpers (`w/persp-save-state-to-file`, `w/persp-load-state-from-file`) and the `L` key. Layouts are now saved per folder and restored by `SPC p p`.
+
+Doom sets `persp-save-dir` in its own persp-mode config, which runs after the `:init` block. So the layout files go under Doom's workspaces data folder, in `projects/`. `(w-workspace-store-directory)` shows the exact path.
+
+Changes made while wiring, found by the wired-config check:
+
+- `w-workspace--enable` undoes the previous enable first, so enabling again (for example on `SPC h r r`) keeps one timer and the original autosave setting.
+- A perspective with no live file or dired buffer in its folder is not written. The previous layout file is kept, with no message. persp-mode writes nothing for an empty savelist, and an empty one was not worth replacing the last useful layout.
+- `w-workspace-store-write` renames the temporary file only if the writer created it.
+
