@@ -1833,6 +1833,8 @@ See `code-reader-diff.el'."
          (buffer (or (and file (find-buffer-visiting file))
                      (user-error "Code Reader: open the file to mark its changes")))
          (shown (code-reader-diff-toggle buffer)))
+    ;; The explanation's section headings follow the marks: coloured when shown, plain when not.
+    (code-reader-ui-mark-changed-sections (code-reader-session-view-of buffer))
     (when (and shown (not (get-buffer-window buffer)))
       (set-window-buffer (code-reader-diagram--jump-window nil window buffer) buffer))
     shown))

@@ -6086,6 +6086,90 @@ under their names, as they are when the list is worked out.  The paths stay fold
               (kill-buffer buffer))))
       (delete-directory dir t))))
 
+(ert-deftest code-reader-test-diff-section-kind-follows-the-lines-of-a-section ()
+  "A section is added when one of its lines was added, and removed when lines were only removed in it.
+A removal belongs to the section whose first line is the line below it."
+  (should (eq (code-reader-diff-section-kind 1 5 '((3) . nil)) 'added))
+  (should (eq (code-reader-diff-section-kind 1 5 '(nil . ((2 . ("x"))))) 'removed))
+  (should-not (code-reader-diff-section-kind 1 5 '(nil . ((7 . ("x"))))))
+  (should (eq (code-reader-diff-section-kind 1 5 '((9) . ((2 . ("x"))))) 'removed))
+  (should (eq (code-reader-diff-section-kind 1 5 '((3) . ((3 . ("x"))))) 'added))
+  (should-not (code-reader-diff-section-kind 1 5 '(nil . ((6 . ("x"))))))
+  (should (eq (code-reader-diff-section-kind 6 8 '(nil . ((6 . ("x"))))) 'removed)))
+
+(ert-deftest code-reader-test-changed-sections-are-coloured-while-the-marks-are-shown ()
+  "Section headings with an added line are green while the source shows its diff marks.
+Hiding the marks plain-colours them again, and a second colouring does not stack."
+  (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
+         (code-reader-diff-base nil))
+    (unwind-protect
+        (let ((file (expand-file-name "a.txt" dir)))
+          (code-reader-test--git dir "init" "-q" "-b" "main")
+          (code-reader-test--commit-file dir "a.txt" "one\ntwo\nthree\n")
+          (code-reader-test--git dir "checkout" "-q" "-b" "feature")
+          (with-temp-file file (insert "one\nTWO\nthree\nfour\n"))
+          (let* ((source (find-file-noselect file))
+                 (explanation (generate-new-buffer " *cr-explanation*"))
+                 (view (code-reader-view--create :source-buffer source
+                                                 :explanation-buffer explanation))
+                 (marked (lambda ()
+                           (with-current-buffer explanation
+                             (sort (mapcar (lambda (overlay)
+                                             (cons (line-number-at-pos (overlay-start overlay))
+                                                   (overlay-get overlay 'face)))
+                                           (cl-remove-if-not
+                                            (lambda (overlay)
+                                              (overlay-get overlay 'code-reader-diff-section))
+                                            (overlays-in (point-min) (point-max))))
+                                   (lambda (a b) (< (car a) (car b))))))))
+            (unwind-protect
+                (progn
+                  ;; Changed lines 2 and 4 fall in the first two sections, not the third.
+                  (with-current-buffer explanation
+                    (insert "* Lines 1–2 · first\nbody\n* Lines 3–4 · second\nbody\n* Lines 5–6 · third\nbody\n"))
+                  (should (code-reader-diff-toggle source))
+                  (code-reader-ui-mark-changed-sections view)
+                  (should (equal (funcall marked)
+                                 '((1 . code-reader-diff-section-added)
+                                   (3 . code-reader-diff-section-added))))
+                  (code-reader-ui-mark-changed-sections view)
+                  (should (= (length (funcall marked)) 2))
+                  (should-not (code-reader-diff-toggle source))
+                  (code-reader-ui-mark-changed-sections view)
+                  (should-not (funcall marked)))
+              (kill-buffer source)
+              (kill-buffer explanation))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-redraw-colours-the-changed-sections-again ()
+  "A redraw of the explanation colours its changed section again while the source shows its marks."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (let ((explanation (code-reader-view-explanation-buffer view)))
+      (with-current-buffer source
+        (setq-local code-reader-diff--shown t
+                    code-reader-diff--changes '((15) . nil)))
+      (code-reader-ui-render view t)
+      (let ((marked (with-current-buffer explanation
+                      (mapcar (lambda (overlay)
+                                (cons (buffer-substring-no-properties
+                                       (overlay-start overlay) (overlay-end overlay))
+                                      (overlay-get overlay 'face)))
+                              (cl-remove-if-not (lambda (overlay)
+                                                  (overlay-get overlay 'code-reader-diff-section))
+                                                (overlays-in (point-min) (point-max)))))))
+        ;; Only Setup (lines 11 to 30) holds the added line 15.
+        (should (= (length marked) 1))
+        (should (string-match-p "Lines 11–30" (car (car marked))))
+        (should (eq (cdr (car marked)) 'code-reader-diff-section-added)))
+      (with-current-buffer source
+        (setq-local code-reader-diff--shown nil
+                    code-reader-diff--changes nil))
+      (code-reader-ui-render view t)
+      (should-not (with-current-buffer explanation
+                    (cl-remove-if-not (lambda (overlay)
+                                        (overlay-get overlay 'code-reader-diff-section))
+                                      (overlays-in (point-min) (point-max))))))))
+
 (ert-deftest code-reader-test-diff-marks-nothing-for-an-unchanged-file ()
   "A file with no change against main gets no marks, and no error."
   (let* ((dir (file-name-as-directory (make-temp-file "cr-diff-" t)))
