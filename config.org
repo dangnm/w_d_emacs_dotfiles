@@ -86,14 +86,20 @@ ln -sf ~/w_d_emacs_dotfiles/config.org ~/.config/doom/config.org
             (unless selective-display
               (1+ (current-column))))))
      ;; from https://gist.github.com/3402786
+     ;; The layout saved by `w/toggle-maximize-buffer', one (FRAME . CONFIGURATION) per
+     ;; frame.  It is not kept in a register: `SPC r' registers can be overwritten, and
+     ;; restoring a bad one failed with "Register doesn't contain a buffer position".
+     (defvar w/toggle-maximize-saved nil)
      (defun w/toggle-maximize-buffer ()
-       "Maximize buffer"
+       "Maximize the selected window, or restore the layout saved before that."
        (interactive)
-       (if (and (= 1 (length (window-list)))
-                (assoc ?_ register-alist))
-           (jump-to-register ?_)
-         (progn
-           (window-configuration-to-register ?_)
+       (let ((saved (assq (selected-frame) w/toggle-maximize-saved)))
+         (if saved
+             (progn
+               (setq w/toggle-maximize-saved (delq saved w/toggle-maximize-saved))
+               (set-window-configuration (cdr saved)))
+           (push (cons (selected-frame) (current-window-configuration))
+                 w/toggle-maximize-saved)
            (delete-other-windows))))
 
    #+END_SRC
