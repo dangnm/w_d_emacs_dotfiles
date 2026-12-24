@@ -1063,5 +1063,17 @@ has that time."
                 (with-selected-window window (recenter))
                 (code-reader-session-note-explanation view window)))))))))
 
+(defun code-reader-ui-open-file (path)
+  "Return the buffer for the file PATH, in its own major mode.
+Emacs chooses a major mode only when it creates a buffer, so a file that is
+already open keeps the mode it got then, even when a tree-sitter mode now fits
+it.  A buffer left in `fundamental-mode' is switched with `normal-mode', which
+keeps its text.  A buffer in any other mode is left alone."
+  (let ((buffer (find-file-noselect path)))
+    (with-current-buffer buffer
+      (when (eq major-mode 'fundamental-mode)
+        (normal-mode)))
+    buffer))
+
 (provide 'code-reader-ui)
 ;;; code-reader-ui.el ends here

@@ -452,7 +452,7 @@ again."
       (user-error "Code Reader: %s is not in the working tree" file))
     (unless (window-live-p window)
       (user-error "Code Reader: there is no source pane to show %s in" file))
-    (set-window-buffer window (find-file-noselect path))
+    (set-window-buffer window (code-reader-ui-open-file path))
     (set-window-point window (point-min))
     (set-window-start window (point-min) t)
     (message "Code Reader: showing %s" file)))
