@@ -886,11 +886,20 @@ Otherwise move to the end of the buffer."
 ;; Add asdf shims to exec-path so Emacs can find tsserver
 (add-to-list 'exec-path (expand-file-name "~/.asdf/shims"))
 (setenv "PATH" (concat (expand-file-name "~/.asdf/shims") ":" (getenv "PATH")))
-;; typescript-mode is installed by Doom's javascript module, so only map .ts to it
-;; when that module is enabled in $DOOMDIR/init.el (otherwise auto-mode-alist
-;; points at a missing mode and opening a .ts file errors). .tsx is left to
-;; Doom's own tree-sitter entries: Doom 2.2.4 has no rjsx-mode.
-(when (modulep! :lang javascript)
+;; Doom adds its grammar directory to `treesit-extra-load-path' only when `treesit'
+;; loads, so a .tsx file opened before that finds no grammar, prompts to install it,
+;; and stays in fundamental-mode if the prompt is dismissed. Add the directory now.
+;; Doom removes auto-mode-alist entries that point at ts-modes (tree-sitter module,
+;; autoload/tree-sitter.el), so .tsx and .ts are left to Emacs's tsx-ts-mode-maybe
+;; and typescript-ts-mode entries.
+(add-to-list 'treesit-extra-load-path (expand-file-name "tree-sitter" doom-data-dir))
+;; Without +tree-sitter, Doom's javascript module installs typescript-mode, so map .ts
+;; to it. With +tree-sitter (the tree-sitter tool and javascript +tree-sitter in
+;; $DOOMDIR/init.el), typescript-mode is not installed and Doom maps .ts and .tsx to
+;; tree-sitter modes instead. Mapping .ts to a missing mode would make opening a .ts
+;; file error. Doom 2.2.4 has no rjsx-mode.
+(when (and (modulep! :lang javascript)
+           (not (modulep! :lang javascript +tree-sitter)))
   (add-to-list 'auto-mode-alist '("\\.ts\\'" . typescript-mode)))
 #+END_SRC
 ** Go config
