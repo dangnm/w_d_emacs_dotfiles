@@ -2131,6 +2131,73 @@ the cursor is in it, and reopening does not make a panel."
       (code-reader-session-dispose view)
       (kill-buffer source))))
 
+;;; ESC ESC ESC keeps the layout
+
+(ert-deftest code-reader-test-escape-is-remapped-in-each-pane ()
+  "The explanation, question box and picture keymaps remap `keyboard-escape-quit'."
+  (dolist (map (list code-reader-explanation-mode-map code-reader-chat-mode-map
+                     code-reader-diagram-mode-map))
+    (should (eq (lookup-key map [remap keyboard-escape-quit])
+                #'code-reader-ui-keep-layout-on-escape))))
+
+(ert-deftest code-reader-test-escape-keeps-the-layout-in-the-explanation-pane ()
+  "ESC ESC ESC in the explanation pane keeps the source and explanation windows."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (select-window exp-win)
+    (execute-kbd-macro "\e\e\e")
+    (should (= (length (window-list)) 2))
+    (should (window-live-p src-win))
+    (should (eq (selected-window) exp-win))))
+
+(ert-deftest code-reader-test-escape-keeps-the-layout-in-the-question-box ()
+  "ESC ESC ESC in the question box keeps the explanation and the box in their windows."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (let ((box (generate-new-buffer "*code-reader-chat: sample*")))
+      (unwind-protect
+          (progn
+            (with-current-buffer box (code-reader-chat-mode))
+            (let ((box-window (split-window exp-win nil 'below)))
+              (set-window-buffer box-window box)
+              (select-window box-window)
+              (execute-kbd-macro "\e\e\e")
+              (should (= (length (window-list)) 3))
+              (should (eq (window-buffer box-window) box))))
+        (kill-buffer box)))))
+
+(ert-deftest code-reader-test-escape-keeps-the-layout-in-the-diagram ()
+  "ESC ESC ESC in the picture keeps the explanation above it and the picture below."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number))))
+          (let* ((picture (code-reader-test--diagram-split-window view explanation))
+                 (top (code-reader-ui-explanation-window view)))
+            (select-window picture)
+            (execute-kbd-macro "\e\e\e")
+            (should (= (length (window-list)) 2))
+            (should (eq (window-buffer top) explanation))
+            (should (eq (selected-window) picture))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-escape-clears-the-region-and-keeps-the-layout ()
+  "ESC ESC ESC still clears an active region, and the windows stay as they are."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (let ((transient-mark-mode t))
+      (select-window exp-win)
+      (push-mark (point-min) t t)
+      (should (region-active-p))
+      (code-reader-ui-keep-layout-on-escape)
+      (should-not (region-active-p))
+      (should (= (length (window-list)) 2)))))
+
 ;;; Pane synchronisation (window level, no timers)
 
 (ert-deftest code-reader-test-sync-source-to-explanation ()
@@ -3327,6 +3394,29 @@ The saved file keeps its text."
             (should (eq (window-buffer window) explanation))
             (should (= (window-point window) point))
             (should (= (window-start window) start))))
+      (when (buffer-live-p (code-reader-diagram--buffer view))
+        (kill-buffer (code-reader-diagram--buffer view)))
+      (kill-buffer explanation)
+      (delete-other-windows))))
+
+(ert-deftest code-reader-test-picture-q-goes-back-like-comma-q ()
+  "q in a picture closes its pane and shows the explanation, as , q does.
+Plain q is quit-window in special mode, which would show another buffer in the picture's window."
+  (let* ((explanation (generate-new-buffer " *cr-explanation*"))
+         (view (code-reader-view--create :file "/nonexistent/sample.el" :explanation-buffer explanation))
+         (code-reader-session--views (list view)))
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer explanation
+            (dotimes (number 300)
+              (insert (format "explanation line %03d\n" number))))
+          (let ((picture (code-reader-test--diagram-split-window view explanation)))
+            (should (eq (window-buffer picture) (code-reader-diagram--buffer view)))
+            (select-window picture)
+            (execute-kbd-macro "q")
+            (should (= (length (window-list)) 1))
+            (should (eq (window-buffer (selected-window)) explanation))))
       (when (buffer-live-p (code-reader-diagram--buffer view))
         (kill-buffer (code-reader-diagram--buffer view)))
       (kill-buffer explanation)
