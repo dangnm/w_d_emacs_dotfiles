@@ -46,6 +46,8 @@ line below it; the rest of the panel stays blank.")
     (define-key map (kbd "RET") #'code-reader-chat-send)
     (define-key map (kbd "DEL") #'code-reader-chat-backspace)
     (define-key map (kbd "<backspace>") #'code-reader-chat-backspace)
+    ;; ESC ESC ESC would delete the other windows; keep the layout instead.
+    (define-key map [remap keyboard-escape-quit] #'code-reader-ui-keep-layout-on-escape)
     map)
   "Keymap for `code-reader-chat-mode'.")
 

@@ -331,6 +331,23 @@ toggles the list itself."
          (not (eobp))
          (invisible-p (point)))))
 
+(defun code-reader-ui-keep-layout-on-escape ()
+  "Do what ESC ESC ESC does, except go back to one window.
+`keyboard-escape-quit' ends by deleting the other windows, which would collapse
+the Code Reader layout to the one pane the point is in.  The rest of it is kept:
+clear the region, leave the minibuffer or a recursive edit, cancel a prefix
+argument, and run the buffer's quit function.  The bury step runs only when one
+window is shown, as it does in `keyboard-escape-quit'."
+  (interactive)
+  (cond ((eq last-command 'mode-exited) nil)
+        ((region-active-p) (deactivate-mark))
+        ((> (minibuffer-depth) 0) (abort-recursive-edit))
+        (current-prefix-arg nil)
+        ((> (recursion-depth) 0) (exit-recursive-edit))
+        (buffer-quit-function (funcall buffer-quit-function))
+        ((and (one-window-p t) (string-match "^ \\*" (buffer-name)))
+         (bury-buffer))))
+
 (defvar code-reader-explanation-leader-map
   (let ((map (make-sparse-keymap)))
     (define-key map "a" #'code-reader-chat-focus)
@@ -367,6 +384,8 @@ not bound directly, so that evil's motion keys keep them.")
     (define-key map [tab] #'code-reader-explanation-tab)
     (define-key map (kbd "<backtab>") #'org-shifttab)
     (define-key map "," #'code-reader-guide-leader)
+    ;; ESC ESC ESC would delete the other windows; keep the layout instead.
+    (define-key map [remap keyboard-escape-quit] #'code-reader-ui-keep-layout-on-escape)
     map)
   "Keymap for `code-reader-explanation-mode'.  The other keys are `code-reader-explanation-leader-map'.")
 

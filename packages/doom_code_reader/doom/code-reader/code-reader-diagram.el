@@ -2016,6 +2016,12 @@ goes to the source."
   (define-key code-reader-diagram-mode-map digit #'code-reader-diagram-type-digit))
 (define-key code-reader-diagram-mode-map (kbd "RET") #'code-reader-diagram-open-typed)
 (define-key code-reader-diagram-mode-map (kbd "DEL") #'code-reader-diagram-delete-digit)
+;; ESC ESC ESC would delete the other windows; keep the layout instead.
+(define-key code-reader-diagram-mode-map [remap keyboard-escape-quit]
+  #'code-reader-ui-keep-layout-on-escape)
+;; Plain q is quit-window (special mode), which shows another buffer in the picture's
+;; window.  It does what , q does instead: the explanation comes back.
+(define-key code-reader-diagram-mode-map [remap quit-window] #'code-reader-diagram-back)
 (declare-function code-reader-export-cache "code-reader-commands" ())
 (declare-function code-reader-import-cache "code-reader-commands" ())
 
