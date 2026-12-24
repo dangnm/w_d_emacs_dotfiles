@@ -6710,5 +6710,40 @@ and the arguments of each read-file-name call, the last one first."
           (should-not (invisible-p (match-beginning 0))))
       (kill-buffer buffer))))
 
+(ert-deftest code-reader-test-open-file-switches-a-fundamental-buffer-to-its-mode ()
+  "A file already open in fundamental-mode gets its own mode when Code Reader opens it.
+Emacs keeps the mode of a buffer that already exists, so the buffer is switched in
+place and its text is kept."
+  (let* ((dir (make-temp-file "code-reader-open-" t))
+         (file (expand-file-name "sample.el" dir))
+         (buffer nil))
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert "(defun sample () 1)\n"))
+          (setq buffer (find-file-noselect file))
+          (with-current-buffer buffer (fundamental-mode))
+          (should (eq buffer (code-reader-ui-open-file file)))
+          (with-current-buffer buffer
+            (should (eq major-mode 'emacs-lisp-mode))
+            (should (equal (buffer-string) "(defun sample () 1)\n"))))
+      (when (buffer-live-p buffer) (kill-buffer buffer))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-open-file-leaves-a-buffer-in-another-mode-alone ()
+  "A file already open in a mode other than fundamental-mode keeps that mode."
+  (let* ((dir (make-temp-file "code-reader-open-" t))
+         (file (expand-file-name "sample.el" dir))
+         (buffer nil))
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert "(defun sample () 1)\n"))
+          (setq buffer (find-file-noselect file))
+          (with-current-buffer buffer (text-mode))
+          (code-reader-ui-open-file file)
+          (with-current-buffer buffer
+            (should (eq major-mode 'text-mode))))
+      (when (buffer-live-p buffer) (kill-buffer buffer))
+      (delete-directory dir t))))
+
 (provide 'code-reader-test)
 ;;; code-reader-test.el ends here

@@ -1251,7 +1251,7 @@ next click works without a key.  The file is remembered for D (see
 `code-reader-diagram--remember-jump')."
   (let* ((path (expand-file-name file (code-reader-view-project-root view)))
          (buffer (if (file-readable-p path)
-                     (find-file-noselect path)
+                     (code-reader-ui-open-file path)
                    (user-error "Code Reader: %s is not readable" file)))
          (target (code-reader-diagram--jump-window view diagram-window buffer))
          (position (with-current-buffer buffer
