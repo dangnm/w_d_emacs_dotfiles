@@ -28,7 +28,6 @@
 
 ;;; Code:
 
-(require 'cl-lib)
 (require 'pcase)
 (require 'touch-screen)
 
@@ -114,7 +113,7 @@ frame."
 (defun w-touch-resize--around-timeout (orig arg)
   "Around `touch-screen-handle-timeout': a touch near a border holds longer.
 ARG is nil when the timer is armed at the start of a touch, and t when it
-fires."
+fires.  ORIG is called with ARG."
   (let ((touch-screen-delay
          (if (and (not arg)
                   touch-screen-current-tool
@@ -144,7 +143,7 @@ EVENT is (touchscreen-hold POSN).  Any other hold runs ORIG as before."
 
 (defun w-touch-resize--around-drag (orig event)
   "Around `touch-screen-drag'.  In resize mode, the border follows the finger.
-EVENT is (touchscreen-drag POSN)."
+EVENT is (touchscreen-drag POSN).  Outside resize mode, ORIG gets EVENT."
   (if w-touch-resize--state
       (w-touch-resize--follow (cadr event))
     (funcall orig event)))
@@ -183,7 +182,8 @@ is left as it is."
   "Run ORIG for touch EVENT, which begins near a border, so the hold timer runs.
 On a divider, touch-screen.el hands the touch straight to Emacs's own mouse
 drag and arms no timer.  That mouse event is dropped here, and the long-press
-timer is armed instead, so that a hold can resize the border."
+timer is armed instead, so that a hold can resize the border.
+PREFIX and INTERACTIVE are passed to ORIG when the touch is not held here."
   (let ((thrown (catch 'input-event
                   (funcall orig event prefix interactive)
                   nil)))
