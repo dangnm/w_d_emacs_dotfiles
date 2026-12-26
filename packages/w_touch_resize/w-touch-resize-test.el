@@ -212,7 +212,21 @@ It has the shape of the positions touch-screen.el builds."
   (should (advice-member-p #'w-touch-resize--around-timeout 'touch-screen-handle-timeout))
   (should (advice-member-p #'w-touch-resize--around-hold 'touch-screen-hold))
   (should (advice-member-p #'w-touch-resize--around-drag 'touch-screen-drag))
-  (should (advice-member-p #'w-touch-resize--around-handle-touch 'touch-screen-handle-touch)))
+  (should (advice-member-p #'w-touch-resize--around-handle-touch 'touch-screen-handle-touch))
+  (should (advice-member-p #'w-touch-resize--around-translate-touch 'touch-screen-translate-touch)))
+
+(ert-deftest w-touch-resize-test-reading-a-touch-turns-keystroke-echo-off ()
+  "Touch events read during a hold must not be echoed in the echo area."
+  (let ((echo-keystrokes 1)
+        (seen nil))
+    (w-touch-resize--around-translate-touch
+     (lambda (&rest _) (setq seen echo-keystrokes))
+     'prompt)
+    (should (= seen 0))
+    (should (= echo-keystrokes 1))))
+
+(ert-deftest w-touch-resize-test-the-default-hold-is-two-seconds ()
+  (should (= w-touch-resize-hold-seconds 2.0)))
 
 ;;; Touches that begin near a border
 

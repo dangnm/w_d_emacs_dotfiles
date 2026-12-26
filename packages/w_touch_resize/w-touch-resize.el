@@ -2,12 +2,12 @@
 
 ;;; Commentary:
 ;; On a touch screen, hold a finger still near the border between two windows
-;; for `w-touch-resize-hold-seconds' (3 seconds).  Resize mode starts, the
+;; for `w-touch-resize-hold-seconds' (2 seconds).  Resize mode starts, the
 ;; border then follows the finger as it moves, and lifting the finger ends it.
 ;;
 ;; "Near" means within `w-touch-resize-border-mm' (about 4 mm) of the border,
 ;; for a border between windows one above the other or side by side.  Anywhere
-;; else, and for holds shorter than 3 seconds, touch works as before: moving
+;; else, and for holds shorter than 2 seconds, touch works as before: moving
 ;; scrolls, and a long press selects a word after `touch-screen-delay'.
 ;;
 ;; How it fits into touch-screen.el (Emacs 31):
@@ -36,7 +36,7 @@
   "Resize windows by holding a finger on the border between them."
   :group 'touch-screen)
 
-(defcustom w-touch-resize-hold-seconds 3.0
+(defcustom w-touch-resize-hold-seconds 2.0
   "Seconds a finger must stay still near a border before resize mode starts."
   :type 'number
   :group 'w-touch-resize)
@@ -244,6 +244,16 @@ event.  PREFIX and INTERACTIVE are passed to ORIG."
       nil)
      (t (funcall orig event prefix interactive)))))
 
+(defun w-touch-resize--around-translate-touch (orig &rest args)
+  "Around `touch-screen-translate-touch', which reads the rest of a touch.
+Emacs echoes the events it reads in the echo area once a read lasts longer
+than `echo-keystrokes'.  A hold lasting that long would echo every touch
+event, so echoing is off while a touch is read.  ARGS are passed to ORIG."
+  (let ((echo-keystrokes 0))
+    (apply orig args)))
+
+(advice-add 'touch-screen-translate-touch :around
+            #'w-touch-resize--around-translate-touch)
 (advice-add 'touch-screen-handle-timeout :around
             #'w-touch-resize--around-timeout)
 (advice-add 'touch-screen-hold :around #'w-touch-resize--around-hold)

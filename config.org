@@ -398,7 +398,7 @@ iTerm2 -> Preferences -> Selection -> [check] Applications in terminal may acces
 (map! :leader :desc "Rotate buffers left" "w,rl" #'w-buffer-rotate-left)
 (map! :leader :desc "Rotate buffers right" "w,rr" #'w-buffer-rotate-right)
 
-;; Touch: hold a finger still near a border between two windows for 3 seconds, then drag to resize.
+;; Touch: hold a finger still near a border between two windows for 2 seconds, then drag to resize.
 (setq w-touch-resize-path (format "%s/packages/w_touch_resize" w-dotfiles-folder-path))
 (add-to-list 'load-path w-touch-resize-path)
 (require 'w-touch-resize nil t)
