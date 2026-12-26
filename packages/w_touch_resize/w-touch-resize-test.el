@@ -202,4 +202,86 @@ It has the shape of the positions touch-screen.el builds."
   (should (advice-member-p #'w-touch-resize--around-drag 'touch-screen-drag))
   (should (advice-member-p #'w-touch-resize--around-handle-touch 'touch-screen-handle-touch)))
 
+;;; Touches that begin near a border
+
+(ert-deftest w-touch-resize-test-a-touch-that-would-start-a-mouse-drag-arms-the-hold ()
+  "On a divider or mode line, Emacs's own mouse drag would start at once.
+Here the mouse event is dropped and the hold is armed instead."
+  (w-touch-resize-test--with-tolerance 2.0
+    (save-window-excursion
+      (delete-other-windows)
+      (let* ((upper (selected-window))
+             (_lower (split-window upper nil 'below))
+             (edge (nth 3 (window-pixel-edges upper)))
+             (posn (w-touch-resize-test--posn upper 5 edge))
+             (w-touch-resize--pending nil)
+             (w-touch-resize--state nil)
+             (touch-screen-current-timer nil)
+             (touch-screen-current-tool nil)
+             (thrown
+              (catch 'input-event
+                (w-touch-resize--around-handle-touch
+                 (lambda (_event _prefix _interactive)
+                   ;; What touch-screen.el does for a divider: a mouse drag at once.
+                   (setq touch-screen-current-tool
+                         (list 4 upper nil 'mouse-drag posn))
+                   (throw 'input-event (list 'down-mouse-1 posn)))
+                 (list 'touchscreen-begin (cons 4 posn))
+                 nil)
+                nil)))
+        (unwind-protect
+            (progn
+              (should-not thrown)
+              (should (timerp touch-screen-current-timer))
+              (should-not (nth 3 touch-screen-current-tool))
+              (should (equal (car w-touch-resize--pending) 4)))
+          (when touch-screen-current-timer
+            (cancel-timer touch-screen-current-timer)))))))
+
+(ert-deftest w-touch-resize-test-a-small-drift-does-not-cancel-the-pending-hold ()
+  (w-touch-resize-test--with-tolerance 4.0
+    (save-window-excursion
+      (delete-other-windows)
+      (let* ((upper (selected-window))
+             (_lower (split-window upper nil 'below))
+             (edge (nth 3 (window-pixel-edges upper)))
+             (start (w-touch-resize-test--posn upper 5 edge))
+             (drifted (w-touch-resize-test--posn upper 8 (+ edge 2)))
+             (w-touch-resize--pending (cons 4 (touch-screen-relative-xy start 'frame)))
+             (touch-screen-current-tool (list 4 upper nil nil start))
+             (called nil))
+        (w-touch-resize--around-handle-touch
+         (lambda (&rest _) (setq called t))
+         (list 'touchscreen-update (list (cons 4 drifted)))
+         nil)
+        (should-not called)
+        (should (equal (car w-touch-resize--pending) 4))))))
+
+(ert-deftest w-touch-resize-test-a-move-beyond-the-tolerance-goes-on-and-clears-the-pending-hold ()
+  (w-touch-resize-test--with-tolerance 4.0
+    (save-window-excursion
+      (delete-other-windows)
+      (let* ((upper (selected-window))
+             (_lower (split-window upper nil 'below))
+             (edge (nth 3 (window-pixel-edges upper)))
+             (start (w-touch-resize-test--posn upper 5 edge))
+             (moved (w-touch-resize-test--posn upper 30 edge))
+             (w-touch-resize--pending (cons 4 (touch-screen-relative-xy start 'frame)))
+             (touch-screen-current-tool (list 4 upper nil nil start))
+             (called nil))
+        (w-touch-resize--around-handle-touch
+         (lambda (&rest _) (setq called t))
+         (list 'touchscreen-update (list (cons 4 moved)))
+         nil)
+        (should called)
+        (should-not w-touch-resize--pending)))))
+
+(ert-deftest w-touch-resize-test-lifting-the-pending-touch-clears-it ()
+  (let ((w-touch-resize--pending (cons 4 (cons 1 1)))
+        (w-touch-resize--state nil))
+    (w-touch-resize--around-handle-touch (lambda (&rest _) nil)
+                                         (list 'touchscreen-end (cons 4 nil))
+                                         nil)
+    (should-not w-touch-resize--pending)))
+
 ;;; w-touch-resize-test.el ends here

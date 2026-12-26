@@ -18,10 +18,13 @@
 ;;   border starts resize mode and does not select a word.
 ;; - `touch-screen-drag' runs for each move after a hold.  Around it, in
 ;;   resize mode the border moves by the finger's movement.
-;; - `touch-screen-handle-touch' handles every touch event, the lift included.
-;;   Around it, the lift of the resizing finger ends resize mode.
-;; touch-screen.el turns a move of more than about 10 pixels into a scroll
-;; before the hold fires, so the finger has to stay still for the whole hold.
+;; - `touch-screen-handle-touch' handles every touch event.  Around it, a touch
+;;   that begins near a border arms the hold timer even on a divider, where
+;;   touch-screen.el would start Emacs's own mouse drag at once instead.  Small
+;;   moves within the border tolerance do not cancel that timer, and the lift of
+;;   the resizing finger ends resize mode.
+;; Without that, touch-screen.el turns a move of more than about 10 pixels into
+;; a scroll before the hold fires, so a resting finger that drifts loses it.
 
 ;;; Code:
 
@@ -51,6 +54,12 @@ A list (TOUCH-ID AXIS WINDOW LAST-X LAST-Y).  AXIS is `horizontal' for a border
 between windows one above the other, and `vertical' for windows side by side.
 WINDOW is the upper or left window of the pair.  LAST-X and LAST-Y are the
 finger's last position, in frame pixels.")
+
+(defvar w-touch-resize--pending nil
+  "The touch that may still become a border hold, or nil.
+A cons (TOUCH-ID . START-XY), START-XY being the finger's first position in
+frame pixels.  It is set for a touch that began near a border, and cleared once
+that touch holds, scrolls or lifts.")
 
 (defun w-touch-resize--tolerance ()
   "Return how far from a border a touch may land, in frame pixels."
@@ -118,7 +127,8 @@ EVENT is (touchscreen-hold POSN).  Any other hold runs ORIG as before."
 (defun w-touch-resize--start (touch-id border posn)
   "Enter resize mode for the touch TOUCH-ID at POSN, on BORDER."
   (let ((xy (touch-screen-relative-xy posn 'frame)))
-    (setq w-touch-resize--state
+    (setq w-touch-resize--pending nil
+          w-touch-resize--state
           (list touch-id (car border) (cdr border) (car xy) (cdr xy)))
     (message "Resize: drag the border, then lift the finger")))
 
@@ -159,18 +169,70 @@ is left as it is."
     (setq w-touch-resize--state nil)
     (message nil)))
 
+(defun w-touch-resize--near-border-begin (orig event prefix interactive)
+  "Run ORIG for touch EVENT, which begins near a border, so the hold timer runs.
+On a divider, touch-screen.el hands the touch straight to Emacs's own mouse
+drag and arms no timer.  That mouse event is dropped here, and the long-press
+timer is armed instead, so that a hold can resize the border."
+  (let ((thrown (catch 'input-event
+                  (funcall orig event prefix interactive)
+                  nil)))
+    (cond
+     ((eq (car-safe thrown) 'down-mouse-1)
+      (when touch-screen-current-tool
+        (setcar (nthcdr 3 touch-screen-current-tool) nil)
+        (touch-screen-handle-timeout nil)))
+     (thrown (throw 'input-event thrown)))
+    (setq w-touch-resize--pending
+          (cons (caadr event)
+                (touch-screen-relative-xy (cdadr event) 'frame)))))
+
+(defun w-touch-resize--drift-ignored-p (event)
+  "Return non-nil if update EVENT only moves the pending touch within tolerance.
+Such an update is dropped, so that it does not cancel the long-press timer.  A
+move beyond the tolerance clears the pending touch, and the update goes on."
+  (let ((touchpoint (and (= (length (cadr event)) 1) (car (cadr event))))
+        (pending w-touch-resize--pending))
+    (when (and touchpoint pending
+               (eql (car touchpoint) (car pending))
+               touch-screen-current-tool
+               (null (nth 3 touch-screen-current-tool)))
+      (let ((xy (touch-screen-relative-xy (cdr touchpoint) 'frame))
+            (start (cdr pending))
+            (tolerance (w-touch-resize--tolerance)))
+        (if (and (<= (abs (- (car xy) (car start))) tolerance)
+                 (<= (abs (- (cdr xy) (cdr start))) tolerance))
+            t
+          (setq w-touch-resize--pending nil)
+          nil)))))
+
 (defun w-touch-resize--around-handle-touch (orig event prefix
                                                  &optional interactive)
   "Around `touch-screen-handle-touch'.
-Lifting the resizing finger ends resize mode.  EVENT is the touch event.
-PREFIX and INTERACTIVE are passed to ORIG."
-  (if (and w-touch-resize--state
-           (eq (car-safe event) 'touchscreen-end)
+A touch that begins near a border arms the hold timer, and small moves do not
+cancel it.  Lifting the resizing finger ends resize mode.  EVENT is the touch
+event.  PREFIX and INTERACTIVE are passed to ORIG."
+  (let ((kind (car-safe event)))
+    (when (and (eq kind 'touchscreen-end)
+               w-touch-resize--pending
+               (eql (caadr event) (car w-touch-resize--pending)))
+      (setq w-touch-resize--pending nil))
+    (cond
+     ((and w-touch-resize--state
+           (eq kind 'touchscreen-end)
            (eql (caadr event) (nth 0 w-touch-resize--state)))
       (unwind-protect
           (funcall orig event prefix interactive)
-        (w-touch-resize--stop))
-    (funcall orig event prefix interactive)))
+        (w-touch-resize--stop)))
+     ((and (eq kind 'touchscreen-begin)
+           (null touch-screen-current-tool)
+           (w-touch-resize--border-for-posn (cdadr event)))
+      (w-touch-resize--near-border-begin orig event prefix interactive))
+     ((and (eq kind 'touchscreen-update)
+           w-touch-resize--pending
+           (w-touch-resize--drift-ignored-p event))
+      nil)
+     (t (funcall orig event prefix interactive)))))
 
 (advice-add 'touch-screen-handle-timeout :around
             #'w-touch-resize--around-timeout)
