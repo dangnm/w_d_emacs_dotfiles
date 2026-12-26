@@ -61,10 +61,20 @@ A cons (TOUCH-ID . START-XY), START-XY being the finger's first position in
 frame pixels.  It is set for a touch that began near a border, and cleared once
 that touch holds, scrolls or lifts.")
 
+(defun w-touch-resize--display-mm-width ()
+  "Return the display width in millimetres, or nil if it is not known.
+The Android runtime may report hundredths of a millimetre, which implies a
+density of about 2 dpi.  Such a value is scaled down to millimetres."
+  (let ((mm (display-mm-width)))
+    (when (and mm (> mm 0))
+      (if (< (/ (* (float (frame-pixel-width)) 25.4) mm) 50.0)
+          (/ (float mm) 100.0)
+        (float mm)))))
+
 (defun w-touch-resize--tolerance ()
   "Return how far from a border a touch may land, in frame pixels."
-  (let ((mm (display-mm-width)))
-    (if (and mm (> mm 0))
+  (let ((mm (w-touch-resize--display-mm-width)))
+    (if mm
         (* w-touch-resize-border-mm (/ (float (frame-pixel-width)) mm))
       (float (frame-char-height)))))
 

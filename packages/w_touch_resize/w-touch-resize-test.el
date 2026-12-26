@@ -33,6 +33,18 @@ It has the shape of the positions touch-screen.el builds."
   (cl-letf (((symbol-function 'display-mm-width) (lambda (&rest _) nil)))
     (should (= (float (frame-char-height)) (w-touch-resize--tolerance)))))
 
+(ert-deftest w-touch-resize-test-tolerance-reads-a-width-in-hundredths-of-a-millimetre ()
+  "A tablet 2256 px wide at about 200 dpi: 28541 is its width in hundredths of a mm."
+  (cl-letf (((symbol-function 'display-mm-width) (lambda (&rest _) 28541))
+            ((symbol-function 'frame-pixel-width) (lambda (&rest _) 2256)))
+    (should (< (abs (- 31.6 (w-touch-resize--tolerance))) 0.2))))
+
+(ert-deftest w-touch-resize-test-tolerance-reads-a-width-in-millimetres ()
+  "The same tablet, with its width reported in millimetres: 285 mm."
+  (cl-letf (((symbol-function 'display-mm-width) (lambda (&rest _) 285))
+            ((symbol-function 'frame-pixel-width) (lambda (&rest _) 2256)))
+    (should (< (abs (- 31.6 (w-touch-resize--tolerance))) 0.2))))
+
 ;;; Finding the border
 
 (ert-deftest w-touch-resize-test-finds-a-horizontal-border ()
