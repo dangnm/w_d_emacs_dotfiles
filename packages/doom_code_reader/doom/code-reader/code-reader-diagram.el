@@ -917,23 +917,132 @@ line is ignored."
 
 ;;; Code links: positions of the parts, from the SVG
 
+(defconst code-reader-diagram--xml-entities
+  '(("amp" . "&") ("lt" . "<") ("gt" . ">") ("quot" . "\"") ("apos" . "'") ("nbsp" . "\u00a0"))
+  "The named entities that Mermaid's SVG uses, by name, without the & and the ;.")
+
+(defconst code-reader-diagram--xml-void-elements
+  '("area" "base" "br" "col" "embed" "hr" "img" "input" "link" "meta" "param" "source" "track" "wbr")
+  "The HTML elements that have no end tag.  Mermaid's HTML labels can hold them.")
+
+(defun code-reader-diagram--decode-entities (text)
+  "Return TEXT with its entities decoded, such as &amp;, &#59; and &#x3b;.
+An entity that is not known is left as it is."
+  (if (not (string-match-p "&" text))
+      text
+    (replace-regexp-in-string
+     "&\\(#[0-9]+\\|#[xX][0-9a-fA-F]+\\|[A-Za-z][A-Za-z0-9]*\\);"
+     (lambda (entity)
+       (let* ((name (substring entity 1 -1))
+              (code (cond ((string-match-p "\\`#[xX]" name)
+                           (string-to-number (substring name 2) 16))
+                          ((string-prefix-p "#" name)
+                           (string-to-number (substring name 1)))))
+              (named (cdr (assoc name code-reader-diagram--xml-entities))))
+         (cond (named named)
+               ((and code (< 0 code #x110000)) (char-to-string code))
+               (t entity))))
+     text t t)))
+
+(defun code-reader-diagram--parse-xml (text)
+  "Return the root element of TEXT, an SVG or XML document, as a tree.
+The tree has the shape that libxml gives.  An element is (TAG ATTRS . CHILDREN):
+TAG is a symbol, ATTRS an alist of (NAME . VALUE) with symbol names, and
+CHILDREN the child elements and strings of text, in order.  Comments, processing
+instructions and the DOCTYPE are left out, and so is an end tag with no open
+element.  Void HTML elements such as <br> need no end tag.  Return nil when TEXT
+has no element.  This reads the SVG where Emacs has no libxml, as on Android."
+  (with-temp-buffer
+    (insert text)
+    (goto-char (point-min))
+    ;; STACK holds the open elements, innermost first, each as
+    ;; (TAG ATTRS . CHILDREN-REVERSED).
+    (let (root stack)
+      (let* ((add (lambda (node)
+                    (if stack
+                        (push node (cddr (car stack)))
+                      (unless root (setq root node)))))
+             (close-innermost (lambda ()
+                                (let ((frame (pop stack)))
+                                  (funcall add (cons (car frame)
+                                                     (cons (cadr frame) (nreverse (cddr frame))))))))
+             (attribute-regexp "[ \t\r\n]+\\([^ \t\r\n/>=]+\\)[ \t\r\n]*=[ \t\r\n]*\\(\"[^\"]*\"\\|'[^']*'\\)"))
+        (while (not (eobp))
+          (cond
+           ((looking-at "<!--")
+            (goto-char (or (search-forward "-->" nil t) (point-max))))
+           ((looking-at "<!\\[CDATA\\[")
+            (let* ((start (match-end 0))
+                   (end (search-forward "]]>" nil t)))
+              (when stack
+                (funcall add (buffer-substring-no-properties start (if end (- end 3) (point-max)))))
+              (goto-char (or end (point-max)))))
+           ((looking-at "<\\?")
+            (goto-char (or (search-forward "?>" nil t) (point-max))))
+           ((looking-at "<!")
+            (goto-char (or (search-forward ">" nil t) (point-max))))
+           ((looking-at "</\\([^ \t\r\n>]+\\)[ \t\r\n]*>")
+            (let ((tag (intern (match-string 1)))
+                  (end (match-end 0)))
+              (goto-char end)
+              (when (seq-find (lambda (frame) (eq (car frame) tag)) stack)
+                (while (not (eq (car (car stack)) tag))
+                  (funcall close-innermost))
+                (funcall close-innermost))))
+           ((looking-at "<\\([^ \t\r\n/>]+\\)")
+            (let ((name (match-string 1))
+                  (attrs nil))
+              (goto-char (match-end 0))
+              (while (looking-at attribute-regexp)
+                (let ((attr-name (intern (match-string 1)))
+                      (raw (substring (match-string 2) 1 -1))
+                      (end (match-end 0)))
+                  (push (cons attr-name (code-reader-diagram--decode-entities raw)) attrs)
+                  (goto-char end)))
+              (skip-chars-forward " \t\r\n")
+              (let ((empty (or (looking-at "/")
+                               (member (downcase name) code-reader-diagram--xml-void-elements)))
+                    (frame (list (intern name) (nreverse attrs))))
+                (when (looking-at "/?>")
+                  (goto-char (match-end 0)))
+                (if empty
+                    (funcall add frame)
+                  (push frame stack)))))
+           (t
+            ;; Text runs up to the next "<", which is not part of it unless it starts a tag.
+            (let ((start (point)))
+              (forward-char 1)
+              (if (re-search-forward "<" nil t)
+                  (goto-char (match-beginning 0))
+                (goto-char (point-max)))
+              (when stack
+                (funcall add (code-reader-diagram--decode-entities
+                              (buffer-substring-no-properties start (point)))))))))
+        (while stack
+          (funcall close-innermost))
+        root))))
+
 (defun code-reader-diagram--svg-root (svg-file)
-  "Return the root element of the SVG file SVG-FILE, as libxml parses it."
-  (unless (libxml-available-p)
-    (error "this Emacs cannot read SVG, because it was built without libxml"))
-  (let ((text (with-temp-buffer
-                (insert-file-contents svg-file)
-                (buffer-string))))
-    ;; Mermaid's labels are HTML, so they can hold &nbsp; and void tags such as <br>,
-    ;; which XML does not know.  Both are made into XML here.
-    (setq text (replace-regexp-in-string "&nbsp;" "&#160;" text t t))
-    (setq text (replace-regexp-in-string "<\\(br\\|hr\\|wbr\\)\\([^>/]*\\)>" "<\\1\\2/>" text t))
-    (with-temp-buffer
-      (insert text)
-      (let ((parsed (libxml-parse-xml-region (point-min) (point-max))))
-        (if (and (consp parsed) (symbolp (car parsed)))
-            parsed
-          (car parsed))))))
+  "Return the root element of the SVG file SVG-FILE, as (TAG ATTRS . CHILDREN).
+libxml reads it when this Emacs has libxml.  Otherwise
+`code-reader-diagram--parse-xml' does, so the Android build, which has no
+libxml, finds the parts of a diagram too."
+  (let ((text (let ((coding-system-for-read 'utf-8))
+                (with-temp-buffer
+                  (insert-file-contents svg-file)
+                  (buffer-string)))))
+    (if (not (libxml-available-p))
+        (code-reader-diagram--parse-xml text)
+      ;; Mermaid's labels are HTML, so they can hold &nbsp; and void tags such as <br>,
+      ;; which XML does not know.  Both are made into XML here.
+      (setq text (replace-regexp-in-string "&nbsp;" "&#160;" text t t))
+      (setq text (replace-regexp-in-string "<\\(br\\|hr\\|wbr\\)\\([^>/]*\\)>" "<\\1\\2/>" text t))
+      (with-temp-buffer
+        (insert text)
+        (let ((parsed (libxml-parse-xml-region (point-min) (point-max))))
+          (if (and (consp parsed) (symbolp (car parsed)))
+              parsed
+            (car parsed)))))))
 
 (defun code-reader-diagram--attr (node name)
   "Return the value of attribute NAME (a symbol) of the SVG element NODE, or nil."

@@ -4637,6 +4637,45 @@ The picture is 400 by 240 pixels, so the SVG is drawn at twice its size."
             (should (equal (plist-get hit :element) "B"))))
       (delete-file svg))))
 
+(ert-deftest code-reader-test-parse-xml-gives-the-tree-that-libxml-gives ()
+  "The Elisp parser builds (TAG ATTRS . CHILDREN) nodes, decodes entities, and skips comments and the DOCTYPE."
+  (let* ((root (code-reader-diagram--parse-xml
+                "<?xml version=\"1.0\"?><!DOCTYPE svg><svg viewBox=\"0 0 10 5\"><!-- note --><g id=\"a&amp;b\" class='x'><text>say &quot;hi&quot; &#65;</text><rect x=\"1\"/></g></svg>"))
+         (group (nth 2 root)))
+    (should (eq (car root) 'svg))
+    (should (equal (nth 1 root) '((viewBox . "0 0 10 5"))))
+    (should (eq (car group) 'g))
+    (should (equal (cdr (assq 'id (nth 1 group))) "a&b"))
+    (should (equal (cdr (assq 'class (nth 1 group))) "x"))
+    (should (equal (code-reader-diagram--text-of (nth 2 group)) "say \"hi\" A"))
+    (should (equal (nth 3 group) '(rect ((x . "1")))))))
+
+(ert-deftest code-reader-test-parse-xml-reads-void-tags-and-cdata ()
+  "A void HTML tag such as <br> needs no end tag, and CDATA is text as it is."
+  (let ((root (code-reader-diagram--parse-xml "<div>one<br>two<![CDATA[<&>]]>three</div>")))
+    (should (equal (cddr root) '("one" (br nil) "two" "<&>" "three")))))
+
+(defconst code-reader-test--mermaid-11-svg
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 200\"><g id=\"root-0\" data-et=\"participant\" data-id=\"Caller\"><rect x=\"10\" y=\"10\" width=\"60\" height=\"30\" class=\"actor actor-top\"/><text x=\"40\" y=\"28\" class=\"actor actor-box\"><tspan x=\"40\" dy=\"0\">Caller</tspan></text></g><g class=\"node default\" id=\"diagram-flowchart-B-1\" transform=\"translate(100, 150)\"><rect x=\"-20\" y=\"-10\" width=\"40\" height=\"20\"/><g class=\"label\"><foreignObject width=\"30\" height=\"16\"><div xmlns=\"http://www.w3.org/1999/xhtml\"><span class=\"nodeLabel\"><p>Gateway &quot;checkout&quot;</p></span></div></foreignObject></g></g></svg>"
+  "A part of an SVG that Mermaid 11 draws in the app: a participant whose label is a tspan, and a flowchart node
+with an HTML label that holds &quot;.")
+
+(ert-deftest code-reader-test-diagram-click-map-reads-the-svg-that-the-app-draws ()
+  "The SVG that the Android app draws gives a click map, though Emacs has no libxml there."
+  (let ((svg (make-temp-file "cr-svg" nil ".svg")))
+    (unwind-protect
+        (progn
+          (with-temp-file svg (insert code-reader-test--mermaid-11-svg))
+          (let* ((map (code-reader-diagram--build-map
+                       svg (list (list :element "Caller" :file "lisp/sample.el" :line 1)
+                                 (list :element "B" :file "lisp/sample.el" :line 2))))
+                 (hits (mapcar (lambda (hit) (plist-get (car hit) :element)) (plist-get map :hits))))
+            (should (equal hits '("Caller" "B")))
+            ;; The picture is 400 by 400 pixels, so the SVG is drawn at twice its size.
+            (should (equal (plist-get (code-reader-diagram--link-at map 80 50 400 400) :element) "Caller"))
+            (should (equal (plist-get (code-reader-diagram--link-at map 200 300 400 400) :element) "B"))))
+      (delete-file svg))))
+
 (ert-deftest code-reader-test-diagram-jump-shows-the-linked-line-in-the-left-window ()
   "A click opens the linked line in the window left of the diagram, in this file or
 in another file of the project, and the diagram keeps the focus."
