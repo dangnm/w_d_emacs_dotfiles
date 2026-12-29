@@ -922,6 +922,55 @@ Go buffers use Doom's local leader (~SPC m~):
 - ~SPC m b r~ run (~go run .~), ~SPC m b b~ build, ~SPC m b c~ clean
 - ~SPC m t a~ test all, ~SPC m t s~ test single, ~SPC m t f~ test file
 - ~SPC m a~ / ~SPC m d~ add / remove struct tags, ~SPC m i~ go to imports
+Android has no go-mode and no tree-sitter, so ~.go~ files there get a small built-in colouring mode
+instead (~w/go-fallback-mode~). It is not used when go-mode or a ~.go~ mode is already present.
+
+#+BEGIN_SRC emacs-lisp
+;; Go without go-mode or tree-sitter. Android has neither: go-mode is a Doom package that the
+;; Balanced profile leaves out, and Emacs's go-ts-mode needs tree-sitter. This mode only colours
+;; the code. It is used only when no .go mode exists yet, so Macs with go-mode or tree-sitter
+;; keep theirs.
+(defconst w/go-fallback-keywords
+  '("break" "case" "chan" "const" "continue" "default" "defer" "else" "fallthrough"
+    "for" "func" "go" "goto" "if" "import" "interface" "map" "package" "range"
+    "return" "select" "struct" "switch" "type" "var"))
+(defconst w/go-fallback-builtins
+  '("append" "cap" "clear" "close" "complex" "copy" "delete" "imag" "len" "make"
+    "max" "min" "new" "panic" "print" "println" "real" "recover"))
+(defconst w/go-fallback-types
+  '("any" "bool" "byte" "comparable" "complex64" "complex128" "error" "float32"
+    "float64" "int" "int8" "int16" "int32" "int64" "rune" "string" "uint" "uint8"
+    "uint16" "uint32" "uint64" "uintptr"))
+(defconst w/go-fallback-constants '("true" "false" "iota" "nil"))
+(defvar w/go-fallback-font-lock-keywords
+  `((,(regexp-opt w/go-fallback-keywords 'words) . font-lock-keyword-face)
+    (,(regexp-opt w/go-fallback-builtins 'words) . font-lock-builtin-face)
+    (,(regexp-opt w/go-fallback-types 'words) . font-lock-type-face)
+    (,(regexp-opt w/go-fallback-constants 'words) . font-lock-constant-face)
+    ;; func Name( and func (receiver) Name(
+    ("\\_<func[ \t]+\\(?:([^)]*)[ \t]*\\)?\\([[:alnum:]_]+\\)" 1 font-lock-function-name-face)
+    ("\\_<type[ \t]+\\([[:alnum:]_]+\\)" 1 font-lock-type-face)))
+(defvar w/go-fallback-syntax-table
+  (let ((table (make-syntax-table)))
+    (modify-syntax-entry ?/ ". 124b" table)
+    (modify-syntax-entry ?* ". 23" table)
+    (modify-syntax-entry ?\n "> b" table)
+    (modify-syntax-entry ?\" "\"" table)
+    (modify-syntax-entry ?\' "\"" table)
+    (modify-syntax-entry ?\` "\"" table)
+    (modify-syntax-entry ?_ "w" table)
+    table))
+(define-derived-mode w/go-fallback-mode prog-mode "Go"
+  "Colours Go code without go-mode or tree-sitter."
+  :syntax-table w/go-fallback-syntax-table
+  (setq-local comment-start "// ")
+  (setq-local comment-end "")
+  (setq-local indent-tabs-mode t)
+  (setq-local font-lock-defaults '(w/go-fallback-font-lock-keywords)))
+(unless (or (assoc-default "x.go" auto-mode-alist #'string-match-p)
+            (locate-library "go-mode"))
+  (add-to-list 'auto-mode-alist '("\\.go\\'" . w/go-fallback-mode)))
+#+END_SRC
 ** Agent shell config
 Packages must be declared in ~~/.config/doom/packages.el~. Add these 3 lines then run ~~/.config/emacs/bin/doom sync~ from terminal:
 #+BEGIN_SRC emacs-lisp :tangle no
