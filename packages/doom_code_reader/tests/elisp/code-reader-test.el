@@ -4436,6 +4436,26 @@ A finger that does not move is still a click on the picture."
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
 
+(ert-deftest code-reader-test-diagram-picture-window-keeps-its-touches-in-the-report ()
+  "The picture's window is listed for the app's report, so a fast drag on it stays with Emacs.
+The explanation beside it is not listed, and nothing is listed once the picture is gone."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (progn
+                  (should (memq #'code-reader-diagram--keep-touch-windows
+                                doom-android-auto-focus-keep-touch-functions))
+                  (should (equal (code-reader-diagram--keep-touch-windows) (list window)))
+                  (should-not (memq explanation
+                                    (mapcar #'window-buffer (code-reader-diagram--keep-touch-windows)))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))
+            (should-not (code-reader-diagram--keep-touch-windows))))
+      (delete-directory dir t))))
+
 (ert-deftest code-reader-test-diagram-a-long-press-on-the-picture-does-nothing ()
   "A finger held still on the picture selects nothing and beeps nothing, and its later moves do nothing."
   (let* ((dir (make-temp-file "cr-diagram" t))
