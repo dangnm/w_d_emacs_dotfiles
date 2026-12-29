@@ -907,9 +907,13 @@ Otherwise move to the end of the buffer."
 (when (and (modulep! :lang javascript)
            (not (modulep! :lang javascript +tree-sitter)))
   (add-to-list 'auto-mode-alist '("\\.ts\\'" . typescript-mode)))
-;; Without tree-sitter (Android), no .tsx mode exists. Use the built-in JSX mode.
+;; Without tree-sitter (Android), no .tsx or .ts mode exists. Map .tsx to the built-in JSX mode,
+;; and .ts to the built-in JavaScript mode, which does not read JSX tags, so generics such as
+;; Array<T> are not taken as tags. A .ts mapping that already exists (typescript-mode) is kept.
 (unless (and (fboundp 'treesit-available-p) (treesit-available-p))
-  (add-to-list 'auto-mode-alist '("\\.tsx\\'" . js-jsx-mode)))
+  (add-to-list 'auto-mode-alist '("\\.tsx\\'" . js-jsx-mode))
+  (unless (assoc-default "x.ts" auto-mode-alist #'string-match-p)
+    (add-to-list 'auto-mode-alist '("\\.ts\\'" . js-mode))))
 #+END_SRC
 ** Go config
 Go files open in ~go-mode~ with syntax highlighting from Doom's ~:lang go~ module. Modules are declared in ~$DOOMDIR/init.el~, not in this file: in the ~:lang~ block, replace ~;;(go +lsp)~ with ~go~, then run ~~/.config/emacs/bin/doom sync~.
