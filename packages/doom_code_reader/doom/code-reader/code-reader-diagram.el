@@ -916,6 +916,22 @@ move after it would select text instead of moving the picture."
   (interactive "e")
   (touch-screen-inhibit-drag))
 
+;; The app takes a fast one-finger drag for a pan of the frame, unless the drag starts on
+;; a window in this list.  The drag then reaches touch-scroll above, and the picture
+;; follows the finger.  The app reads the windows from the functions in this hook, once
+;; per report (see android-auto-focus.el), and only the selected frame's are used.
+(defvar doom-android-auto-focus-keep-touch-functions)
+
+(defun code-reader-diagram--keep-touch-windows ()
+  "Return the windows of the selected frame that show a Code Reader picture."
+  (seq-filter
+   (lambda (window)
+     (with-current-buffer (window-buffer window)
+       (derived-mode-p 'code-reader-diagram-mode)))
+   (window-list nil 'no-minibuf)))
+
+(add-hook 'doom-android-auto-focus-keep-touch-functions #'code-reader-diagram--keep-touch-windows)
+
 ;;; Code links: the jump lines in the Mermaid file
 
 (defun code-reader-diagram--normal (text)
