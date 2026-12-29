@@ -15,6 +15,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'json)
+(require 'touch-screen)
 (require 'code-reader)
 
 ;; The tests expect no model unless they set one. A DOOM_CODE_READER_MODEL exported in the
@@ -4348,6 +4349,150 @@ part of the picture buffer moves the cursor too."
                       (code-reader-diagram-drag-start (list 'down-mouse-1 start))
                       (code-reader-diagram-drag (list 'drag-mouse-1 start end))
                       (should (= (window-hscroll window) 10)))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(defun code-reader-test--touch (kind window x y)
+  "Send a touch of KIND (begin, update or end) at X and Y in WINDOW, through touch-screen.el.
+Return what Emacs throws for it: an event, `returned' when it throws none, or nil."
+  (let* ((posn (posn-at-x-y x y window))
+         (event (pcase kind
+                  ('begin `(touchscreen-begin (1 . ,posn)))
+                  ('update `(touchscreen-update ((1 . ,posn))))
+                  ('end `(touchscreen-end (1 . ,posn) nil)))))
+    (catch 'input-event
+      (touch-screen-handle-touch event nil)
+      'returned)))
+
+(defun code-reader-test--reset-touch ()
+  "Forget a touch that touch-screen.el is still tracking, so that each test starts clean."
+  (when (timerp touch-screen-current-timer)
+    (cancel-timer touch-screen-current-timer))
+  (setq touch-screen-current-timer nil
+        touch-screen-current-tool nil
+        touch-screen-aux-tool nil))
+
+(ert-deftest code-reader-test-diagram-a-finger-moves-the-picture-as-it-moves ()
+  "A finger that moves on the picture moves it on every move, and lifting ends it with no drag.
+A finger that does not move is still a click on the picture."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                ;; The batch frame has no window system, and the glyph under a touch is only for mouse tracking.
+                (cl-letf (((symbol-function 'remember-mouse-glyph) #'ignore))
+                  (with-current-buffer diagram
+                    ;; Zoomed to twice the pane's width, so that the view can move both ways.
+                    (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                    (code-reader-diagram--zoom-by 2.0))
+                  (with-current-buffer diagram
+                    (code-reader-diagram--scroll-to window 40 50))
+                  (code-reader-test--reset-touch)
+                  (let* ((from (posn-x-y (posn-at-x-y 5 5 window)))
+                         (to (posn-x-y (posn-at-x-y 35 12 window)))
+                         (thrown (list (code-reader-test--touch 'begin window 5 5)
+                                       (code-reader-test--touch 'update window 15 5)
+                                       (code-reader-test--touch 'update window 25 5)
+                                       (code-reader-test--touch 'update window 35 5)
+                                       (code-reader-test--touch 'update window 35 12)
+                                       (code-reader-test--touch 'end window 35 12)))
+                         (moves (cl-subseq thrown 1 5)))
+                    ;; The press throws nothing, so it is not a mouse drag.
+                    (should (eq (nth 0 thrown) 'returned))
+                    ;; Each move is a scroll event from the pane the touch began in.
+                    (should (cl-every (lambda (ev)
+                                        (and (eq (car ev) 'touchscreen-scroll) (eq (nth 1 ev) window)))
+                                      moves))
+                    ;; The scrolls add up to how far the finger went, the other way: a finger moving right
+                    ;; gives negative scrolls, so the picture moves right with the finger.
+                    (should (= (apply #'+ (mapcar (lambda (ev) (nth 2 ev)) moves)) (- (car from) (car to))))
+                    (should (= (apply #'+ (mapcar (lambda (ev) (nth 3 ev)) moves)) (- (cdr from) (cdr to))))
+                    ;; Lifting throws no mouse event: the picture is not dragged once at the end.
+                    (should-not (cl-find-if (lambda (ev) (memq (car-safe ev) '(down-mouse-1 drag-mouse-1 mouse-1)))
+                                            thrown))
+                    ;; Applying the scrolls moves the view the other way from the finger.  Emacs keeps a
+                    ;; vertical scroll within the picture's first line, one pixel high in batch, so the view
+                    ;; asked for is checked for the vertical; the window itself is checked for the horizontal.
+                    (let ((vpx0 (window-vscroll window t))
+                          (asked nil)
+                          (scroll-to (symbol-function 'code-reader-diagram--scroll-to)))
+                      (cl-letf (((symbol-function 'code-reader-diagram--scroll-to)
+                                 (lambda (win hpx vpx)
+                                   (push (cons hpx vpx) asked)
+                                   (funcall scroll-to win hpx vpx))))
+                        (dolist (ev moves) (code-reader-diagram-touch-scroll ev)))
+                      (should (equal (car asked)
+                                     (cons (+ 40 (- (car from) (car to)))
+                                           (+ vpx0 (- (cdr from) (cdr to)))))))
+                    (should (= (window-hscroll window) (+ 40 (- (car from) (car to))))))
+                  ;; A finger that does not move is a click, as it was before the picture took touches.
+                  (code-reader-test--reset-touch)
+                  (should (eq (code-reader-test--touch 'begin window 5 5) 'returned))
+                  (should (eq (car-safe (code-reader-test--touch 'end window 5 5)) 'mouse-1))
+                  (code-reader-test--reset-touch))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-a-long-press-on-the-picture-does-nothing ()
+  "A finger held still on the picture selects nothing and beeps nothing, and its later moves do nothing."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (cl-letf (((symbol-function 'remember-mouse-glyph) #'ignore))
+                  (with-current-buffer diagram
+                    (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                    (code-reader-diagram--zoom-by 2.0))
+                  (code-reader-test--reset-touch)
+                  (should (eq (code-reader-test--touch 'begin window 5 5) 'returned))
+                  ;; The hold timer fires: touch-screen.el throws the hold, which the picture runs.
+                  (let ((hold (catch 'input-event (touch-screen-handle-timeout t))))
+                    (should (eq (car hold) 'touchscreen-hold))
+                    (code-reader-diagram-touch-hold hold))
+                  (should (eq (nth 3 touch-screen-current-tool) 'command-inhibit))
+                  (should (eq (code-reader-test--touch 'update window 25 5) 'returned))
+                  (should-not (code-reader-test--touch 'end window 25 5))
+                  (with-current-buffer diagram
+                    (should-not (region-active-p)))
+                  (code-reader-test--reset-touch))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-touch-keys-are-bound-and-the-press-is-not-a-mouse-drag ()
+  "The picture binds the touch scroll and hold, and its press is ignored for touch."
+  (should (eq (lookup-key code-reader-diagram-mode-map [touchscreen-scroll])
+              #'code-reader-diagram-touch-scroll))
+  (should (eq (lookup-key code-reader-diagram-mode-map [touchscreen-hold])
+              #'code-reader-diagram-touch-hold))
+  (should (eq (lookup-key code-reader-diagram-mode-map [down-mouse-1])
+              #'code-reader-diagram-drag-start))
+  (should (get 'code-reader-diagram-drag-start 'ignored-mouse-command)))
+
+(ert-deftest code-reader-test-diagram-a-finger-moved-past-the-edge-stops-at-it ()
+  "A touch scroll past the picture's top left leaves the view at the top left."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (progn
+                  (with-current-buffer diagram
+                    (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                    (code-reader-diagram--zoom-by 2.0))
+                  (with-current-buffer diagram
+                    (code-reader-diagram--scroll-to window 0 0))
+                  ;; The finger moves right and down, so the picture would move past its top left.
+                  (code-reader-diagram-touch-scroll (list 'touchscreen-scroll window -100 -100))
+                  (should (= (window-hscroll window) 0))
+                  (should (= (window-vscroll window t) 0)))
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
 

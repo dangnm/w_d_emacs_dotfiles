@@ -834,18 +834,21 @@ event and not from the selection.  Nothing happens for any other buffer."
   "Where a press on the picture began, as (WINDOW (X . Y) (HPX . VPX)), or nil.
 A drag from there moves the view; see `code-reader-diagram-drag'.")
 
-(defun code-reader-diagram--select-pressed (event)
-  "Move the cursor to the picture that EVENT was pressed or clicked in.
-The picture's mouse keys do not select its window by themselves, so without this
-a click on the picture left the cursor in the explanation beside it.  The
+(defun code-reader-diagram--select-picture (window)
+  "Move the cursor to WINDOW, a picture, from the explanation beside it.
+The picture's keys do not select its window by themselves, so without this a press
+or a touch on the picture left the cursor in the explanation beside it.  The
 explanation's key table goes too, as it does when the picture is drawn."
-  (let ((window (posn-window (event-start event))))
-    (when (and (window-live-p window)
-               (not (eq window (selected-window)))
-               (with-current-buffer (window-buffer window)
-                 (derived-mode-p 'code-reader-diagram-mode)))
-      (select-window window)
-      (code-reader-guide-hide))))
+  (when (and (window-live-p window)
+             (not (eq window (selected-window)))
+             (with-current-buffer (window-buffer window)
+               (derived-mode-p 'code-reader-diagram-mode)))
+    (select-window window)
+    (code-reader-guide-hide)))
+
+(defun code-reader-diagram--select-pressed (event)
+  "Move the cursor to the picture that EVENT was pressed or clicked in."
+  (code-reader-diagram--select-picture (posn-window (event-start event))))
 
 (defun code-reader-diagram-drag-start (event)
   "Remember where a press on the picture began, so that a drag can move the picture.
@@ -877,6 +880,41 @@ for zoom and pan."
                          scroll start (posn-x-y (event-end event)))))
             (code-reader-diagram--scroll-to window (car target) (cdr target))
             (code-reader-diagram--show-last-answer))))))))
+
+;; A touch on the picture must not start a mouse drag.  touch-screen.el treats a touch
+;; on a binding of down-mouse-1 as a mouse drag, and sends one drag-mouse-1 when the
+;; finger lifts, so the picture moved once per touch.  Marked as ignored for touch, the
+;; command is skipped, and the finger's moves come as touchscreen-scroll events instead.
+;; A touch with no move is still a click.  The mouse keeps the binding above.
+(put 'code-reader-diagram-drag-start 'ignored-mouse-command t)
+
+(declare-function touch-screen-inhibit-drag "touch-screen" ())
+
+(defun code-reader-diagram-touch-scroll (event)
+  "Move the picture as a finger on it moves, once for each move of the finger.
+EVENT is a `touchscreen-scroll' event.  Its second element is the pane the touch
+began in, and its third and fourth are how far the finger moved since the last
+event, in pixels.  The picture follows the finger, so its view moves the other way.
+The pane is selected, as a press on the picture selects it."
+  (interactive "e")
+  (let ((window (nth 1 event)))
+    (when (and (window-live-p window)
+               (with-current-buffer (window-buffer window)
+                 (derived-mode-p 'code-reader-diagram-mode)))
+      (code-reader-diagram--select-picture window)
+      (with-current-buffer (window-buffer window)
+        (let ((hpx (* (window-hscroll window) (frame-char-width (window-frame window))))
+              (vpx (window-vscroll window t)))
+          (code-reader-diagram--scroll-to
+           window (+ hpx (nth 2 event)) (+ vpx (nth 3 event)))
+          (code-reader-diagram--show-last-answer))))))
+
+(defun code-reader-diagram-touch-hold (_event)
+  "A finger held still on the picture does nothing, and so do its later moves.
+Without this, a long press would select the picture, set the mark and beep, and a
+move after it would select text instead of moving the picture."
+  (interactive "e")
+  (touch-screen-inhibit-drag))
 
 ;;; Code links: the jump lines in the Mermaid file
 
@@ -2098,7 +2136,7 @@ The text goes to the kill ring and the clipboard."
   "Major mode for a Mermaid diagram shown in the explanation pane.
 Click a part of the picture to open its code.  + and - zoom the picture, and so
 does the mouse wheel, keeping the point under the pointer.  h, j, k and l move
-the picture, and so does a drag with mouse-1.  Digits and RET open a numbered
+the picture, and so does a drag with the mouse or a finger.  Digits and RET open a numbered
 part, and DEL takes back a digit.  The other keys come after a comma, which
 shows the key guide: , q goes back to the explanation, , e opens the Mermaid
 source, , m splits the pane with the explanation above the picture, , a asks
@@ -2117,6 +2155,8 @@ goes to the source."
 (define-key code-reader-diagram-mode-map [mouse-1] #'code-reader-diagram-click)
 (define-key code-reader-diagram-mode-map [down-mouse-1] #'code-reader-diagram-drag-start)
 (define-key code-reader-diagram-mode-map [drag-mouse-1] #'code-reader-diagram-drag)
+(define-key code-reader-diagram-mode-map [touchscreen-scroll] #'code-reader-diagram-touch-scroll)
+(define-key code-reader-diagram-mode-map [touchscreen-hold] #'code-reader-diagram-touch-hold)
 (define-key code-reader-diagram-mode-map [wheel-up] #'code-reader-diagram-wheel-zoom-in)
 (define-key code-reader-diagram-mode-map [wheel-down] #'code-reader-diagram-wheel-zoom-out)
 (define-key code-reader-diagram-mode-map [mouse-4] #'code-reader-diagram-wheel-zoom-in)
@@ -2190,6 +2230,8 @@ so a click on the link text shows the picture, as `, v' does on the line."
       [mouse-1] #'code-reader-diagram-click
       [down-mouse-1] #'code-reader-diagram-drag-start
       [drag-mouse-1] #'code-reader-diagram-drag
+      [touchscreen-scroll] #'code-reader-diagram-touch-scroll
+      [touchscreen-hold] #'code-reader-diagram-touch-hold
       [wheel-up] #'code-reader-diagram-wheel-zoom-in
       [wheel-down] #'code-reader-diagram-wheel-zoom-out
       [mouse-4] #'code-reader-diagram-wheel-zoom-in
