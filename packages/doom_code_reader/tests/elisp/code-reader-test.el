@@ -770,6 +770,32 @@ so that evil's motion keys keep their letters."
       (should-not (code-reader-chat--window view))
       (should-not (window-live-p panel)))))
 
+(ert-deftest code-reader-test-window-moves-skip-the-panel ()
+  "SPC w j from the explanation goes to the picture below the panel, not into the panel.
+Moving back up from the picture skips the panel too.  `, j' still reaches the panel."
+  (code-reader-test--with-panes 200 code-reader-test--window-sections
+    (let ((code-reader-chat-lines 3)
+          (picture-buffer (get-buffer-create " *code-reader-test picture*")))
+      (unwind-protect
+          (let ((picture (split-window exp-win nil 'below)))
+            (set-window-buffer picture picture-buffer)
+            ;; Layout, top to bottom: explanation, panel, picture.
+            (code-reader-chat-show view exp-win)
+            (let ((panel (code-reader-chat-panel-window)))
+              (should (window-live-p panel))
+              (should (eq (window-buffer panel) (code-reader-chat--buffer-of view)))
+              (select-window exp-win)
+              (windmove-down)
+              (should (eq (selected-window) picture))
+              (select-window picture)
+              (windmove-up)
+              (should (eq (selected-window) exp-win))
+              (select-window exp-win)
+              (code-reader-chat-go-to-box)
+              (should (eq (selected-window) panel))))
+        (code-reader-chat-hide view)
+        (kill-buffer picture-buffer)))))
+
 (ert-deftest code-reader-test-key-table-is-shown-only-while-the-cursor-is-in-the-explanation ()
   "The bottom panel shows the key table on entering the explanation, and goes away once the
 cursor moves in it.  Then the explanation takes the whole column again."
