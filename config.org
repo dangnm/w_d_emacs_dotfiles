@@ -1027,6 +1027,9 @@ Two-pane code reader: source on the left, AI explanations (Vietnamese) on the ri
   (autoload command "code-reader" nil t))
 ;; Remote clients get Code Reader diagrams only if the hooks exist before they connect.
 (require 'code-reader-remote nil t)
+;; SPC c r must be a prefix key. A plain binding left on it by an earlier load
+;; of this config (or a reload in the same session) would stop "c r r" from being set.
+(map! :leader :desc "Code reader" "c r" nil)
 (map! :leader :desc "Show explanation" "c r r" #'code-reader-show-explanation)
 (map! :leader :desc "Show diagram" "c r d" #'code-reader-show-diagram)
 (map! :leader :desc "Ask question" "c r a" #'code-reader-chat-focus)
