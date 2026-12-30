@@ -170,6 +170,9 @@ question box.  Does nothing when EXPLANATION-WINDOW is not live."
             (setq code-reader-chat--panel window)
             (set-window-buffer window buffer)
             (set-window-parameter window 'no-delete-other-windows t)
+            ;; Moving between windows (SPC w j and the others) skips the panel, so the cursor
+            ;; goes on to the picture or the source.  `, j' and a click still reach the panel.
+            (set-window-parameter window 'no-other-window t)
             (code-reader-session-settle-explanation view))))
       (code-reader-chat-refresh view))))
 
