@@ -832,7 +832,9 @@ event and not from the selection.  Nothing happens for any other buffer."
 
 (defvar-local code-reader-diagram--drag nil
   "Where a press on the picture began, as (WINDOW (X . Y) (HPX . VPX)), or nil.
-A drag from there moves the view; see `code-reader-diagram-drag'.")
+Only where the picture does not follow the pointer (see
+`code-reader-diagram--follows-pointer-p'), a drag from there moves the view; see
+`code-reader-diagram-drag'.")
 
 (defun code-reader-diagram--select-picture (window)
   "Move the cursor to WINDOW, a picture, from the explanation beside it.
@@ -850,25 +852,66 @@ explanation's key table goes too, as it does when the picture is drawn."
   "Move the cursor to the picture that EVENT was pressed or clicked in."
   (code-reader-diagram--select-picture (posn-window (event-start event))))
 
+(defun code-reader-diagram--follows-pointer-p ()
+  "Non-nil where a held mouse-1 moves the picture as the pointer moves.
+macOS, Linux and Windows report the moves while the button is held.  Elsewhere,
+Android included, a drag is reported only when the button is let go, and that keeps
+its behaviour (see `code-reader-diagram-drag')."
+  (and (memq system-type '(darwin gnu/linux windows-nt)) t))
+
+(defun code-reader-diagram--follow-pointer (drag)
+  "Move the picture with the pointer while mouse-1 is held down, until it is let go.
+DRAG is (WINDOW (X . Y) (HPX . VPX)), as the press began.  Emacs reports a drag only
+when the button is let go, so the press reads the events itself.  `track-mouse' makes
+Emacs report each move as it happens, and the picture moves with each one.  A release
+with no move is a click, which opens the code behind the part that was pressed."
+  (pcase-let ((`(,window ,start ,scroll) drag)
+              (moved nil))
+    (track-mouse
+      (catch 'released
+        (while t
+          (let ((event (read-event)))
+            (cond
+             ((mouse-movement-p event)
+              (when (eq (posn-window (event-end event)) window)
+                (unless moved
+                  (setq moved t)
+                  (code-reader-diagram--show-last-answer))
+                (let ((target (code-reader-diagram--dragged-scroll
+                               scroll start (posn-x-y (event-end event)))))
+                  (code-reader-diagram--scroll-to window (car target) (cdr target)))))
+             ((memq (car-safe event) '(mouse-1 drag-mouse-1 double-mouse-1 triple-mouse-1))
+              ;; The release ends the press.  Emacs reports a release after a move as
+              ;; drag-mouse-1, and one without a move as mouse-1, which is a click.
+              (unless (or moved (eq (car-safe event) 'drag-mouse-1))
+                (code-reader-diagram-click event))
+              (throw 'released nil)))))))))
+
 (defun code-reader-diagram-drag-start (event)
-  "Remember where a press on the picture began, so that a drag can move the picture.
-A press with no drag is still a click, which opens the code behind the part.  The
-press also moves the cursor to the picture."
+  "Start a press on the picture: it moves the picture, or is a click.
+On macOS, Linux and Windows the picture follows the pointer until the button is let go
+(see `code-reader-diagram--follow-pointer').  Elsewhere the press is only remembered,
+and the drag moves the picture when the button is let go (see `code-reader-diagram-drag').
+A press with no move is a click, which opens the code behind the part.  The press also
+moves the cursor to the picture."
   (interactive "e")
   (code-reader-diagram--select-pressed event)
   (code-reader-diagram--on-event
    event
    (lambda (window)
-     (setq code-reader-diagram--drag
-           (list window
-                 (posn-x-y (event-start event))
-                 (cons (* (window-hscroll window) (frame-char-width (window-frame window)))
-                       (window-vscroll window t)))))))
+     (let ((drag (list window
+                       (posn-x-y (event-start event))
+                       (cons (* (window-hscroll window) (frame-char-width (window-frame window)))
+                             (window-vscroll window t)))))
+       (if (code-reader-diagram--follows-pointer-p)
+           (code-reader-diagram--follow-pointer drag)
+         (setq code-reader-diagram--drag drag))))))
 
 (defun code-reader-diagram-drag (event)
-  "Move the picture with the pointer, while mouse-1 is dragged over it.
-In a split the explanation goes to the last answer about the picture, as it does
-for zoom and pan."
+  "Move the picture by a drag, which Emacs reports when mouse-1 is let go.
+This is the drag where `code-reader-diagram--follows-pointer-p' is nil, so Android keeps
+its release-only drag.  In a split the explanation goes to the last answer about the
+picture, as it does for zoom and pan."
   (interactive "e")
   (code-reader-diagram--on-event
    event
