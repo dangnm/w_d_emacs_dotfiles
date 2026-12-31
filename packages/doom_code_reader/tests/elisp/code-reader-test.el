@@ -4226,8 +4226,10 @@ The focus stays on the picture, as it does for zoom and pan."
                                          (cons 0 0) (cons 0 0) (cons 50 5) (cons 100 50)))
                             (end (list picture-window 1 (cons 40 5) 0 nil 1
                                        (cons 0 0) (cons 0 0) (cons 40 5) (cons 100 50))))
-                        (code-reader-diagram-drag-start (list 'down-mouse-1 start))
-                        (code-reader-diagram-drag (list 'drag-mouse-1 start end)))
+                        ;; The held button moves, then is let go: Emacs reports that as drag-mouse-1.
+                        (let ((unread-command-events (list (list 'mouse-movement end)
+                                                           (list 'drag-mouse-1 start end))))
+                          (code-reader-diagram-drag-start (list 'down-mouse-1 start))))
                       (should (eq (selected-window) picture-window))
                       (should (= (with-current-buffer explanation (point)) answer)))))
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
@@ -4255,11 +4257,14 @@ part of the picture buffer moves the cursor too."
                     ;; A blank click: no image under the pointer.
                     (let ((blank (list picture-window 1 (cons 50 5) 0 nil 1
                                        (cons 0 0) nil nil (cons 100 50))))
+                      ;; The press, then its release with no move: a click on the blank part.
                       (select-window explanation-window)
-                      (code-reader-diagram-drag-start (list 'down-mouse-1 blank))
-                      (should (eq (selected-window) picture-window))
-                      (select-window explanation-window)
-                      (code-reader-diagram-click (list 'mouse-1 blank))
+                      (let ((unread-command-events (list (list 'mouse-1 blank)))
+                            (clicked nil))
+                        (cl-letf (((symbol-function 'code-reader-diagram-click)
+                                   (lambda (event) (setq clicked event))))
+                          (code-reader-diagram-drag-start (list 'down-mouse-1 blank)))
+                        (should (equal clicked (list 'mouse-1 blank))))
                       (should (eq (selected-window) picture-window)))
                     ;; A click on the image itself.
                     (let ((on-image (list picture-window 1 (cons 50 5) 0 nil 1
@@ -4372,11 +4377,123 @@ part of the picture buffer moves the cursor too."
                     (set-window-hscroll window 0)
                     (let ((start (list window 1 (cons 50 5) 0 nil 1 (cons 0 0) (cons 0 0) (cons 50 5) (cons 100 50)))
                           (end (list window 1 (cons 40 5) 0 nil 1 (cons 0 0) (cons 0 0) (cons 40 5) (cons 100 50))))
-                      (code-reader-diagram-drag-start (list 'down-mouse-1 start))
-                      (code-reader-diagram-drag (list 'drag-mouse-1 start end))
+                      (let ((unread-command-events (list (list 'mouse-movement end)
+                                                         (list 'drag-mouse-1 start end))))
+                        (code-reader-diagram-drag-start (list 'down-mouse-1 start)))
                       (should (= (window-hscroll window) 10)))))
               (code-reader-test--cleanup-diagram-on-screen explanation view))))
       (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-held-button-moves-the-picture-before-release ()
+  "On the desktop a held mouse-1 moves the picture at each move, not only when it is let go.
+The events are scripted: each time the command asks for the next event, the moves so far
+must already be on screen."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                  (code-reader-diagram--zoom-by 1.0)
+                  (code-reader-diagram--zoom-by 2.0)
+                  (set-window-hscroll window 0)
+                  (let* ((at (lambda (x)
+                               (list window 1 (cons x 5) 0 nil 1
+                                     (cons 0 0) (cons 0 0) (cons x 5) (cons 100 50))))
+                         (events (list (list 'mouse-movement (funcall at 40))
+                                       (list 'mouse-movement (funcall at 30))
+                                       (list 'drag-mouse-1 (funcall at 50) (funcall at 30))))
+                         (seen nil)
+                         (clicked nil))
+                    (cl-letf (((symbol-function 'read-event)
+                               (lambda (&rest _)
+                                 (push (window-hscroll window) seen)
+                                 (or (pop events) (error "No more events"))))
+                              ((symbol-function 'code-reader-diagram-click)
+                               (lambda (event) (setq clicked event))))
+                      (code-reader-diagram-drag-start (list 'down-mouse-1 (funcall at 50))))
+                    ;; Before the first move, and before the second, the view already shows the
+                    ;; moves so far: the picture moves while the button is held.
+                    (should (equal (nreverse seen) '(0 10 20)))
+                    ;; The button was moved before it was let go, so the release is not a click.
+                    (should-not clicked)))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-moves-after-the-button-is-let-go-do-not-move-the-picture ()
+  "A drag ends when the button is let go, which Emacs reports as drag-mouse-1.
+Moves of the pointer after that are not read by the press, so they do not move the picture."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                  (code-reader-diagram--zoom-by 1.0)
+                  (code-reader-diagram--zoom-by 2.0)
+                  (set-window-hscroll window 0)
+                  (let* ((at (lambda (x)
+                               (list window 1 (cons x 5) 0 nil 1
+                                     (cons 0 0) (cons 0 0) (cons x 5) (cons 100 50))))
+                         (start (funcall at 50))
+                         (end (funcall at 40))
+                         (unread-command-events
+                          (list (list 'mouse-movement end)
+                                (list 'drag-mouse-1 start end)
+                                (list 'mouse-movement (funcall at 10)))))
+                    (code-reader-diagram-drag-start (list 'down-mouse-1 start))
+                    ;; The move before the release panned the picture by 10 pixels; the move after
+                    ;; it was not read.
+                    (should (= (window-hscroll window) 10))
+                    (should (equal unread-command-events
+                                   (list (list 'mouse-movement (funcall at 10)))))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-android-keeps-the-drag-at-release ()
+  "On Android the press does not read the moves; the drag at the release moves the picture."
+  (let* ((dir (make-temp-file "cr-diagram" t))
+         (picture (expand-file-name "picture.png" dir)))
+    (unwind-protect
+        (progn
+          (code-reader-test--write-picture picture)
+          (pcase-let ((`(,explanation ,view ,window ,diagram) (code-reader-test--diagram-on-screen picture)))
+            (unwind-protect
+                (with-current-buffer diagram
+                  (setq code-reader-diagram--logical (cons 4000.0 3000.0))
+                  (code-reader-diagram--zoom-by 1.0)
+                  (code-reader-diagram--zoom-by 2.0)
+                  (set-window-hscroll window 0)
+                  (let* ((at (lambda (x)
+                               (list window 1 (cons x 5) 0 nil 1
+                                     (cons 0 0) (cons 0 0) (cons x 5) (cons 100 50))))
+                         (start (funcall at 50))
+                         (end (funcall at 40))
+                         (release (list 'mouse-1 end))
+                         (unread-command-events (list release)))
+                    (let ((system-type 'android))
+                      (code-reader-diagram-drag-start (list 'down-mouse-1 start)))
+                    ;; The press left the events to Emacs: none was read, and the view did not move.
+                    (should (equal unread-command-events (list release)))
+                    (should (= (window-hscroll window) 0))
+                    (code-reader-diagram-drag (list 'drag-mouse-1 start end))
+                    (should (= (window-hscroll window) 10))))
+              (code-reader-test--cleanup-diagram-on-screen explanation view))))
+      (delete-directory dir t))))
+
+(ert-deftest code-reader-test-diagram-pointer-follow-is-for-desktop-systems-only ()
+  "A held mouse-1 moves the picture on macOS, Linux and Windows, and not on Android."
+  (dolist (type '(darwin gnu/linux windows-nt))
+    (let ((system-type type))
+      (should (code-reader-diagram--follows-pointer-p))))
+  (let ((system-type 'android))
+    (should-not (code-reader-diagram--follows-pointer-p))))
 
 (defun code-reader-test--touch (kind window x y)
   "Send a touch of KIND (begin, update or end) at X and Y in WINDOW, through touch-screen.el.
